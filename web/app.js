@@ -593,6 +593,16 @@ function highlight(text, keyword) {
 
 function syncExport() {
   for (const id of ["export-txt", "export-md"]) byId(id).disabled = hist.loading || !hist.query;
+  byId("export-links").disabled = hist.loading || !hist.query?.chat;
+}
+
+function download(content, filename, type) {
+  const url = URL.createObjectURL(new Blob([content], {type}));
+  const link = el("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 async function exportHistory(format) {
@@ -601,13 +611,23 @@ async function exportHistory(format) {
   toast("正在导出全部符合条件的记录…");
   try {
     const r = await api("export", {...hist.query, format});
-    const url = URL.createObjectURL(new Blob([r.content], {type: format === "md" ? "text/markdown" : "text/plain"}));
-    const link = el("a");
-    link.href = url;
-    link.download = r.filename;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    download(r.content, r.filename, format === "md" ? "text/markdown" : "text/plain");
     toast(`已导出 ${r.count} 条` + (r.truncated ? "（已达上限，更早的没导出）" : "") + `：${r.filename}`);
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    syncExport();
+  }
+}
+
+// 整个会话的链接按月列成 Markdown，进群前存过的那段放最前面（见 wechat_links）；大群要读一会儿
+async function exportLinks() {
+  byId("export-links").disabled = true;
+  toast("正在读这个会话的全部消息、找出链接…");
+  try {
+    const r = await api("export-links", {chat: hist.query.chat});
+    download(r.content, r.filename, "text/markdown");
+    toast(`已导出 ${r.count} 条链接（${r.unique} 个不重复）` + (r.before ? `，另有进群前 ${r.before} 条` : "") + `：${r.filename}`);
   } catch (error) {
     toast(error.message, "error");
   } finally {
@@ -622,6 +642,7 @@ byId("history-form").addEventListener("submit", (event) => {
 byId("history-more").addEventListener("click", () => runHistory(true));
 byId("export-txt").addEventListener("click", () => exportHistory("txt"));
 byId("export-md").addEventListener("click", () => exportHistory("md"));
+byId("export-links").addEventListener("click", exportLinks);
 
 /* ---------- 发送到 ---------- */
 function renderDestinations() {

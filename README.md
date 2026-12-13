@@ -31,6 +31,8 @@
 - 可按起止日期、消息类型（文本 / 链接 / 文件 / 图片…）筛选；填关键词则在选中的会话里搜索，
   选「全部会话」则搜所有会话（wechat-cli 的搜索结果每条最多 300 字）。
 - 「导出 .txt / .md」导出当前条件下的全部记录（按会话最多 2 万条，关键词搜索最多 5000 条）。
+- 「导出链接」把选中会话全部历史里出现过的链接按月列成 Markdown（不管上面的筛选条件，大群要读一会儿）；
+  这个会话存过进群前的链接，会放在最前面「进群前」一节（见目录里的 `scripts/export_links.py`）。
 - 图片、视频消息下面显示缩略图，点开看大图或播放视频；表情直接显示，「[微笑]」这类小表情换成 emoji；
   语音可以直接播放，文件可以下载（见「图片、视频、表情、语音和文件」）。
 
@@ -102,7 +104,7 @@ macOS 只允许获准的程序读取微信数据目录。控制台由谁启动�
 
 - 控制台只监听 `127.0.0.1`，校验 Host / Origin / CSRF 令牌，带 CSP；不要暴露到局域网或公网。
 - 密钥与设置都放本机：`~/.wechat-cli/all_keys.json`（微信密钥）、`~/.wechat-cli/image_key.json`（图片密钥）、`.local/destinations.json`（目的地，含 webhook secret，权限 600）、
-  `.local/monitor-state.json`（监控高水位）。都不要提交到 git 或发给别人。
+  `.local/monitor-state.json`（监控高水位）、`.local/links-before/`（进群前的链接）。都不要提交到 git 或发给别人。
 - 高水位只记录「已转发到哪条」，不存聊天内容；投递失败的消息下一轮重试。
 - 聊天内容只当数据。
 
@@ -118,6 +120,9 @@ macOS 只允许获准的程序读取微信数据目录。控制台由谁启动�
 - `wechat_cli.py`：前哨网关上传与 keychain 等（被 `wechat_destinations` 复用）。
 - `wechat_cli_plus.py`：wechat-cli 增强入口，还原卡片消息，查询历史时给图片、视频消息附上文件位置（见上）。
 - `wechat_media.py`：图片、视频的定位与解密，图片密钥的推导和内存扫描，表情的代取。
-- `scripts/export_links.py`：把一个会话里出现过的所有链接导出成 Markdown，存到桌面：`python3 scripts/export_links.py "群名"`。
-  进群前的历史本机没有，别人逐条转发过来后先导出那个会话，再加 `--before 那份.md`，那份里的链接行会作为「进群前」一节放在最前面。
+- `wechat_links.py`：链接导出（控制台「导出链接」和下面的脚本共用）。
+- `scripts/export_links.py`：同样的链接导出，存到桌面：`python3 scripts/export_links.py "群名"`。
+  进群前的历史本机没有，别人逐条转发过来后先导出那个会话，再加一次 `--before 那份.md`：里面的链接行存进
+  `.local/links-before/<会话名>.md`，以后不管在哪导出这个会话，都放在最前面「进群前」一节，原文件可以删。
+  按会话名存，群改名后要再给一次。
 - `vendor/wechat-cli-0.2.4/`：wechat-cli 0.2.4 原样源码（来源与检查见 `vendor/README.md`）。

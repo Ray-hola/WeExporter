@@ -290,13 +290,17 @@ def configure_client(config_path: Path, gateway: str, notebook: Path, password: 
     })
 
 
-def main():
-    cli = argparse.ArgumentParser(description="把微信链接知识本中的公众号文章链接增量上传到前哨")
+def default_config() -> Path:
+    """设置文件的默认位置；控制台的目的地、监控状态、进群前链接都放在它旁边。"""
     xdg = os.getenv("XDG_CONFIG_HOME")
     default_home = Path(xdg or Path.home() / ".config") / "wechat-cli-upload" / "config.json"
     local_config = Path(__file__).resolve().parent / ".local" / "config.json"
-    default_config = default_home if xdg or default_home.is_file() else local_config
-    cli.add_argument("--config", type=Path, default=default_config, help="客户端配置文件")
+    return default_home if xdg or default_home.is_file() else local_config
+
+
+def main():
+    cli = argparse.ArgumentParser(description="把微信链接知识本中的公众号文章链接增量上传到前哨")
+    cli.add_argument("--config", type=Path, default=default_config(), help="客户端配置文件")
     commands = cli.add_subparsers(dest="command", required=True)
 
     configure = commands.add_parser("configure", help="配置上传地址、链接知识本和上传口令")

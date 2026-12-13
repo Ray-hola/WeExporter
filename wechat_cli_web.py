@@ -12,6 +12,7 @@ from threading import Event, Thread
 import time
 from urllib.parse import parse_qs, quote, urlsplit
 
+import wechat_links
 import wechat_media
 import wechat_pipeline as pipeline
 from wechat_destinations import DestinationError, DestinationStore
@@ -23,7 +24,7 @@ ASSETS = {
     "/app.js": ("app.js", "text/javascript"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
-POST_ACTIONS = {"init", "image-key", "watch", "history", "export", "monitor-start", "monitor-stop",
+POST_ACTIONS = {"init", "image-key", "watch", "history", "export", "export-links", "monitor-start", "monitor-stop",
                 "destination-add", "destination-delete", "destination-test"}
 MAX_BODY = 16 * 1024
 EXPORT_MAX = 20000  # 按会话导出的上限
@@ -54,6 +55,7 @@ class App:
     def __init__(self, config_path: Path):
         self.destinations = DestinationStore(config_path.with_name("destinations.json"))
         self.monitor = Monitor(cli_bin(), self.destinations, config_path.with_name("monitor-state.json"))
+        self.links_before = config_path.with_name("links-before")  # 进群前的链接，见 wechat_links
 
     def state(self) -> dict:
         return {"setup": pipeline.setup_status(cli_bin()), "monitor": self.monitor.status(),
@@ -89,6 +91,11 @@ class App:
                     "has_more": len(msgs) == pipeline.PAGE_SIZE, "search": bool(query["keyword"])}
         if name == "export":
             return self.export(data)
+        if name == "export-links":
+            chat = self.query(data)["chat"]
+            if not chat:
+                raise ValueError("先在左边选一个会话。")
+            return wechat_links.export(cli_bin(), chat, self.links_before)
         if name == "monitor-start":
             if not self.monitor.watched():
                 raise ValueError("请先在「监控谁」里选择会话。")
@@ -148,8 +155,7 @@ class App:
                 head = " · ".join(x for x in (f"**{m['sender']}**" if m["sender"] else "", m["time"], m.get("chat", "")) if x)
                 parts += [head + "  ", m["text"], ""]
             body = "\n".join(parts)
-        safe = re.sub(r'[\\/:*?"<>|\s]+', "_", title).strip("_")[:40] or "wechat"
-        return {"filename": f"{safe}-{time.strftime('%Y%m%d')}.{fmt}", "content": body,
+        return {"filename": f"{wechat_links.safe_name(title)}-{time.strftime('%Y%m%d')}.{fmt}", "content": body,
                 "count": len(msgs), "truncated": truncated}
 
 

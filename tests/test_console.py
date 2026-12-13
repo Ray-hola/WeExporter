@@ -591,6 +591,21 @@ s, d = http("POST", "/api/export", {"keyword": "关键", "format": "md"}, csrf=T
 check("导出 md 关键词结果带会话名", s == 200 and d["count"] == 4 and d["content"].startswith("# ") and "群B" in d["content"], (s, d))
 s, d = http("POST", "/api/export", {"chat": "群A", "format": "exe"}, csrf=TOKEN)
 check("非法导出格式 400", s == 400, (s, d))
+# 导出链接：整个会话的链接按月列，进群前存过的放最前面
+import wechat_links
+LINKS_C = ["[2026-11-30 10:00] 张三: 看这篇 https://mp.weixin.qq.com/s/x1", "[2026-12-01 09:00] 李四: 标题乙 https://mp.weixin.qq.com/s/x2",
+           "[2026-12-01 09:05] 王五: 再发一次 https://mp.weixin.qq.com/s/x1"]
+set_state({"sessions": [{"chat": "群A", "username": "a@chatroom", "is_group": True, "timestamp": 1000}],
+           "history": {"群A": {"messages": many}, "群B": {"messages": ["[2026-12-01 07:00] 李四: 关键在这"]}, "群C": {"messages": LINKS_C}}})
+s, d = http("POST", "/api/export-links", {"chat": "群C"}, csrf=TOKEN)
+check("导出链接：按月分组、计数", s == 200 and d["count"] == 3 and d["unique"] == 2 and d["before"] == 0
+      and d["filename"].startswith("群C-链接-") and "## 2026-11" in d["content"] and "进群前" not in d["content"], (s, d))
+wechat_links.save_before(app.links_before, "群C", ["- 12-11 23:18 · [文章甲](<https://mp.weixin.qq.com/s/a>)"])
+s, d = http("POST", "/api/export-links", {"chat": "群C"}, csrf=TOKEN)
+check("导出链接：存过的进群前自动放最前面", s == 200 and d["before"] == 1
+      and d["content"].index("## 进群前") < d["content"].index("## 2026-11"), (s, d))
+s, d = http("POST", "/api/export-links", {"keyword": "x"}, csrf=TOKEN)
+check("导出链接：没选会话 400", s == 400, (s, d))
 s, d = http("POST", "/api/destination-add",
             {"name": "bot", "type": "webhook", "url": "https://b.example/h", "content": "messages"}, csrf=TOKEN)
 check("destination-add 经 handler", s == 200 and d.get("secret"), d)
@@ -690,22 +705,34 @@ busy.close()
 check("端口被占用时提示先停旧控制台", out.returncode == 1 and "已被占用" in out.stderr and "Ctrl+C" in out.stderr, out.stderr)
 
 # ---------- 链接导出：进群前一节 ----------
-sys.path.insert(0, str(HERE.parent / "scripts"))
-import export_links
 md = tmpdir() / "before.md"
 md.write_text("# 某人 12-11 转发的链接\n\n> 说明\n\n## 2026-12\n\n- 12-11 23:18 · [文章甲](<https://mp.weixin.qq.com/s/a>)\n"
               "- 12-11 23:19 · [文章乙](<https://mp.weixin.qq.com/s/b>)\n不是链接的行\n", encoding="utf-8")
-before = export_links.before_lines(md)
+before = wechat_links.before_lines(md)
 check("--before 只取链接行、原样保留", before == ["- 12-11 23:18 · [文章甲](<https://mp.weixin.qq.com/s/a>)",
                                           "- 12-11 23:19 · [文章乙](<https://mp.weixin.qq.com/s/b>)"], before)
-out = export_links.render("群A", [("2026-12-12 09:00", "张三", "文章丙", "https://mp.weixin.qq.com/s/c")], before)
+out = wechat_links.render("群A", [("2026-12-12 09:00", "张三", "文章丙", "https://mp.weixin.qq.com/s/c")], before)
 lines = out.split("\n")
 check("进群前一节排在最前、计数写进摘要", "另有进群前 2 条" in lines[2] and lines.index("## 进群前") < lines.index("## 2026-12")
       and lines.index(before[1]) < lines.index("## 2026-12"), out)
-check("没有 --before 时不出现进群前", "进群前" not in export_links.render("群A", []), None)
+check("没有 --before 时不出现进群前", "进群前" not in wechat_links.render("群A", []), None)
+# 脚本：--before 给一次就存进设置目录，下次不给也带上；设置目录指到临时目录，不碰真的 .local
+home = tmpdir()
+env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / "cfg")}
+(home / "Desktop").mkdir()
+run = lambda *a: subprocess.run([sys.executable, str(HERE.parent / "scripts" / "export_links.py"), "群C", *a],
+                                capture_output=True, text=True, env=env, timeout=60)
+set_state({"sessions": [], "history": {"群C": {"messages": LINKS_C}}})
+first, second = run("--before", str(md)), run()
+store = home / "cfg" / "wechat-cli-upload" / "links-before" / "群C.md"
+outs = sorted((home / "Desktop").glob("群C-链接-*.md"))
+check("脚本：--before 存起来、下次自动带上", first.returncode == 0 and second.returncode == 0 and store.is_file()
+      and oct(store.stat().st_mode & 0o777) == "0o600" and "另有进群前 2 条" in second.stdout
+      and len(outs) == 1 and "## 进群前" in outs[0].read_text(), (first.stdout + first.stderr, second.stdout))
 
 # ---------- 探针：解释没找到的媒体 ----------
 import contextlib, io
+sys.path.insert(0, str(HERE.parent / "scripts"))
 import media_probe
 acct = tmpdir()
 miss_ts = int(time.mktime((2026, 12, 5, 12, 0, 0, 0, 0, -1)))
