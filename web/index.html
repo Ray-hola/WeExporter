@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>微信监控转发</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <h1 class="brand"><img src="/icon.svg" alt="" width="22" height="22">微信监控转发</h1>
+    <nav class="views" id="views" aria-label="功能" hidden>
+      <a href="#monitor" id="nav-monitor">增量监控</a>
+      <a href="#history" id="nav-history">查询历史</a>
+    </nav>
+    <div class="run">
+      <p class="run-state" id="run-state" data-mode="idle" role="status"><i aria-hidden="true"></i><span>正在连接本机服务…</span></p>
+      <button class="btn primary" type="button" id="run-toggle" disabled>开始监控</button>
+    </div>
+  </header>
+
+  <main class="page">
+    <p class="notice" id="service-notice" role="alert" hidden></p>
+    <noscript><p class="notice">启用 JavaScript 后可使用本机控制台。</p></noscript>
+
+    <!-- 未就绪时只显示这一块 -->
+    <section class="setup" id="setup" aria-labelledby="setup-title" hidden>
+      <p class="eyebrow">开始之前</p>
+      <h2 class="setup-title" id="setup-title">先让本机读到微信数据</h2>
+      <ol class="steps" id="setup-steps">
+        <li data-key="installed">
+          <i aria-hidden="true"></i>
+          <div><strong>安装 wechat-cli</strong><p>在项目目录运行 <code>./install.sh</code>。</p></div>
+        </li>
+        <li data-key="wechat">
+          <i aria-hidden="true"></i>
+          <div><strong>打开并登录微信</strong><p>提取密钥要读微信进程的内存，微信必须在运行。</p></div>
+        </li>
+        <li data-key="keys">
+          <i aria-hidden="true"></i>
+          <div>
+            <strong>提取数据库密钥</strong>
+            <p>会弹出系统密码框，并对微信重新签名（保留原有权限）。若提示需要重签，完全退出并重新登录微信后再点一次。</p>
+            <button class="btn primary" type="button" id="init-run">提取密钥</button>
+            <p class="form-error" id="setup-error" role="alert" hidden></p>
+          </div>
+        </li>
+      </ol>
+      <details class="fallback">
+        <summary>或在终端里手动初始化</summary>
+        <pre><code>./init.sh</code></pre>
+      </details>
+    </section>
+
+    <!-- 就绪后的工作台 -->
+    <div class="console" id="console" hidden>
+     <div id="monitor-view">
+      <section class="figures" aria-label="概况">
+        <div><span class="num" id="fig-watched">0</span><span class="label">监控中的会话</span></div>
+        <div><span class="num" id="fig-dests">0</span><span class="label">目的地</span></div>
+        <div><span class="num" id="fig-forwarded">0</span><span class="label">本次已转发消息</span></div>
+      </section>
+
+      <div class="workbench">
+        <section class="pane" aria-labelledby="sessions-title">
+          <div class="pane-head">
+            <h2 id="sessions-title">监控谁</h2>
+            <span class="quiet" id="save-state" role="status"></span>
+            <button class="btn ghost" type="button" id="sessions-refresh">刷新</button>
+          </div>
+          <div class="filters">
+            <label class="sr-only" for="session-search">搜索会话</label>
+            <input id="session-search" type="search" maxlength="120" placeholder="搜索会话" autocomplete="off">
+            <fieldset class="seg">
+              <legend class="sr-only">显示</legend>
+              <label><input type="radio" name="session-filter" value="all" checked><span>全部</span></label>
+              <label><input type="radio" name="session-filter" value="watched"><span id="filter-watched">已选</span></label>
+            </fieldset>
+          </div>
+          <ul class="sessions" id="session-list"></ul>
+          <p class="empty" id="sessions-empty" hidden></p>
+        </section>
+
+        <div class="side">
+          <section class="pane" aria-labelledby="dests-title">
+            <div class="pane-head">
+              <h2 id="dests-title">发送到</h2>
+              <button class="btn ghost" type="button" id="dest-open">添加</button>
+            </div>
+            <ul class="dests" id="dest-list"></ul>
+            <p class="empty" id="dest-empty">还没有目的地。没有目的地时，新消息只记录不转发。</p>
+          </section>
+
+          <section class="pane" aria-labelledby="activity-title">
+            <div class="pane-head"><h2 id="activity-title">活动</h2></div>
+            <ol class="activity" id="activity-list"></ol>
+            <p class="empty" id="activity-empty">开始监控后，转发记录显示在这里。</p>
+          </section>
+        </div>
+      </div>
+     </div>
+
+     <!-- 查询历史 -->
+     <div class="history" id="history-view" hidden>
+      <section class="pane picker" aria-labelledby="picker-title">
+        <div class="pane-head"><h2 id="picker-title">会话</h2></div>
+        <label class="sr-only" for="picker-search">搜索会话</label>
+        <input id="picker-search" type="search" maxlength="120" placeholder="搜索会话" autocomplete="off">
+        <fieldset>
+          <legend class="sr-only">选择会话</legend>
+          <ul class="picker-list" id="picker-list"></ul>
+        </fieldset>
+      </section>
+
+      <section class="pane results" aria-labelledby="history-title">
+        <form class="query" id="history-form">
+          <div class="query-row">
+            <label class="sr-only" for="q-keyword">关键词</label>
+            <input id="q-keyword" name="keyword" type="search" maxlength="100" placeholder="关键词（留空 = 按会话翻看）" autocomplete="off">
+            <button class="btn primary" type="submit" id="history-run">查询</button>
+          </div>
+          <div class="query-row">
+            <label class="mini">从 <input type="date" name="start" id="q-start"></label>
+            <label class="mini">到 <input type="date" name="end" id="q-end"></label>
+            <label class="mini">类型
+              <select name="type" id="q-type">
+                <option value="">全部</option>
+                <option value="text">文本</option>
+                <option value="link">链接</option>
+                <option value="file">文件</option>
+                <option value="image">图片</option>
+                <option value="voice">语音</option>
+                <option value="video">视频</option>
+                <option value="sticker">表情</option>
+                <option value="location">位置</option>
+                <option value="call">通话</option>
+                <option value="system">系统消息</option>
+              </select>
+            </label>
+            <span class="query-export">
+              <button class="btn ghost" type="button" id="export-txt" disabled>导出 .txt</button>
+              <button class="btn ghost" type="button" id="export-md" disabled>导出 .md</button>
+            </span>
+          </div>
+        </form>
+        <div class="results-head">
+          <h2 id="history-title">查询历史</h2>
+          <span class="quiet" id="history-count" role="status"></span>
+        </div>
+        <div class="results-scroll" id="results-scroll">
+          <div class="more-row"><button class="btn" type="button" id="history-more" hidden>加载更早</button></div>
+          <ol class="messages" id="history-list"></ol>
+          <p class="empty" id="history-empty">左边选一个会话按时间翻看；或输入关键词，在选中的会话（或全部会话）里搜索。</p>
+        </div>
+      </section>
+     </div>
+    </div>
+  </main>
+
+  <footer class="env">
+    <ul id="env-list">
+      <li data-key="installed"><i aria-hidden="true"></i>wechat-cli</li>
+      <li data-key="wechat"><i aria-hidden="true"></i>微信</li>
+      <li data-key="keys"><i aria-hidden="true"></i>数据库密钥</li>
+      <li data-key="cards"><i aria-hidden="true"></i>卡片还原</li>
+      <li data-key="images"><i aria-hidden="true"></i>图片解密</li>
+      <li data-key="voice"><i aria-hidden="true"></i>语音播放</li>
+    </ul>
+    <div class="env-actions">
+      <button class="btn link" type="button" id="image-key" hidden>获取图片密钥</button>
+      <button class="btn link" type="button" id="reinit" hidden>重新提取密钥</button>
+    </div>
+  </footer>
+
+  <p class="toast" id="toast" role="status" hidden></p>
+
+  <dialog id="dest-dialog" closedby="any" aria-labelledby="dest-dialog-title">
+    <form id="dest-form" class="dest-form">
+      <div class="dialog-head">
+        <h1 id="dest-dialog-title">添加目的地</h1>
+      </div>
+      <fieldset class="field">
+        <legend class="field-label">类型</legend>
+        <div class="seg wide">
+          <label><input type="radio" name="type" value="webhook" checked><span>通用 webhook</span></label>
+          <label><input type="radio" name="type" value="qianshao"><span>前哨网关</span></label>
+        </div>
+      </fieldset>
+      <div class="field">
+        <label class="field-label" for="dest-name">名称</label>
+        <input id="dest-name" name="name" type="text" required maxlength="60" placeholder="例如 我的机器人" autocomplete="off" autofocus>
+      </div>
+      <div class="field">
+        <label class="field-label" for="dest-url" id="dest-url-label">webhook 地址</label>
+        <input id="dest-url" name="url" type="url" required maxlength="2048" placeholder="https://your-bot.example/wechat"
+          inputmode="url" autocapitalize="none" spellcheck="false">
+      </div>
+      <fieldset class="field">
+        <legend class="field-label">发送内容</legend>
+        <div class="seg wide">
+          <label><input type="radio" name="content" value="messages" checked><span>新消息全文</span></label>
+          <label><input type="radio" name="content" value="links"><span>仅公众号文章链接</span></label>
+        </div>
+      </fieldset>
+      <div class="field" id="dest-bearer-field">
+        <label class="field-label" for="dest-bearer">对方令牌 <span class="quiet">可选</span></label>
+        <input id="dest-bearer" name="bearer" type="text" maxlength="512" placeholder="放进 Authorization: Bearer" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="field" id="dest-password-field" hidden>
+        <label class="field-label" for="dest-password">上传口令</label>
+        <input id="dest-password" name="password" type="password" maxlength="128" placeholder="前哨管理员签发的口令" autocomplete="off">
+        <p class="quiet">口令存入 macOS 钥匙串，不落盘。</p>
+      </div>
+      <p class="form-error" id="dest-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="dest-cancel">取消</button>
+        <button class="btn primary" type="submit" id="dest-add">添加</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="secret-dialog" aria-labelledby="secret-title">
+    <div class="dialog-head"><h1 id="secret-title">记下签名 secret</h1></div>
+    <p>它只显示这一次。接收方用它校验请求头 <code>X-Wechat-Signature</code>（请求体的 HMAC-SHA256）。</p>
+    <div class="secret-row">
+      <label class="sr-only" for="secret-value">签名 secret</label>
+      <input id="secret-value" type="text" readonly spellcheck="false">
+      <button class="btn" type="button" id="secret-copy">复制</button>
+    </div>
+    <form method="dialog" class="dialog-actions"><button class="btn primary" autofocus>我已保存</button></form>
+  </dialog>
+
+  <dialog id="media-dialog" class="media-dialog" closedby="any" aria-label="查看图片或视频">
+    <form method="dialog"><button class="btn close" aria-label="关闭">关闭</button></form>
+    <div id="media-stage" class="media-stage"></div>
+  </dialog>
+</body>
+</html>

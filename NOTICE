@@ -1,0 +1,6 @@
+本项目在 wechat-cli 0.2.4 之上增加了消息库变化事件（回调推送和长轮询）、本机 HTTP API、链接网址提取、消息留存和链接知识本。
+这些新增文件的版权归本项目作者，按 Apache-2.0 发布，许可证全文见 LICENSE。
+
+vendor/wechat-cli-0.2.4 是 wechat-cli 0.2.4 的原样源码（npm 包 @canghe_ai/wechat-cli），
+取自 https://github.com/huohuoer/wechat-cli 提交 a3789232d4f79bf0b30634d9dadbce71e4acd601，
+许可证为 Apache-2.0，见 vendor/wechat-cli-0.2.4/LICENSE。来源和检查记录见 vendor/README.md。

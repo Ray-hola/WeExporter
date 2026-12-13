@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""假的 wechat-cli：从 $STUB_STATE 指向的 JSON 返回 sessions/history/search，并记录 argv。
+
+history/search 按真 wechat-cli 的口径分页：offset 从最新一条往前数，返回的那页按时间正序。
+"""
+import json, os, sys
+
+state = json.load(open(os.environ["STUB_STATE"], encoding="utf-8"))
+with open(os.environ["STUB_STATE"] + ".argv", "a", encoding="utf-8") as f:
+    # 控制台查历史时带 WECHAT_PLUS_MEDIA=1，记在参数后面方便断言
+    f.write(json.dumps(sys.argv[1:] + (["media"] if os.environ.get("WECHAT_PLUS_MEDIA") == "1" else []),
+                       ensure_ascii=False) + "\n")
+
+args = sys.argv[1:]
+sub = args[0] if args else ""
+opts, pos, i = {}, [], 1
+while i < len(args):
+    if args[i].startswith("--"):
+        opts.setdefault(args[i], []).append(args[i + 1])
+        i += 2
+    else:
+        pos.append(args[i])
+        i += 1
+limit = int(opts.get("--limit", ["50"])[0])
+offset = int(opts.get("--offset", ["0"])[0])
+
+
+def page(lines):
+    newest_first = list(reversed(lines))[offset:offset + limit]
+    return list(reversed(newest_first))
+
+
+if sub == "sessions":
+    print(json.dumps(state.get("sessions", []), ensure_ascii=False))
+elif sub == "history":
+    chat = pos[0]
+    hist = state.get("history", {}).get(chat)
+    if hist is None:
+        sys.stderr.write("找不到聊天对象: %s\n" % chat)
+        sys.exit(1)
+    print(json.dumps({"chat": chat, "username": hist.get("username", chat),
+                      "is_group": hist.get("is_group", False),
+                      "messages": page(hist.get("messages", []))}, ensure_ascii=False))
+elif sub == "search":
+    keyword, chats = pos[0], opts.get("--chat", [])
+    hits = []
+    for chat, hist in state.get("history", {}).items():
+        if chats and chat not in chats:
+            continue
+        for line in hist.get("messages", []):
+            if keyword in line:
+                stamp, rest = line[1:].split("] ", 1)
+                hits.append("[%s] [%s] %s" % (stamp, chat, rest))
+    hits.sort()
+    print(json.dumps({"scope": chats[0] if len(chats) == 1 else "全部消息", "keyword": keyword,
+                      "results": page(hits)}, ensure_ascii=False))
+else:
+    sys.stderr.write("stub: unsupported %s\n" % sub)
+    sys.exit(2)

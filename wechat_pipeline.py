@@ -1,0 +1,320 @@
+"""读取本机微信数据的流水线底座：定位 wechat-cli、检查/提取密钥、列会话、取增量消息。
+
+只读微信数据。提取密钥会调用上游 wechat-cli init（重签微信 + 读取进程内存），需要管理员密码。
+"""
+from __future__ import annotations
+
+import html
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import wechat_media
+
+HERE = Path(__file__).resolve().parent
+PLUS = HERE / "wechat_cli_plus.py"
+STATE_DIR = Path(os.path.expanduser("~/.wechat-cli"))
+KEYS_FILE = STATE_DIR / "all_keys.json"
+CONFIG_FILE = STATE_DIR / "config.json"
+# 消息行形如 "[2026-12-01 09:00] 张三: 正文" 或 "[...] [系统] 正文"
+LINE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)\] (.*)$", re.S)
+SEARCH_CHAT = re.compile(r"^\[([^\]]*)\] (.*)$", re.S)  # search 结果在时间后多一段 [会话名]
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+MSG_TYPES = ("text", "link", "file", "image", "voice", "video", "sticker", "location", "call", "system")
+PAGE_SIZE = 50
+SEARCH_MAX = 500  # wechat-cli search 单次最多返回 500 条
+URL = re.compile(r"https?://[^\s<>\"'，。；：！？、（）【】「」《》]+")
+ARTICLE_HOST = "mp.weixin.qq.com"
+
+
+class PipelineError(Exception):
+    """wechat-cli 调用或环境检查失败，message 面向用户。"""
+
+
+def wechat_cli_bin(configured: str = "") -> str:
+    """定位 wechat-cli 可执行文件：配置优先，其次同级 .venv，再 PATH。"""
+    if configured:
+        return os.path.expanduser(configured)
+    venv = HERE / ".venv" / "bin" / "wechat-cli"
+    if venv.is_file():
+        return str(venv)
+    found = shutil.which("wechat-cli")
+    if found:
+        return found
+    return os.path.expanduser("~/.local/bin/wechat-cli")
+
+
+def cli_argv(wechat_cli: str) -> list:
+    """怎么调用 wechat-cli。装在虚拟环境里的 Python 版走 wechat_cli_plus（还原卡片消息）；
+    npm 编译版之类没法替换内部函数，只能直接调用，卡片保持上游的简略格式。"""
+    exe = Path(wechat_cli)
+    python = exe.with_name("python")
+    if PLUS.is_file() and python.is_file() and (exe.parent.parent / "pyvenv.cfg").is_file():
+        return [str(python), str(PLUS)]
+    return [wechat_cli]
+
+
+def wechat_running() -> bool:
+    try:
+        return subprocess.run(["/usr/bin/pgrep", "-x", "WeChat"],
+                              capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+def keys_present() -> bool:
+    return KEYS_FILE.is_file() and CONFIG_FILE.is_file()
+
+
+def setup_status(wechat_cli: str) -> dict:
+    """UI 初始化页用：installed / no_keys / wechat_not_running / ready。"""
+    if not Path(wechat_cli).is_file():
+        return {"state": "not_installed", "wechat_running": wechat_running(), "wechat_cli": wechat_cli, "cards": False}
+    running = wechat_running()
+    cards = len(cli_argv(wechat_cli)) > 1
+    if not keys_present():
+        return {"state": "wechat_not_running" if not running else "no_keys",
+                "wechat_running": running, "wechat_cli": wechat_cli, "cards": cards}
+    return {"state": "ready", "wechat_running": running, "wechat_cli": wechat_cli, "cards": cards,
+            "images": cards and wechat_media.load_key() is not None, "voice": cards and voice_ready(wechat_cli)}
+
+
+def voice_ready(wechat_cli: str) -> bool:
+    """语音解码库 silk-python 装在 wechat-cli 的虚拟环境里没有（看目录，不起进程）。"""
+    venv = Path(wechat_cli).parent.parent
+    return any(venv.glob("lib/python3*/site-packages/pysilk"))
+
+
+def voice_wav(wechat_cli: str, server_id: str, timeout: int = 120) -> bytes:
+    """一条语音转好的 WAV（见 wechat_cli_plus.voice）。"""
+    argv = cli_argv(wechat_cli)
+    if len(argv) == 1 or not wechat_media.VOICE_ID.fullmatch(server_id or ""):
+        raise wechat_media.MediaError("语音取不到")
+    try:
+        proc = subprocess.run([*argv, "voice", server_id], capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise wechat_media.MediaError("语音转换超时")
+    if proc.returncode == 4:
+        raise wechat_media.MediaError("没装语音解码库，在项目目录运行 ./install.sh")
+    if proc.returncode != 0 or not proc.stdout.startswith(b"RIFF"):
+        raise wechat_media.MediaError("这条语音本机没有或转不出来")
+    return proc.stdout
+
+
+def init_command(wechat_cli: str) -> str:
+    """构造一条 shell：sudo 跑 wechat-cli init，再把 ~/.wechat-cli 交还当前用户。
+
+    单独函数便于单测，也供「终端命令」回退展示（不含密码）。
+    """
+    user = _shell_quote(_current_user())
+    state = _shell_quote(str(STATE_DIR))
+    cli = _shell_quote(wechat_cli)
+    return (f"{cli} init --force && "
+            f"chown -R {user} {state} && chmod 700 {state} && chmod 600 {state}/*.json")
+
+
+def run_init_privileged(wechat_cli: str, timeout: int = 180) -> dict:
+    """弹 macOS 管理员密码框运行初始化。密码由系统对话框收集，本进程看不到。"""
+    if not Path(wechat_cli).is_file():
+        raise PipelineError("还没有安装 wechat-cli，请先运行 ./install.sh")
+    if not wechat_running():
+        raise PipelineError("请先打开并登录微信，再提取密钥")
+    script = (
+        'do shell script ' + _osa_quote(init_command(wechat_cli)) +
+        ' with administrator privileges with prompt "wechat-cli 需要提取微信数据库密钥（会对微信重新签名）"'
+    )
+    try:
+        result = subprocess.run(["/usr/bin/osascript", "-e", script],
+                                capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise PipelineError("初始化超时，请重试")
+    if result.returncode != 0:
+        err = (result.stderr or "").strip()
+        if "-128" in err:  # 用户在密码框点了取消
+            raise PipelineError("已取消初始化")
+        raise PipelineError("初始化失败：" + (_init_hint(err) or "请在终端运行 ./init.sh 查看详情"))
+    if not keys_present():
+        raise PipelineError("初始化已运行，但没有生成密钥。若刚重签过微信，请完全退出并重新登录微信后再试一次")
+    return {"state": "ready"}
+
+
+def obtain_image_key(timeout: int = 300) -> dict:
+    """获取图片密钥：先试推导；不行就弹管理员密码框，以 root 扫描微信内存。"""
+    msg = wechat_media.msg_dir()
+    if not msg:
+        raise PipelineError("请先提取数据库密钥")
+
+    def scan(pid, blocks):
+        cmd = " ".join(_shell_quote(x) for x in (sys.executable, "-I", str(HERE / "wechat_media.py"), "scan",
+                                                  str(pid), *(b.hex() for b in blocks)))
+        script = ('do shell script ' + _osa_quote(cmd) +
+                  ' with administrator privileges with prompt "wechat-cli 需要从微信内存读取图片密钥"')
+        try:
+            result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True,
+                                    timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise PipelineError("扫描微信内存超时，请重试")
+        if "-128" in result.stderr:
+            raise PipelineError("已取消")
+        if "task_for_pid" in result.stderr:
+            raise PipelineError("没有权限读取微信内存：微信可能更新过，需要重新签名。点「重新提取密钥」，"
+                                "完全退出并重新登录微信后再试")
+        return result.stdout.strip().encode() or None
+
+    try:
+        return {"source": wechat_media.obtain_key(msg, scan)}
+    except wechat_media.MediaError as e:
+        raise PipelineError(str(e))
+
+
+def _init_hint(err: str) -> str:
+    low = err.lower()
+    if "task_for_pid" in low or "重新签名" in err or "get-task-allow" in low:
+        return "需要对微信重新签名；请完全退出并重新登录微信后再点一次"
+    return err.splitlines()[-1][:200] if err else ""
+
+
+def run_cli(wechat_cli: str, *args: str, timeout: int = 60, env: dict | None = None) -> dict:
+    """跑一条 wechat-cli 子命令，解析 JSON；失败抛 PipelineError（含最后一行原因）。"""
+    try:
+        proc = subprocess.run([*cli_argv(wechat_cli), *args, "--format", "json"],
+                              capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        raise PipelineError("wechat-cli 响应超时")
+    except OSError as e:
+        raise PipelineError("无法运行 wechat-cli：%s" % type(e).__name__)
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        last = (proc.stderr or proc.stdout or "").strip().splitlines()
+        hint = last[-1][:200] if last else "没有输出"
+        if "PermissionError" in (proc.stderr or ""):
+            hint = "无法读取微信数据，请确认已授予磁盘访问权限并完成初始化"
+        raise PipelineError("读取微信数据失败：" + hint)
+    return data
+
+
+def list_sessions(wechat_cli: str, limit: int = 50) -> list:
+    data = run_cli(wechat_cli, "sessions", "--limit", str(limit))
+    rows = data if isinstance(data, list) else data.get("sessions", [])
+    return [r for r in rows if isinstance(r, dict) and r.get("username")]
+
+
+def parse_line(line: str) -> dict:
+    """把一条消息字符串拆成 {time, sender, text, raw}。"""
+    if not isinstance(line, str):
+        return {"time": "", "sender": "", "text": str(line), "raw": str(line)}
+    m = LINE.match(line)
+    if not m:
+        return {"time": "", "sender": "", "text": line, "raw": line}
+    stamp, rest = m.group(1), m.group(2)
+    if rest.startswith("[系统] "):
+        sender, text = "[系统]", rest[len("[系统] "):]
+    elif ": " in rest:
+        sender, text = rest.split(": ", 1)
+    else:
+        sender, text = "", rest
+    return {"time": stamp, "sender": sender, "text": text, "raw": line}
+
+
+def parse_search_line(line: str) -> dict:
+    """search 结果形如 "[时间] [会话] 发送者: 正文"，比 history 多一个 chat 字段。"""
+    m = LINE.match(line) if isinstance(line, str) else None
+    if not m:
+        return {**parse_line(line), "chat": ""}
+    stamp, rest = m.groups()
+    chat = ""
+    c = SEARCH_CHAT.match(rest)
+    if c and c.group(1) != "系统":
+        chat, rest = c.groups()
+    return {**parse_line("[%s] %s" % (stamp, rest)), "chat": chat, "raw": line}
+
+
+def query_args(start: str = "", end: str = "", msg_type: str = "") -> list:
+    """查询条件 → wechat-cli 参数，逐项校验。结束日期由 wechat-cli 按整天计入。"""
+    args = []
+    for value, flag in ((start, "--start-time"), (end, "--end-time")):
+        if value:
+            if not isinstance(value, str) or not DATE.fullmatch(value):
+                raise ValueError("日期格式应为 YYYY-MM-DD")
+            args += [flag, value]
+    if msg_type:
+        if msg_type not in MSG_TYPES:
+            raise ValueError("消息类型无效")
+        args += ["--type", msg_type]
+    return args
+
+
+def query_messages(wechat_cli: str, chat: str = "", keyword: str = "", start: str = "", end: str = "",
+                   msg_type: str = "", offset: int = 0, limit: int = PAGE_SIZE, timeout: int = 60,
+                   media: bool = False):
+    """查历史，返回 (标题, 消息列表)。消息按时间正序；offset 从最新一条往前数。
+
+    没有关键词时按会话翻页（history）；有关键词时走 search，chat 为空表示全部会话。
+    media=True 时图片、视频消息末尾带 ⟦img:…⟧ 标记（见 wechat_cli_plus.install_media），只给控制台显示用。
+    """
+    if keyword:
+        args = ["search", keyword, "--limit", str(min(limit, SEARCH_MAX))] + (["--chat", chat] if chat else [])
+    elif chat:
+        args = ["history", chat, "--limit", str(limit)]
+    else:
+        raise ValueError("请先选择会话。")
+    out = run_cli(wechat_cli, *args, "--offset", str(offset), *query_args(start, end, msg_type), timeout=timeout,
+                  env={**os.environ, "WECHAT_PLUS_MEDIA": "1"} if media else None)
+    if keyword:
+        return out.get("scope") or chat or "全部会话", [parse_search_line(x) for x in out.get("results") or []]
+    return out.get("chat") or chat, [parse_line(x) for x in out.get("messages") or []]
+
+
+def article_links(text: str) -> list:
+    """从一段正文里抽取规范化的公众号文章链接（去重、保序）。"""
+    out = {}
+    for raw in URL.findall(text or ""):
+        url = html.unescape(raw)
+        if "..." in url or "…" in url:  # 截断链接，先于 rstrip 判断
+            continue
+        url = url.rstrip(".,;:!?)]}'\"")
+        if url.startswith("http://"):
+            url = "https://" + url[len("http://"):]
+        norm = _public_article_url(url)
+        if norm:
+            out[norm] = None
+    return list(out)
+
+
+def _public_article_url(value: str) -> str:
+    # 与 wechat_cli.public_article_url 同口径，避免跨模块导入环
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    if not isinstance(value, str) or len(value) > 2048 or re.search(r"[\s\x00-\x1f\x7f]", value):
+        return ""
+    try:
+        parts = urlsplit(value)
+        query = dict(parse_qsl(parts.query, max_num_fields=32))
+    except ValueError:
+        return ""
+    if parts.scheme != "https" or parts.netloc.lower() != ARTICLE_HOST:
+        return ""
+    if re.fullmatch(r"/s/[A-Za-z0-9_-]+", parts.path):
+        return urlunsplit(("https", ARTICLE_HOST, parts.path, "", ""))
+    if parts.path != "/s" or not query.get("__biz") or not re.fullmatch(r"\d+", query.get("mid", "")):
+        return ""
+    keys = ("__biz", "mid", "idx", "sn", "chksm")
+    fields = [(k, query[k]) for k in keys if k in query and query[k]]
+    return urlunsplit(("https", ARTICLE_HOST, "/s", urlencode(fields, safe="="), ""))
+
+
+def _current_user() -> str:
+    return os.environ.get("SUDO_USER") or os.environ.get("USER") or str(os.getuid())
+
+
+def _shell_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _osa_quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
