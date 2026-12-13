@@ -161,7 +161,7 @@
       </section>
      </div>
 
-     <!-- 视频号：贴分享链接，用元宝下载并总结 -->
+     <!-- 视频号：贴分享链接，用元宝解析后下载 -->
      <div class="channels" id="channels-view" hidden>
       <section class="pane" aria-labelledby="channels-title">
         <div class="pane-head">
@@ -170,11 +170,11 @@
           <button class="btn" type="button" id="yuanbao-login">登录元宝</button>
         </div>
         <p class="quiet">聊天记录里的视频号没有分享链接：在微信里点开视频号，点「分享 → 复制链接」贴到这里。
-          用你的元宝账号下载视频，再请元宝总结，存到 <span id="channels-dir">下载文件夹</span>。</p>
+          用你的元宝账号解析后下载视频，存到 <span id="channels-dir">下载文件夹</span>。</p>
         <form class="channels-form" id="channels-form">
           <label class="sr-only" for="channels-input">视频号分享链接</label>
           <textarea id="channels-input" rows="2" maxlength="8000" placeholder="https://weixin.qq.com/sph/…（可以一次贴多条）"></textarea>
-          <button class="btn primary" type="submit">下载并总结</button>
+          <button class="btn primary" type="submit">下载</button>
         </form>
         <details class="yuanbao-manual" id="yuanbao-manual">
           <summary>手动粘贴元宝 Cookie</summary>

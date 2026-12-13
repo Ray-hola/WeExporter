@@ -340,7 +340,7 @@ for (const radio of document.querySelectorAll("input[name=session-filter]")) {
 }
 byId("sessions-refresh").addEventListener("click", loadSessions);
 
-/* ---------- 视频号：贴分享链接，用元宝下载并总结（见 wechat_yuanbao） ---------- */
+/* ---------- 视频号：贴分享链接，用元宝解析后下载（见 wechat_yuanbao） ---------- */
 // 菜单栏 app 的窗口里有 wechatMonitor 这个通道，能弹元宝登录窗口；普通浏览器里只能手动粘贴 Cookie
 const appBridge = () => window.webkit?.messageHandlers?.wechatMonitor;
 let channelsTimer = 0;
@@ -399,13 +399,6 @@ function channelRow(item) {
     if (item.cover) video.poster = src("thumb");
     video.src = src("full");
     li.append(video);
-  }
-  if (item.summary) {
-    const box = el("div", "channel-summary");
-    box.append(el("span", "eyebrow", "元宝总结"), el("p", "", item.summary));
-    li.append(box);
-  } else if (item.summary_error) {
-    li.append(el("p", "media-note", `元宝没总结出来：${item.summary_error}`));
   }
   const actions = el("div", "channel-actions");
   const reveal = el("button", "btn link", "在访达中显示");

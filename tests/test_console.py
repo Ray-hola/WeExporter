@@ -692,8 +692,6 @@ check("登录态：匿名访客（a_ 开头）不算", yb.logged_in("hy_user=u1;
 check("不是登录后的 Cookie 不存", _raises(lambda: yb.save_cookie("hy_user=a_1; hy_token=x"), ValueError) and not yb.COOKIE_FILE.exists(), None)
 yb.save_cookie("hy_user=u1;  hy_token=t1\n")
 check("Cookie 存成 600、读得回来", yb.load_cookie() == "hy_user=u1; hy_token=t1" and oct(yb.COOKIE_FILE.stat().st_mode & 0o777) == "0o600", None)
-check("流式回答只取正文", yb._chat_text([b'data: {"type":"think","content":"x"}', 'data: {"type":"text","msg":"一"}', "data: [DONE]",
-                                     'data: {"type":"text","msg":"二"}', "event: x", "data: {坏的"]) == "一二", None)
 src = tmpdir() / "v.mp4"
 src.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"x" * 100)
 dst = tmpdir() / "out.mp4"
@@ -705,43 +703,76 @@ dst2 = tmpdir() / "out2.mp4"
 check("下载：不是 mp4 就不留半截", _raises(lambda: yb.download(bad.as_uri(), dst2), yb.YuanbaoError)
       and not dst2.exists() and not dst2.with_name("out2.mp4.part").exists(), None)
 
-yb_saved = yb.public_meta, yb.video_url, yb.download, yb.summarize
+import io, ssl, urllib.error, urllib.request
+real_urlopen, yb.RETRY_WAIT = urllib.request.urlopen, 0
+calls = []
+def flaky(req, timeout=None):
+    calls.append(1)
+    if len(calls) < 3:
+        raise urllib.error.URLError(ssl.SSLEOFError())
+    return io.BytesIO(b'{"error":{"code":"20001","message":"token\xe6\x97\xa0\xe6\x95\x88"}}')
+urllib.request.urlopen = flaky
+check("网络：连上前断掉会重试；元宝说 token 无效算要登录", _raises(lambda: yb._yuanbao("/api/x", {}, "hy_user=u1; hy_token=t"), yb.LoginRequired)
+      and len(calls) == 3, calls)
+def always_drop(req, timeout=None):
+    calls.append(1)
+    raise urllib.error.URLError(ssl.SSLEOFError())
+calls.clear()
+urllib.request.urlopen = always_drop
+try:
+    yb._yuanbao("/api/x", {}, "hy_user=u1; hy_token=t")
+    dropped = None
+except yb.YuanbaoError as e:
+    dropped = e
+check("网络：一直连不上，说连不上元宝，不当成过期", type(dropped) is yb.YuanbaoError and "连不上元宝" in str(dropped) and len(calls) == 3, (dropped, calls))
+def denied(req, timeout=None):
+    calls.append(1)
+    raise urllib.error.HTTPError("https://yuanbao.tencent.com/api/x", 401, "Unauthorized", {}, None)
+calls.clear()
+urllib.request.urlopen = denied
+check("网络：服务器回 401 不重试，算要登录", _raises(lambda: yb._yuanbao("/api/x", {}, "hy_user=u1; hy_token=t"), yb.LoginRequired)
+      and len(calls) == 1, calls)
+urllib.request.urlopen = real_urlopen
+
+yb_saved = yb.public_meta, yb.video_url, yb.download
 fetched = []
 yb.public_meta = lambda sid: {"id": sid, "share_url": yb.share_url(sid), "author": "作者/甲", "description": "讲端到端",
                               "create_time": ts, "cover_url": "https://wxapp.tc.qq.com/c", "notice": ""}
-yb.video_url = lambda sid, cookie: ("https://finder.video.qq.com/v", "eid1")
+yb.video_url = lambda sid, cookie: "https://finder.video.qq.com/v"
 def fake_download(url, path, progress=lambda done, total: None, referer=""):
     fetched.append(url)
     path.write_bytes(b"\x00\x00\x00\x18ftyp" if path.suffix == ".mp4" else pic)
     progress(1, 2)
     return 8
 yb.download = fake_download
-yb.summarize = lambda sid, eid, cookie: "要点一"
 out = tmpdir()
 stages = []
 folder = yb.fetch("AbC123x", out, "c", lambda stage, done=0, total=0: stages.append(stage))
 meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
-check("全程：文件夹按日期_作者_短码，视频、封面、总结都在", folder.name == "%s_作者_甲_AbC123x" % datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-      and (folder / "video.mp4").is_file() and (folder / "cover.jpg").is_file() and meta["summary"] == "要点一"
-      and (folder / "summary.md").is_file() and "下载视频" in stages and "请元宝总结" in stages, (folder.name, meta, stages))
+check("全程：文件夹按日期_作者_短码，视频、封面、文案都在", folder.name == "%s_作者_甲_AbC123x" % datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+      and (folder / "video.mp4").is_file() and (folder / "cover.jpg").is_file() and meta["description"] == "讲端到端"
+      and "下载视频" in stages and "summary" not in meta and not (folder / "summary.md").exists(), (folder.name, meta, stages))
 fetched.clear()
 yb.fetch("AbC123x", out, "c")
 check("再来一次不重下", fetched == [], fetched)
-def broken_summary(*a):
-    raise yb.YuanbaoError("元宝对话返回 HTTP 500")
-yb.summarize = broken_summary
-folder2 = yb.fetch("Other99", out, "c")
-meta2 = json.loads((folder2 / "meta.json").read_text(encoding="utf-8"))
-check("总结失败不算整条失败，原因记下", (folder2 / "video.mp4").is_file() and meta2["summary_error"] == "元宝对话返回 HTTP 500"
-      and not meta2.get("summary"), meta2)
+resolved = []
+yb.video_url = lambda sid, cookie: resolved.append(sid) or "https://finder.video.qq.com/v"
+yb.fetch("AbC123x", out, "c")
+check("下过的不再找元宝解析", resolved == [], resolved)
+yb.fetch("Other99", out, "c")
 items = {i["id"]: i for i in yb.downloads(out)}
-check("下载列表带总结和文件", set(items) == {"AbC123x", "Other99"} and items["AbC123x"]["summary"] == "要点一"
+check("下载列表带文案和文件", set(items) == {"AbC123x", "Other99"} and items["AbC123x"]["description"] == "讲端到端"
       and items["AbC123x"]["video"] and items["AbC123x"]["cover"], items)
 check("取文件只认下一层的视频和封面", yb.file_in(out, folder.name, "video.mp4") == folder / "video.mp4"
       and _raises(lambda: yb.file_in(out, "../x", "video.mp4"), yb.YuanbaoError)
       and _raises(lambda: yb.file_in(out, folder.name, "meta.json"), yb.YuanbaoError)
       and _raises(lambda: yb.file_in(out, ".hidden", "video.mp4"), yb.YuanbaoError), None)
-yb.public_meta, yb.video_url, yb.download, yb.summarize = yb_saved
+def need_login(sid, cookie):
+    raise yb.LoginRequired("元宝登录过期了，重新登录一下。")
+yb.video_url = need_login
+out3 = tmpdir()
+check("要登录时不留空文件夹", _raises(lambda: yb.fetch("NoLogin1", out3, "c"), yb.LoginRequired) and not any(out3.iterdir()), None)
+yb.public_meta, yb.video_url, yb.download = yb_saved
 
 logged = [False]
 def fake_fetch(sid, out_dir, cookie, progress):

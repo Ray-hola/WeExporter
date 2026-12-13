@@ -219,8 +219,6 @@ input:focus-visible, textarea:focus-visible { outline-offset: 0; }
 .channel .meta b { color: var(--ink-2); font-weight: 600; margin-right: 6px; }
 .channel .body { white-space: pre-wrap; overflow-wrap: anywhere; }
 .channel-video { display: block; width: min(100%, 360px); max-height: 480px; border-radius: 10px; background: #000; }
-.channel-summary { display: grid; gap: 6px; padding: 12px 14px; border-radius: 10px; background: var(--sunken); }
-.channel-summary p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .channel .media-note { color: var(--ink-3); font-size: .85rem; }
 .channel-actions { display: flex; flex-wrap: wrap; gap: 16px; font-size: .85rem; }
 .channel-job { display: flex !important; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-size: .9rem; }

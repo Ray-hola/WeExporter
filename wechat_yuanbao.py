@@ -1,9 +1,9 @@
-"""视频号分享链接 → 视频、封面、元数据，再请元宝总结。控制台的「视频号」页用。
+"""视频号分享链接 → 视频、封面、元数据。控制台的「视频号」页用。
 
 聊天记录里的视频号消息没有分享链接（只有 objectId），要在微信里点「分享 → 复制链接」贴进来。
 解析：带元宝网页端的登录态请求元宝的「解析视频号链接」，拿到临时凭据，再向视频号公开预览页的接口
 换出可直接播放的 mp4 地址（不加密）。思路来自 ltaoo/wx_channels_download 和 ythx-101/sph-download（MIT）。
-总结：新建一个元宝对话，把视频号作为附件发过去请它总结，读完流式回答后删掉这个对话。
+不做总结：元宝网页端的对话接口要带腾讯的设备签名（X-Uskey）、还查自动化，脚本发的消息一律回「服务繁忙」，不去绕。
 这些都是元宝、视频号网页端自己用的接口，不是公开 API，随时可能变。
 
 登录态是元宝网页端的 Cookie，要有 hy_user、hy_token（hy_user 以 a_ 开头的是匿名访客，不算登录），
@@ -32,12 +32,11 @@ YUANBAO = "https://yuanbao.tencent.com"
 PREVIEW = "https://channels.weixin.qq.com"
 FEED_API = PREVIEW + "/finder-preview/api/feed/get_feed_info"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-AGENT_ID = "naQivTmsDa"  # 元宝网页端的默认助手
 MAX_VIDEO = 1024 * 1024 * 1024
-AUTH_CODES = {"20000", "401", "1001", "20036"}  # 元宝表示「没登录 / 登录过期」的业务码
+RETRY_WAIT = 1  # 秒，连接断掉后第 n 次重试前等 n 倍
+AUTH_CODES = {"20000", "20001", "401", "1001", "20036"}  # 元宝表示「没登录 / 登录过期」的业务码
 SHARE_ID = re.compile(r"weixin\.qq\.com/sph/([A-Za-z0-9_-]{4,40})|finder-preview/pages/sph\?[^#\s]*?\bid=([A-Za-z0-9_-]{4,40})")
 FOLDER = re.compile(r"[^/\\\x00]{1,120}")
-SUMMARY_PROMPT = "请总结这个视频号视频：先用一句话说它讲了什么，再分条列出要点和提到的具体数据、公司、产品，最后说明适合谁看。"
 
 
 class YuanbaoError(Exception):
@@ -94,9 +93,23 @@ def share_url(short_id: str) -> str:
     return f"https://weixin.qq.com/sph/{short_id}"
 
 
+def _open(req, timeout: int):
+    """urlopen，连上之前就断掉（本机走代理，偶尔握手断开）再试，最多 3 次。
+    这时请求还没交给服务器，重试不会重复提交；服务器回了错误（HTTPError）不重试。"""
+    for attempt in range(3):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError:
+            if attempt == 2:
+                raise
+            time.sleep(RETRY_WAIT * (attempt + 1))
+
+
 def _post(url: str, payload: dict, headers: dict, timeout: int = 20) -> dict:
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _open(req, timeout) as r:
         return json.load(r)
 
 
@@ -121,6 +134,8 @@ def _yuanbao(path: str, payload: dict, cookie: str, timeout: int = 20) -> dict:
         if e.code in (401, 403):
             raise LoginRequired("元宝登录过期了，重新登录一下。") from None
         raise YuanbaoError(f"元宝返回 HTTP {e.code}") from None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise YuanbaoError(f"连不上元宝（{type(getattr(e, 'reason', e)).__name__}）") from None
     _check_auth((got.get("error") or {}).get("code") or got.get("code"))
     return got
 
@@ -150,7 +165,7 @@ def public_meta(short_id: str) -> dict:
 
 
 def video_url(short_id: str, cookie: str) -> tuple:
-    """(可直接下载的 mp4 地址, export_id)。export_id 是元宝认的视频号编号，总结时用。"""
+    """可直接下载的 mp4 地址（有时效，拿到就下）。"""
     got = _yuanbao("/api/weixin/get_parse_result", {"type": "video_channel_url", "url": share_url(short_id), "scene": 1}, cookie)
     data = got.get("data") or {}
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(data.get("playable_url") or "").query)
@@ -178,7 +193,7 @@ def video_url(short_id: str, cookie: str) -> tuple:
                info.get("videoUrl"))
     if not url:
         raise YuanbaoError("这条是图文，没有视频")
-    return url, export_id
+    return url
 
 
 def download(url: str, path: Path, progress=lambda done, total: None, referer: str = PREVIEW + "/") -> int:
@@ -187,7 +202,7 @@ def download(url: str, path: Path, progress=lambda done, total: None, referer: s
     part = path.with_name(path.name + ".part")
     done = 0
     try:
-        with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:
+        with _open(req, 60) as r, open(part, "wb") as f:
             total = int(r.headers.get("Content-Length") or 0)
             if total > MAX_VIDEO:
                 raise YuanbaoError("视频超过 1 GB，不下了")
@@ -206,60 +221,6 @@ def download(url: str, path: Path, progress=lambda done, total: None, referer: s
     return done
 
 
-# ---------- 总结 ----------
-
-def _chat_text(lines) -> str:
-    """元宝的流式回答：一行一个 data: {...}，正文在 type=text 的 msg 里（思考过程是别的 type，不要）。"""
-    parts = []
-    for line in lines:
-        line = line.decode("utf-8", "replace").strip() if isinstance(line, bytes) else line.strip()
-        if not line.startswith("data:"):
-            continue
-        body = line[5:].strip()
-        if not body.startswith("{"):
-            continue
-        try:
-            obj = json.loads(body)
-        except ValueError:
-            continue
-        if obj.get("type") == "text":
-            parts.append(obj.get("msg") or "")
-    return "".join(parts).strip()
-
-
-def _ask(conv: str, prompt: str, multimedia: list, cookie: str) -> str:
-    body = {"model": "gpt_175B_0404", "prompt": prompt, "plugin": "Adaptive", "displayPrompt": prompt, "displayPromptType": 1,
-            "options": {"imageIntention": {"needIntentionModel": True, "backendUpdateFlag": 2, "intentionStatus": True}},
-            "multimedia": multimedia, "agentId": AGENT_ID, "supportHint": 1, "version": "v2",
-            "chatModelId": "hunyuan_gpt_175B_0404"}
-    req = urllib.request.Request(f"{YUANBAO}/api/chat/{conv}", data=json.dumps(body).encode(),
-                                 headers=_yuanbao_headers(cookie), method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=180) as r:
-            return _chat_text(r)
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            raise LoginRequired("元宝登录过期了，重新登录一下。") from None
-        raise YuanbaoError(f"元宝对话返回 HTTP {e.code}") from None
-
-
-def summarize(short_id: str, export_id: str, cookie: str, prompt: str = SUMMARY_PROMPT) -> str:
-    """新建一个元宝对话请它总结，用完删掉。先把视频号作为附件发（元宝网页端转发视频号就是这样），
-    不认的话再把链接写进问题里。"""
-    conv = _yuanbao("/api/user/agent/conversation/create", {"agentId": AGENT_ID}, cookie).get("id")
-    if not conv:
-        raise YuanbaoError("元宝没能新建对话")
-    try:
-        attached = [{"type": "finderFeed", "exportId": export_id, "url": share_url(short_id)}]
-        return (_ask(conv, prompt, attached, cookie)
-                or _ask(conv, f"{prompt}\n{share_url(short_id)}", [], cookie))
-    finally:
-        try:
-            _yuanbao("/api/user/agent/conversation/v1/clear", {"conversationIds": [conv], "uiOptions": {"noToast": True}}, cookie)
-        except YuanbaoError:
-            pass
-
-
 # ---------- 一条链接走完全程 ----------
 
 def folder_name(meta: dict) -> str:
@@ -269,19 +230,18 @@ def folder_name(meta: dict) -> str:
 
 
 def fetch(short_id: str, out_dir: Path, cookie: str, progress=lambda stage, done=0, total=0: None) -> Path:
-    """解析、下载视频和封面、请元宝总结，都存进 out_dir/<日期_作者_短码>/。已经下过的不重下。
-    总结失败不算整条失败，原因记在 meta.json 里。"""
+    """解析、下载视频和封面，存进 out_dir/<日期_作者_短码>/。已经下过的不重下，也不再找元宝。"""
     progress("读取视频信息")
     meta = public_meta(short_id)
     folder = out_dir / folder_name(meta)
-    folder.mkdir(parents=True, exist_ok=True)
     meta_file = folder / "meta.json"
     old = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.is_file() else {}
     meta = {**old, **meta}
-    progress("请元宝解析")
-    url, export_id = video_url(short_id, cookie)
     video = folder / "video.mp4"
     if not video.is_file():
+        progress("请元宝解析")
+        url = video_url(short_id, cookie)
+        folder.mkdir(parents=True, exist_ok=True)  # 解析成功再建，要登录时不留空文件夹
         download(url, video, lambda done, total: progress("下载视频", done, total))
     if meta.get("cover_url") and not (folder / "cover.jpg").is_file():
         try:
@@ -290,18 +250,6 @@ def fetch(short_id: str, out_dir: Path, cookie: str, progress=lambda stage, done
             pass
     meta.update(size=video.stat().st_size, downloaded_at=old.get("downloaded_at") or int(time.time()))
     meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    if not meta.get("summary"):
-        progress("请元宝总结")
-        try:
-            meta["summary"] = summarize(short_id, export_id, cookie)
-            meta["summary_error"] = "" if meta["summary"] else "元宝没有回答"
-        except LoginRequired:
-            raise
-        except (OSError, YuanbaoError) as e:
-            meta["summary_error"] = str(e) or type(e).__name__
-        meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        if meta.get("summary"):
-            (folder / "summary.md").write_text(f"# {meta['author']}\n\n{meta['share_url']}\n\n{meta['summary']}\n", encoding="utf-8")
     return folder
 
 
@@ -317,7 +265,7 @@ def downloads(out_dir: Path) -> list:
         items.append({"folder": folder.name, "id": meta.get("id", ""), "share_url": meta.get("share_url", ""),
                       "author": meta.get("author", ""), "description": meta.get("description", ""),
                       "create_time": meta.get("create_time", 0), "downloaded_at": meta.get("downloaded_at", 0),
-                      "size": meta.get("size", 0), "summary": meta.get("summary", ""), "summary_error": meta.get("summary_error", ""),
+                      "size": meta.get("size", 0),
                       "video": (folder / "video.mp4").is_file(), "cover": (folder / "cover.jpg").is_file()})
     return sorted(items, key=lambda x: x["downloaded_at"], reverse=True)
 
