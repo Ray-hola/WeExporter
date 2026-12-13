@@ -340,13 +340,132 @@ for (const radio of document.querySelectorAll("input[name=session-filter]")) {
 }
 byId("sessions-refresh").addEventListener("click", loadSessions);
 
-/* ---------- 两条路径：增量监控 / 查询历史 ---------- */
+/* ---------- 视频号：贴分享链接，用元宝下载并总结（见 wechat_yuanbao） ---------- */
+// 菜单栏 app 的窗口里有 wechatMonitor 这个通道，能弹元宝登录窗口；普通浏览器里只能手动粘贴 Cookie
+const appBridge = () => window.webkit?.messageHandlers?.wechatMonitor;
+let channelsTimer = 0;
+
+async function loadChannels() {
+  clearTimeout(channelsTimer);
+  let data;
+  try {
+    data = await api("channels");
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
+  renderChannels(data);
+  if (location.hash === "#channels" && data.jobs.some((j) => j.state === "排队" || j.state === "进行中")) {
+    channelsTimer = setTimeout(loadChannels, 2000);
+  }
+}
+
+function renderChannels(data) {
+  const {logged_in: loggedIn, expired} = data.yuanbao;
+  const ok = loggedIn && !expired;
+  const state = byId("yuanbao-state");
+  state.textContent = expired ? "元宝登录过期了" : loggedIn ? "元宝已登录" : "还没登录元宝";
+  state.dataset.tone = ok ? "" : "error";
+  const login = byId("yuanbao-login");
+  login.textContent = ok ? "重新登录元宝" : "登录元宝";
+  login.className = ok ? "btn ghost" : "btn primary";
+  byId("channels-dir").textContent = data.out_dir;
+  if (!changed("channels", [data.jobs, data.items])) return;
+  const rows = data.jobs.filter((j) => j.state !== "完成").map(jobRow).concat(data.items.map(channelRow));
+  byId("channels-list").replaceChildren(...rows);
+  byId("channels-empty").hidden = rows.length > 0;
+}
+
+function jobRow(job) {
+  const li = el("li", "channel-job");
+  li.dataset.state = job.state;
+  const pct = job.total ? `${Math.round((job.done / job.total) * 100)}%` : "";
+  const what = job.state === "进行中" ? [job.stage, pct].filter(Boolean).join(" ") : job.state;
+  li.append(el("span", "", `weixin.qq.com/sph/${job.id}`), el("span", "quiet", what + (job.error ? `：${job.error}` : "")));
+  return li;
+}
+
+function channelRow(item) {
+  const li = el("li", "channel");
+  const src = (v) => `/api/media?k=channels&p=${encodeURIComponent(item.folder)}&v=${v}`;
+  const head = el("div", "meta");
+  head.append(el("b", "", item.author || "视频号"));
+  if (item.create_time) head.append(new Date(item.create_time * 1000).toLocaleDateString("zh-CN"));
+  li.append(head);
+  if (item.description) li.append(el("p", "body", item.description));
+  if (item.video) {
+    const video = el("video", "channel-video");
+    Object.assign(video, {controls: true, preload: "none", playsInline: true});
+    if (item.cover) video.poster = src("thumb");
+    video.src = src("full");
+    li.append(video);
+  }
+  if (item.summary) {
+    const box = el("div", "channel-summary");
+    box.append(el("span", "eyebrow", "元宝总结"), el("p", "", item.summary));
+    li.append(box);
+  } else if (item.summary_error) {
+    li.append(el("p", "media-note", `元宝没总结出来：${item.summary_error}`));
+  }
+  const actions = el("div", "channel-actions");
+  const reveal = el("button", "btn link", "在访达中显示");
+  reveal.type = "button";
+  reveal.addEventListener("click", () => api("channels-reveal", {folder: item.folder}).catch((e) => toast(e.message, "error")));
+  const link = el("a", "btn link", "原视频号链接");
+  Object.assign(link, {href: item.share_url, target: "_blank", rel: "noopener noreferrer"});
+  actions.append(reveal, link);
+  li.append(actions);
+  return li;
+}
+
+byId("channels-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = byId("channels-input");
+  try {
+    const r = await api("channels-add", {text: input.value});
+    toast(r.added ? `排进队了 ${r.added} 条` : "这些已经在队里了");
+    input.value = "";
+    loadChannels();
+  } catch (error) {
+    toast(error.message, "error");
+  }
+});
+
+byId("yuanbao-login").addEventListener("click", () => {
+  if (appBridge()) {
+    appBridge().postMessage({action: "yuanbao-login"});
+    toast("在弹出的窗口里登录元宝，登录好会自动保存。");
+  } else {
+    byId("yuanbao-manual").open = true;
+    byId("yuanbao-cookie").focus();
+  }
+});
+
+byId("yuanbao-cookie-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    await api("yuanbao-cookie", {cookie: byId("yuanbao-cookie").value});
+    byId("yuanbao-cookie").value = "";
+    byId("yuanbao-manual").open = false;
+    toast("元宝登录信息存好了");
+    loadChannels();
+  } catch (error) {
+    toast(error.message, "error");
+  }
+});
+// app 存好登录信息后发这个事件
+window.addEventListener("yuanbao-login", loadChannels);
+
+/* ---------- 三条路径：增量监控 / 查询历史 / 视频号 ---------- */
 function route() {
-  const history = location.hash === "#history";
-  byId("monitor-view").hidden = history;
-  byId("history-view").hidden = !history;
-  byId("nav-monitor").setAttribute("aria-current", history ? "false" : "page");
-  byId("nav-history").setAttribute("aria-current", history ? "page" : "false");
+  const page = ["#history", "#channels"].includes(location.hash) ? location.hash : "#monitor";
+  byId("monitor-view").hidden = page !== "#monitor";
+  byId("history-view").hidden = page !== "#history";
+  byId("channels-view").hidden = page !== "#channels";
+  for (const id of ["monitor", "history", "channels"]) {
+    byId("nav-" + id).setAttribute("aria-current", page === "#" + id ? "page" : "false");
+  }
+  if (page === "#channels") loadChannels();
 }
 window.addEventListener("hashchange", route);
 route();
@@ -471,7 +590,7 @@ function renderHistory(keepScroll) {
 
 // 图片、视频、表情消息末尾的 ⟦img:路径⟧ 之类标记换成缩略图（见 wechat_cli_plus.install_media）。
 // 缩略图取不到（没有图片密钥、解不开）就整个去掉，只留文字；⟦absent:img⟧ 是本机还没有这个文件，给一行提示
-const MEDIA_RE = / ⟦(img|video|sticker|voice|file|absent):([\w/-]+)⟧$/;
+const MEDIA_RE = / ⟦(img|video|sticker|finder|voice|file|absent):([\w/-]+)⟧$/;
 const ABSENT = {
   img: "这张图还没下载到本机：在微信里翻到这条消息，再回来重新查询。",
   video: "这段视频还没下载到本机：在微信里点开它，再回来重新查询。",
@@ -483,6 +602,7 @@ function mediaNode(kind, token, body) {
   if (kind === "absent") return ABSENT[token] ? el("span", "media-note", ABSENT[token]) : "";
   if (kind === "sticker") return stickerImage(token, body);
   if (kind === "voice") return voicePlayer(token);
+  if (kind === "finder") return mediaThumb("finder", token);  // 视频号只有封面，视频本身放不了
   if (kind === "file") return fileLink(token);
   return mediaThumb(kind, token);
 }
@@ -522,7 +642,7 @@ function mediaThumb(kind, path) {
   const button = el("button", "media-thumb");
   button.type = "button";
   button.dataset.kind = kind;
-  button.setAttribute("aria-label", kind === "video" ? "播放视频" : "查看大图");
+  button.setAttribute("aria-label", kind === "video" ? "播放视频" : kind === "finder" ? "查看视频号封面" : "查看大图");
   const img = el("img");
   img.alt = "";
   img.loading = "lazy";

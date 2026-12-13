@@ -158,7 +158,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var recheckItem = item("重新检查", #selector(recheck))
     lazy var loginItem = item("登录时自动打开", #selector(toggleLogin))
     lazy var logItem = item("查看日志", #selector(openLog))
-    lazy var console = ConsoleWindow()
+    lazy var console: ConsoleWindow = {
+        let window = ConsoleWindow()
+        window.onMessage = { [weak self] body in
+            if body["action"] as? String == "yuanbao-login" { self?.openYuanbaoLogin() }
+        }
+        return window
+    }()
+    var yuanbao: YuanbaoLogin?
 
     func item(_ title: String, _ action: Selector, _ key: String = "") -> NSMenuItem {
         let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
@@ -251,7 +258,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if was != .ready {
                 console.reloadIfWaiting()
                 // 自测：对没在跑的监控发一次「停止」，看控制台认不认 app 带的 Origin 和令牌
-                if ProcessInfo.processInfo.environment["WECHAT_MONITOR_SELFTEST"] != nil && !fresh.running { post("monitor-stop") { _ in } }
+                if ProcessInfo.processInfo.environment["WECHAT_MONITOR_SELFTEST"] != nil {
+                    if !fresh.running { post("monitor-stop") { _ in } }
+                    openYuanbaoLogin()
+                }
             }
         } else if answered {
             status = Status(.down, error: "\(port) 端口被别的程序占用")
@@ -367,13 +377,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 和页面一样带 Origin 和令牌，控制台才认
-    func post(_ action: String, done: @escaping (String?) -> Void) {
+    func post(_ action: String, _ payload: [String: Any] = [:], done: @escaping (String?) -> Void) {
         var request = URLRequest(url: base.appendingPathComponent("api/" + action), timeoutInterval: 30)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(base.absoluteString, forHTTPHeaderField: "Origin")
         request.setValue(status.csrf, forHTTPHeaderField: "X-Console-Token")
-        request.httpBody = Data("{}".utf8)
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         session.dataTask(with: request) { data, response, error in
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
@@ -421,6 +431,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openLog() { NSWorkspace.shared.open(logURL) }
 
+    /// 控制台「登录元宝」：每次都开一个新窗口（Cookie 不落盘），登录好由控制台后端存起来
+    func openYuanbaoLogin() {
+        if let open = yuanbao, open.window.isVisible {
+            open.window.makeKeyAndOrderFront(nil)
+            return
+        }
+        let login = YuanbaoLogin { [weak self] cookie, done in
+            self?.post("yuanbao-cookie", ["cookie": cookie]) { error in
+                if error == nil {
+                    note("元宝登录信息已保存")
+                    self?.console.web.evaluateJavaScript("window.dispatchEvent(new Event('yuanbao-login'))")
+                }
+                done(error)
+            }
+        }
+        yuanbao = login
+        login.show()
+    }
+
     func alert(_ title: String, _ text: String, offerConsole: Bool = false) {
         let a = NSAlert()
         a.messageText = title
@@ -464,9 +493,13 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
     private var showingConsole = false
     private var destinations: [ObjectIdentifier: URL] = [:]
 
+    var onMessage: (([String: Any]) -> Void)?
+
     override init() {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
+        let bridge = Bridge()
+        config.userContentController.add(bridge, name: "wechatMonitor")
         web = WKWebView(frame: .zero, configuration: config)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 820),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -479,6 +512,7 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
         window.setFrameAutosaveName("ConsoleWindow")
         web.navigationDelegate = self
         web.uiDelegate = self
+        bridge.handle = { [weak self] body in self?.onMessage?(body) }
         load()
     }
 
@@ -583,5 +617,99 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         destinations.removeValue(forKey: ObjectIdentifier(download))
         note("下载失败：\(error.localizedDescription)")
+    }
+}
+
+/// 控制台页面发给 app 的消息（window.webkit.messageHandlers.wechatMonitor）。只认 127.0.0.1 上控制台自己的页面。
+final class Bridge: NSObject, WKScriptMessageHandler {
+    var handle: (([String: Any]) -> Void)?
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, origin.host == "127.0.0.1", origin.port == port,
+              let body = message.body as? [String: Any] else { return }
+        handle?(body)
+    }
+}
+
+/// 元宝登录窗口：你在里面登录，一看到登录后的 Cookie（hy_user 不以 a_ 开头、有 hy_token）就交给控制台存起来，然后关掉。
+/// 用不落盘的 Cookie 存储，每次都是干净的登录页，不会把过期的旧登录又存一遍。
+final class YuanbaoLogin: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+    static let host = "yuanbao.tencent.com"
+    let window: NSWindow
+    let web: WKWebView
+    let save: (String, @escaping (String?) -> Void) -> Void
+    private var timer: Timer?
+    private var saving = false
+    private var sawPage = false
+
+    init(save: @escaping (String, @escaping (String?) -> Void) -> Void) {
+        self.save = save
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        web = WKWebView(frame: .zero, configuration: config)
+        // 不带 Safari 字样的 UA 有的网站会当成不支持的浏览器
+        web.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 760),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        super.init()
+        window.title = "登录元宝（登录好会自动保存并关掉这个窗口）"
+        window.isReleasedWhenClosed = false
+        window.contentView = web
+        window.center()
+        window.delegate = self
+        web.navigationDelegate = self
+        web.uiDelegate = self
+    }
+
+    func show() {
+        web.load(URLRequest(url: URL(string: "https://\(Self.host)/")!))
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.check() }
+        note("元宝登录窗口：打开")
+    }
+
+    private func check() {
+        guard !saving else { return }
+        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self, !self.saving else { return }
+            // 浏览器访问 yuanbao.tencent.com 时会带上的那些（域名相同或是它的上级域）
+            let mine = cookies.filter { c in
+                let domain = c.domain.hasPrefix(".") ? String(c.domain.dropFirst()) : c.domain
+                return Self.host == domain || Self.host.hasSuffix("." + domain)
+            }
+            let map = Dictionary(mine.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first })
+            let user = map["hy_user"] ?? ""
+            if !self.sawPage && !user.isEmpty {
+                self.sawPage = true
+                note("元宝登录窗口：页面打开了，" + (user.hasPrefix("a_") ? "现在是访客，等你登录" : "已经是登录状态"))
+            }
+            guard !user.isEmpty, !user.hasPrefix("a_"), !(map["hy_token"] ?? "").isEmpty else { return }
+            self.saving = true
+            self.save(mine.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")) { error in
+                if let error {
+                    self.timer?.invalidate()
+                    let a = NSAlert()
+                    a.messageText = "没能保存元宝登录"
+                    a.informativeText = error
+                    a.beginSheetModal(for: self.window) { _ in }
+                } else {
+                    self.window.close()
+                }
+            }
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    // 登录页可能新开窗口（扫码、第三方登录），都留在这个窗口里
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        webView.load(action.request)
+        return nil
     }
 }

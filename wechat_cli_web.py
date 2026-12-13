@@ -8,11 +8,13 @@ from pathlib import Path
 import re
 import functools
 import secrets
+import subprocess
 from threading import Event, Thread
 import time
 from urllib.parse import parse_qs, quote, urlsplit
 
 import wechat_links
+import wechat_yuanbao
 import wechat_media
 import wechat_pipeline as pipeline
 from wechat_destinations import DestinationError, DestinationStore
@@ -25,12 +27,19 @@ ASSETS = {
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
 POST_ACTIONS = {"init", "image-key", "watch", "history", "export", "export-links", "monitor-start", "monitor-stop",
+                "channels-add", "channels-reveal", "yuanbao-cookie",
                 "destination-add", "destination-delete", "destination-test"}
 MAX_BODY = 16 * 1024
 EXPORT_MAX = 20000  # 按会话导出的上限
 EXPORT_SEARCH_MAX = 5000  # 关键词导出的上限（search 每页 500，越往后越慢）
 SESSION_LIST_MAX = 5000  # 页面上列全部会话；监控轮询仍只看最近 50 个（有新消息的一定排在前面）
 SPECIAL_NAMES = {"filehelper": "文件传输助手"}  # 通讯录里没有备注时，上游只显示 username
+
+
+def folder_entry(username: str) -> bool:
+    """微信收公众号、服务号、客服消息的文件夹入口（brandsessionholder、@opencustomerservicemsg 等）：
+    会话列表里有，但本身没有消息，点了只会报「找不到聊天对象」，控制台里不列。"""
+    return username.endswith("sessionholder") or username.startswith("@")
 TYPE_NAMES = {"text": "文本", "link": "链接", "file": "文件", "image": "图片", "voice": "语音", "video": "视频",
               "sticker": "表情", "location": "位置", "call": "通话", "system": "系统消息"}
 
@@ -40,7 +49,7 @@ def cli_bin() -> str:
 
 
 def error_message(error) -> str:
-    if isinstance(error, (pipeline.PipelineError, DestinationError)):
+    if isinstance(error, (pipeline.PipelineError, DestinationError, wechat_yuanbao.YuanbaoError)):
         return str(error)
     if isinstance(error, PermissionError):
         return "本机目录无法写入设置，请使用可写的项目目录。"
@@ -56,6 +65,7 @@ class App:
         self.destinations = DestinationStore(config_path.with_name("destinations.json"))
         self.monitor = Monitor(cli_bin(), self.destinations, config_path.with_name("monitor-state.json"))
         self.links_before = config_path.with_name("links-before")  # 进群前的链接，见 wechat_links
+        self.channels = wechat_yuanbao.Jobs(wechat_yuanbao.OUT_DIR)  # 视频号下载，见 wechat_yuanbao
 
     def state(self) -> dict:
         return {"setup": pipeline.setup_status(cli_bin()), "monitor": self.monitor.status(),
@@ -69,7 +79,7 @@ class App:
             "is_group": bool(r.get("is_group")),
             "unread": r.get("unread", 0), "last_message": r.get("last_message", ""),
             "time": r.get("time", ""), "watched": r["username"] in watched,
-        } for r in rows]}
+        } for r in rows if not folder_entry(r["username"])]}
 
     def action(self, name: str, data: dict) -> dict:
         if name == "init":
@@ -91,6 +101,22 @@ class App:
                     "has_more": len(msgs) == pipeline.PAGE_SIZE, "search": bool(query["keyword"])}
         if name == "export":
             return self.export(data)
+        if name == "channels-add":
+            text = data.get("text")
+            if not isinstance(text, str) or len(text) > 8000:
+                raise ValueError("请贴视频号分享链接。")
+            return {"added": self.channels.add(text)}
+        if name == "yuanbao-cookie":
+            cookie = data.get("cookie")
+            if not isinstance(cookie, str) or len(cookie) > 12000:
+                raise ValueError("Cookie 不对。")
+            wechat_yuanbao.save_cookie(cookie)
+            self.channels.resume()
+            return {"logged_in": True}
+        if name == "channels-reveal":
+            folder = wechat_yuanbao.file_in(self.channels.out_dir, str(data.get("folder", "")), "video.mp4")
+            subprocess.run(["open", "-R", str(folder)], check=False, timeout=10)
+            return {"ok": True}
         if name == "export-links":
             chat = self.query(data)["chat"]
             if not chat:
@@ -209,6 +235,11 @@ def make_server(config_path: Path, port: int):
                     self.reply(200, app.sessions())
                 except pipeline.PipelineError as e:
                     self.reply(400, {"error": str(e)})
+            elif self.path == "/api/channels":
+                out = app.channels.out_dir
+                self.reply(200, {"yuanbao": {"logged_in": wechat_yuanbao.logged_in(wechat_yuanbao.load_cookie()),
+                                             "expired": app.channels.expired},
+                                 "jobs": app.channels.status(), "items": wechat_yuanbao.downloads(out), "out_dir": str(out)})
             elif self.path == "/api/destinations":
                 self.reply(200, {"destinations": app.destinations.public()})
             elif self.path.startswith("/api/media?"):
@@ -250,13 +281,20 @@ def make_server(config_path: Path, port: int):
                 self.reply(200, app.action(action, data))
             except pipeline.PipelineError as e:
                 self.reply(502, {"error": str(e)})
-            except (ValueError, DestinationError, OSError) as e:
+            except (ValueError, DestinationError, OSError, wechat_yuanbao.YuanbaoError) as e:
                 self.reply(400, {"error": error_message(e)})
 
         def media(self):
-            """/api/media?k=img|video|sticker|voice|file&p=相对路径或标记&v=thumb|full：
-            解密后的图片、视频缩略图、可拖动的视频、代取的表情、转好的语音，或下载原文件。"""
+            """/api/media?k=img|video|sticker|finder|voice|file&p=相对路径或标记&v=thumb|full：
+            解密后的图片、视频缩略图、可拖动的视频、代取的表情、视频号封面、转好的语音，或下载原文件。"""
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            if q.get("k") == "channels":  # 下载好的视频号，不用读微信
+                try:
+                    full = q.get("v") == "full"
+                    path = wechat_yuanbao.file_in(app.channels.out_dir, q.get("p", ""), "video.mp4" if full else "cover.jpg")
+                except wechat_yuanbao.YuanbaoError as e:
+                    return self.reply(404, {"error": str(e)})
+                return self.send_file(path, "video/mp4" if full else "image/jpeg")
             msg = wechat_media.msg_dir()
             try:
                 if not msg:
@@ -265,6 +303,8 @@ def make_server(config_path: Path, port: int):
                     raw, mime = wechat_media.image(msg, q.get("p", ""), q.get("v") == "full", wechat_media.load_key())
                 elif q.get("k") == "sticker":
                     raw, mime = wechat_media.sticker(q.get("p", ""))
+                elif q.get("k") == "finder":
+                    raw, mime = wechat_media.finder(msg, q.get("p", ""), q.get("v") == "full")
                 elif q.get("k") == "voice":
                     return self.send_ranged(voice_wav(cli_bin(), q.get("p", "")), "audio/wav")
                 elif q.get("k") == "file":

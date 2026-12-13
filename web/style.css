@@ -137,12 +137,13 @@ code, pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .
 .pane-head .quiet[data-tone="error"] { color: var(--error); }
 
 .filters { display: flex; gap: 10px; margin-bottom: 6px; }
-input[type=search], input[type=text], input[type=url], input[type=password] {
+input[type=search], input[type=text], input[type=url], input[type=password], textarea {
   width: 100%; min-height: 36px; padding: 0 12px; border-radius: 10px;
   border: 1px solid var(--line-strong); background: var(--surface);
 }
-input::placeholder { color: var(--ink-3); }
-input:focus-visible { outline-offset: 0; }
+textarea { padding: 8px 12px; resize: vertical; font: inherit; line-height: 1.5; field-sizing: content; max-height: 40vh; }
+input::placeholder, textarea::placeholder { color: var(--ink-3); }
+input:focus-visible, textarea:focus-visible { outline-offset: 0; }
 
 .seg { display: inline-flex; flex: none; padding: 3px; border-radius: 999px; background: var(--sunken); }
 .seg label { position: relative; }
@@ -201,6 +202,29 @@ input:focus-visible { outline-offset: 0; }
 .activity .detail { color: var(--ink-2); overflow-wrap: anywhere; }
 .activity li[data-kind="sent"] .detail { color: var(--ink); }
 .activity li[data-kind="error"] .detail { color: var(--error); }
+
+/* ---------- 视频号 ---------- */
+.channels { display: grid; gap: 20px; max-width: 880px; }
+.channels .pane-head .quiet[data-tone="error"] { color: var(--error); }
+.channels-form { display: flex; align-items: flex-end; gap: 10px; margin-top: 12px; }
+.channels-form textarea { flex: 1; min-width: 0; }
+.yuanbao-manual { margin-top: 14px; font-size: .875rem; }
+.yuanbao-manual summary { cursor: pointer; color: var(--ink-2); width: fit-content; }
+.yuanbao-manual summary:hover { color: var(--ink); }
+.yuanbao-manual p { margin-top: 8px; }
+.channel-list { display: grid; }
+.channel-list > li { display: grid; gap: 8px; padding: 14px 0; }
+.channel-list > li + li { border-top: 1px solid var(--line); }
+.channel .meta { font-size: .78rem; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.channel .meta b { color: var(--ink-2); font-weight: 600; margin-right: 6px; }
+.channel .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.channel-video { display: block; width: min(100%, 360px); max-height: 480px; border-radius: 10px; background: #000; }
+.channel-summary { display: grid; gap: 6px; padding: 12px 14px; border-radius: 10px; background: var(--sunken); }
+.channel-summary p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.channel .media-note { color: var(--ink-3); font-size: .85rem; }
+.channel-actions { display: flex; flex-wrap: wrap; gap: 16px; font-size: .85rem; }
+.channel-job { display: flex !important; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-size: .9rem; }
+.channel-job[data-state="失败"] .quiet, .channel-job[data-state="要登录"] .quiet { color: var(--error); }
 
 /* ---------- 查询历史 ---------- */
 .history { display: grid; gap: 20px; align-items: start; }

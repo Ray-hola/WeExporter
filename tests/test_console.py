@@ -97,6 +97,12 @@ t = plus.format_card("<msg><appmsg><title>截断的卡片</title><type>5</type><
 check("XML 不完整时用正则兜底", t == "[卡片] 截断的卡片\nhttps://mp.weixin.qq.com/s/Trunc1", t)
 check("拒绝 DOCTYPE", plus.format_card("<!DOCTYPE x [<!ENTITY a 'b'>]><msg><appmsg><title>&a;</title></appmsg></msg>") is None, None)
 check("不是卡片返回 None 交回上游", plus.format_card("普通文字") is None, None)
+FEED = ("<msg><appmsg><title>当前微信版本不支持展示该内容</title><type>51</type><finderFeed><nickname>作者</nickname><desc>讲端到端</desc>"
+        "<mediaCount>%s</mediaCount><mediaList><media><mediaType>%s</mediaType><videoPlayDuration>83</videoPlayDuration>"
+        "<coverUrl>https://wxapp.tc.qq.com/251/20304/c?encfilekey=a&amp;token=b</coverUrl><thumbUrl>http://evil.example/t</thumbUrl>"
+        "</media></mediaList></finderFeed></appmsg></msg>")
+check("视频号：作者、描述、时长", plus.format_card(FEED % (1, 4)) == "[视频号] 作者：讲端到端（1:23）", plus.format_card(FEED % (1, 4)))
+check("视频号图文：几张图", plus.format_card(FEED % (9, 2)) == "[视频号] 作者：讲端到端（9 张图）", plus.format_card(FEED % (9, 2)))
 M = plus.format_media
 check("语音：秒数", M(34, '<msg><voicemsg voicelength="3540" length="5940"/></msg>') == "[语音] 4 秒", M(34, '<msg><voicemsg voicelength="3540"/></msg>'))
 check("视频：时长+大小", M(43, '<msg><videomsg playlength="75" length="2345678"/></msg>') == "[视频] 1:15（2.2 MB）", M(43, '<msg><videomsg playlength="75" length="2345678"/></msg>'))
@@ -270,6 +276,9 @@ fake_contacts = types.SimpleNamespace(resolve_username=lambda name, cache, d: {"
 plus.install_contacts(fake_contacts)
 check("会话名兜底：文件传输助手 → filehelper，其余照上游", fake_contacts.resolve_username("文件传输助手", None, None) == "filehelper"
       and fake_contacts.resolve_username("群A", None, None) == "a@chatroom" and fake_contacts.resolve_username("没有", None, None) is None, None)
+check("会话名兜底：企业微信的 username 原样认，文件夹入口不认", fake_contacts.resolve_username("ww_2_1_7@qy_u", None, None) == "ww_2_1_7@qy_u"
+      and fake_contacts.resolve_username("ww1_1@qy_g", None, None) == "ww1_1@qy_g"
+      and fake_contacts.resolve_username("brandsessionholder", None, None) is None, None)
 
 # wechat_cli_plus.install_media：在上游拼好的行尾附标记
 import sqlite3
@@ -356,6 +365,21 @@ fake3 = types.SimpleNamespace(**vars(fake2))
 fake3._build_history_line = lambda row, ctx, *a, **k: (row[2], "x: [消息]")
 plus.install_media(fake3, lambda: msg, lambda: str(tmpdir() / "不存在" / "x.db"))
 check("hardlink.db 打不开就跳过这一步", fake3._build_history_line((21, 3, ts, 1, '<msg><img md5="%s"/></msg>' % HL_MD5, 0), ctx)[1] == "x: [消息] ⟦absent:img⟧", None)
+# 视频号：标记里本机缓存的封面在前、XML 里腾讯的封面地址在后，别的域名不要
+import re
+from datetime import datetime
+feed_thumb = wm.finder_thumb(msg, chat_dir.name, 30, ts)
+feed_thumb.parent.mkdir(parents=True)
+feed_thumb.write_bytes(pic)
+found = re.search(r" ⟦finder:([\w-]+)⟧$", H(30, 49 | (51 << 32), FEED % (1, 4)))
+feed_token = found.group(1) if found else ""
+check("视频号：标记里本机封面在前、只留腾讯的地址", wm._unb64(feed_token).split("\n") == [
+    "cache:%s/%s/30_%d" % (datetime.fromtimestamp(ts).strftime("%Y-%m"), chat_dir.name, ts),
+    "https://wxapp.tc.qq.com/251/20304/c?encfilekey=a&token=b"], feed_token)
+check("视频号：缩略图用本机那张", feed_token and wm.finder(msg, feed_token) == (pic, "image/jpeg"), None)
+check("视频号：本机没有、地址也不是腾讯的就不附", "⟦" not in H(31, 49, (FEED % (1, 4)).replace("https://wxapp.tc.qq.com", "http://evil.example")), None)
+check("视频号：标记里的路径不合规就不认", _raises(lambda: wm.finder(msg, wm._b64("cache:../../x/30_1")), wm.MediaError)
+      and _raises(lambda: wm.finder(msg, "短"), wm.MediaError), None)
 line = fake._build_history_line((9, 1, ts, 1, "文字", 0), ctx, {}, {}, None)[1]
 check("文字消息不附标记", "⟦" not in line, line)
 check("search 返回 None 照旧", fake._build_search_entry((7, 3, ts, 1, "", 0), ctx) is None, None)
@@ -576,6 +600,17 @@ s, d = http("POST", "/api/history", {"keyword": "关键"}, csrf=TOKEN)
 check("关键词不选会话 = 搜全部会话", s == 200 and d["search"] and {m["chat"] for m in d["messages"]} == {"群A", "群B"}, d)
 s, d = http("POST", "/api/history", {"chat": "群A", "keyword": "关键"}, csrf=TOKEN)
 check("关键词限定会话", s == 200 and len(d["messages"]) == 3 and all(m["chat"] == "群A" for m in d["messages"]), d)
+set_state({"sessions": [{"chat": "群A", "username": "a@chatroom", "is_group": True, "timestamp": 1000},
+                        {"chat": "brandsessionholder", "username": "brandsessionholder", "timestamp": 999},
+                        {"chat": "@opencustomerservicemsg", "username": "@opencustomerservicemsg", "timestamp": 998},
+                        {"chat": "旧公众号", "username": "gh_old", "timestamp": 1}],
+           "history": {"群A": {"messages": many}, "群B": {"messages": ["[2026-12-01 07:00] 李四: 关键在这"]}, "旧公众号": {"empty": True}}})
+s, d = http("GET", "/api/sessions")
+check("会话列表不列文件夹入口（订阅号消息等）", s == 200 and [x["username"] for x in d["sessions"]] == ["a@chatroom", "gh_old"], d)
+s, d = http("POST", "/api/history", {"chat": "旧公众号"}, csrf=TOKEN)
+check("一条消息都没存的会话显示为空，不报错", s == 200 and d["messages"] == [] and d["title"] == "旧公众号" and not d["has_more"], (s, d))
+s, d = http("POST", "/api/history", {"chat": "不存在的群"}, csrf=TOKEN)
+check("真找不到的会话照常报错", s == 502 and "找不到聊天对象" in d.get("error", ""), (s, d))
 s, d = http("POST", "/api/history", {}, csrf=TOKEN)
 check("没会话也没关键词 400", s == 400, (s, d))
 s, d = http("POST", "/api/history", {"chat": "群A", "type": "evil"}, csrf=TOKEN)
@@ -643,6 +678,118 @@ from urllib.parse import quote
 st, head, body = raw_get("/api/media?k=img&p=%s&v=thumb" % quote(rel))
 check("media 图片 200 + 正确类型 + 私有缓存", st == 200 and body == pic and "image/jpeg" in head and "private" in head
       and "Cross-Origin-Resource-Policy: same-origin" in head, head)
+st, head, body = raw_get("/api/media?k=finder&p=%s&v=thumb" % feed_token)
+check("media 视频号封面 200（本机那张）", st == 200 and body == pic and "image/jpeg" in head, head)
+
+# ---------- 视频号下载：元宝 ----------
+import wechat_yuanbao as yb
+yb.COOKIE_FILE = tmpdir() / "yuanbao.cookie"
+check("分享链接：两种链接都认、去重", yb.share_ids("看 https://weixin.qq.com/sph/AbC123x 和 https://channels.weixin.qq.com/finder-preview/pages/sph?id=Zz9_k-1 "
+                                       "又一遍 https://weixin.qq.com/sph/AbC123x") == ["AbC123x", "Zz9_k-1"]
+      and yb.share_ids("[视频号] 作者：描述") == [], None)
+check("登录态：匿名访客（a_ 开头）不算", yb.logged_in("hy_user=u1; hy_token=t") and not yb.logged_in("hy_user=a_xx; hy_token=t")
+      and not yb.logged_in("hy_user=u1"), None)
+check("不是登录后的 Cookie 不存", _raises(lambda: yb.save_cookie("hy_user=a_1; hy_token=x"), ValueError) and not yb.COOKIE_FILE.exists(), None)
+yb.save_cookie("hy_user=u1;  hy_token=t1\n")
+check("Cookie 存成 600、读得回来", yb.load_cookie() == "hy_user=u1; hy_token=t1" and oct(yb.COOKIE_FILE.stat().st_mode & 0o777) == "0o600", None)
+check("流式回答只取正文", yb._chat_text([b'data: {"type":"think","content":"x"}', 'data: {"type":"text","msg":"一"}', "data: [DONE]",
+                                     'data: {"type":"text","msg":"二"}', "event: x", "data: {坏的"]) == "一二", None)
+src = tmpdir() / "v.mp4"
+src.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"x" * 100)
+dst = tmpdir() / "out.mp4"
+check("下载：开头是 mp4 才留下", yb.download(src.as_uri(), dst) == 112 and dst.read_bytes() == src.read_bytes()
+      and not dst.with_name("out.mp4.part").exists(), None)
+bad = tmpdir() / "bad.mp4"
+bad.write_bytes(b"<html>blocked</html>")
+dst2 = tmpdir() / "out2.mp4"
+check("下载：不是 mp4 就不留半截", _raises(lambda: yb.download(bad.as_uri(), dst2), yb.YuanbaoError)
+      and not dst2.exists() and not dst2.with_name("out2.mp4.part").exists(), None)
+
+yb_saved = yb.public_meta, yb.video_url, yb.download, yb.summarize
+fetched = []
+yb.public_meta = lambda sid: {"id": sid, "share_url": yb.share_url(sid), "author": "作者/甲", "description": "讲端到端",
+                              "create_time": ts, "cover_url": "https://wxapp.tc.qq.com/c", "notice": ""}
+yb.video_url = lambda sid, cookie: ("https://finder.video.qq.com/v", "eid1")
+def fake_download(url, path, progress=lambda done, total: None, referer=""):
+    fetched.append(url)
+    path.write_bytes(b"\x00\x00\x00\x18ftyp" if path.suffix == ".mp4" else pic)
+    progress(1, 2)
+    return 8
+yb.download = fake_download
+yb.summarize = lambda sid, eid, cookie: "要点一"
+out = tmpdir()
+stages = []
+folder = yb.fetch("AbC123x", out, "c", lambda stage, done=0, total=0: stages.append(stage))
+meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+check("全程：文件夹按日期_作者_短码，视频、封面、总结都在", folder.name == "%s_作者_甲_AbC123x" % datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+      and (folder / "video.mp4").is_file() and (folder / "cover.jpg").is_file() and meta["summary"] == "要点一"
+      and (folder / "summary.md").is_file() and "下载视频" in stages and "请元宝总结" in stages, (folder.name, meta, stages))
+fetched.clear()
+yb.fetch("AbC123x", out, "c")
+check("再来一次不重下", fetched == [], fetched)
+def broken_summary(*a):
+    raise yb.YuanbaoError("元宝对话返回 HTTP 500")
+yb.summarize = broken_summary
+folder2 = yb.fetch("Other99", out, "c")
+meta2 = json.loads((folder2 / "meta.json").read_text(encoding="utf-8"))
+check("总结失败不算整条失败，原因记下", (folder2 / "video.mp4").is_file() and meta2["summary_error"] == "元宝对话返回 HTTP 500"
+      and not meta2.get("summary"), meta2)
+items = {i["id"]: i for i in yb.downloads(out)}
+check("下载列表带总结和文件", set(items) == {"AbC123x", "Other99"} and items["AbC123x"]["summary"] == "要点一"
+      and items["AbC123x"]["video"] and items["AbC123x"]["cover"], items)
+check("取文件只认下一层的视频和封面", yb.file_in(out, folder.name, "video.mp4") == folder / "video.mp4"
+      and _raises(lambda: yb.file_in(out, "../x", "video.mp4"), yb.YuanbaoError)
+      and _raises(lambda: yb.file_in(out, folder.name, "meta.json"), yb.YuanbaoError)
+      and _raises(lambda: yb.file_in(out, ".hidden", "video.mp4"), yb.YuanbaoError), None)
+yb.public_meta, yb.video_url, yb.download, yb.summarize = yb_saved
+
+logged = [False]
+def fake_fetch(sid, out_dir, cookie, progress):
+    progress("下载视频", 1, 2)
+    if sid == "NeedLogin1" and not logged[0]:
+        raise yb.LoginRequired("元宝登录过期了，重新登录一下。")
+    if sid == "Broken12":
+        raise yb.YuanbaoError("这条视频放不了")
+    (out_dir / sid).mkdir(exist_ok=True)
+    return out_dir / sid
+jobs = yb.Jobs(tmpdir(), fetch=fake_fetch, cookie=lambda: "c")
+jobs.add("https://weixin.qq.com/sph/Good1234 https://weixin.qq.com/sph/Broken12")
+jobs.thread.join(5)
+state = {j["id"]: (j["state"], j["error"]) for j in jobs.status()}
+check("排队下载：成功的完成，失败的记原因", state == {"Good1234": ("完成", ""), "Broken12": ("失败", "这条视频放不了")}, state)
+jobs.add("https://weixin.qq.com/sph/NeedLogin1 https://weixin.qq.com/sph/Later123")
+jobs.thread.join(5)
+state = {j["id"]: j["state"] for j in jobs.status()}
+check("登录过期就停，后面排着的也等登录", jobs.expired and state["NeedLogin1"] == "要登录" and state["Later123"] == "要登录", state)
+logged[0] = True
+jobs.resume()
+jobs.thread.join(5)
+state = {j["id"]: j["state"] for j in jobs.status()}
+check("重新登录后接着下", not jobs.expired and state["NeedLogin1"] == "完成" and state["Later123"] == "完成", state)
+check("没贴链接报错", _raises(lambda: jobs.add("[视频号] 作者：描述"), ValueError), None)
+
+app.channels = yb.Jobs(tmpdir(), fetch=fake_fetch, cookie=lambda: "c")
+s, d = http("GET", "/api/channels")
+check("视频号页：登录状态、列表", s == 200 and d["yuanbao"] == {"logged_in": True, "expired": False} and d["items"] == [] and d["jobs"] == [], d)
+s, d = http("POST", "/api/channels-add", {"text": "没有链接"}, csrf=TOKEN)
+check("视频号页：没链接 400", s == 400 and "复制链接" in d.get("error", ""), d)
+s, d = http("POST", "/api/channels-add", {"text": "https://weixin.qq.com/sph/Good1234"}, csrf=TOKEN)
+app.channels.thread.join(5)
+check("视频号页：贴链接排进队", s == 200 and d["added"] == 1 and app.channels.status()[0]["state"] == "完成", (s, d))
+s, d = http("POST", "/api/yuanbao-cookie", {"cookie": "hy_user=a_anon; hy_token=x"}, csrf=TOKEN)
+check("存 Cookie：匿名的 400", s == 400 and yb.load_cookie() == "hy_user=u1; hy_token=t1", (s, d))
+s, d = http("POST", "/api/yuanbao-cookie", {"cookie": "hy_user=u2; hy_token=t2"}, csrf=TOKEN)
+check("存 Cookie：登录后的存下", s == 200 and yb.load_cookie() == "hy_user=u2; hy_token=t2", (s, d))
+done_dir = app.channels.out_dir / "2026-12-01_作者_Good1234"
+done_dir.mkdir()
+(done_dir / "cover.jpg").write_bytes(pic)
+(done_dir / "video.mp4").write_bytes(b"\x00\x00\x00\x18ftypisom")
+st, head, body = raw_get("/api/media?k=channels&p=%s&v=thumb" % quote(done_dir.name))
+check("视频号封面 200", st == 200 and body == pic and "image/jpeg" in head, head)
+st, head, body = raw_get("/api/media?k=channels&p=%s&v=full" % quote(done_dir.name))
+check("视频号视频 200", st == 200 and "video/mp4" in head and body.startswith(b"\x00\x00\x00\x18ftyp"), head)
+st, head, body = raw_get("/api/media?k=channels&p=..%2F..&v=full")
+check("视频号路径不对 404", st == 404, head)
 st, head, body = raw_get("/api/media?k=img&p=attach/../../x&v=thumb")
 check("media 越界路径 404", st == 404, st)
 st, head, body = raw_get("/api/media?k=evil&p=x")
@@ -771,7 +918,7 @@ except Exception as e:
     out = repr(e)
 finally:
     media_probe.PROJ, media_probe.subprocess.run = saved
-check("探针：从子进程收到没找到的条目并解释", "没找到文件的: 图片 4 条" in out and "图片 的 local_id 在" in out, out)
+check("探针：从子进程收到没找到的条目并解释", "没找到文件的: 图片 5 条" in out and "图片 的 local_id 在" in out, out)
 
 print("FAILS:", fails)
 sys.exit(1 if fails else 0)

@@ -250,6 +250,9 @@ def query_args(start: str = "", end: str = "", msg_type: str = "") -> list:
     return args
 
 
+NO_RECORDS = re.compile(r"找不到 (.+) 的消息记录$")  # wechat-cli 的原话
+
+
 def query_messages(wechat_cli: str, chat: str = "", keyword: str = "", start: str = "", end: str = "",
                    msg_type: str = "", offset: int = 0, limit: int = PAGE_SIZE, timeout: int = 60,
                    media: bool = False):
@@ -264,8 +267,15 @@ def query_messages(wechat_cli: str, chat: str = "", keyword: str = "", start: st
         args = ["history", chat, "--limit", str(limit)]
     else:
         raise ValueError("请先选择会话。")
-    out = run_cli(wechat_cli, *args, "--offset", str(offset), *query_args(start, end, msg_type), timeout=timeout,
-                  env={**os.environ, "WECHAT_PLUS_MEDIA": "1"} if media else None)
+    try:
+        out = run_cli(wechat_cli, *args, "--offset", str(offset), *query_args(start, end, msg_type), timeout=timeout,
+                      env={**os.environ, "WECHAT_PLUS_MEDIA": "1"} if media else None)
+    except PipelineError as e:
+        # 会话列表里有、本机却一条消息都没存的（多是很久没动静的公众号）：当成空的，不算出错
+        empty = NO_RECORDS.search(str(e))
+        if not empty:
+            raise
+        return empty.group(1), []
     if keyword:
         return out.get("scope") or chat or "全部会话", [parse_search_line(x) for x in out.get("results") or []]
     return out.get("chat") or chat, [parse_line(x) for x in out.get("messages") or []]

@@ -6,6 +6,7 @@
 有了图片密钥后再跑一次，会多出解密抽样的结果；还会报查询历史时图片、视频、语音、文件消息能对上本机数据的比例，
 以及语音能不能转成 WAV。
 """
+import glob
 import json
 import os
 from pathlib import Path
@@ -114,6 +115,12 @@ def main() -> None:
     # 文件：msg/file/<YYYY-MM>/原文件名
     count = sum(len(names) for _, _, names in os.walk(os.path.join(msg, "file")))
     print("文件: %d 个" % count)
+
+    # 视频号、卡片消息的封面：cache/<YYYY-MM>/Message/<会话md5>/Thumb/<local_id>_<时间>_thumb.jpg
+    thumbs = glob.glob(os.path.join(base, "cache", "*", "Message", "*", "Thumb", "*_thumb.jpg"))
+    kinds = Counter(classify(head_of(p)) for p in random.sample(thumbs, min(50, len(thumbs))))
+    print("视频号/卡片封面（cache/…/Thumb）: %d 个" % len(thumbs)
+          + ("，抽样: " + "，".join("%s × %d" % kv for kv in kinds.most_common()) if kinds else ""))
     match_messages(base)
 
 
@@ -144,7 +151,7 @@ def match_messages(base: str) -> None:
     chats = [r.get("chat") for r in (sessions if isinstance(sessions, list) else sessions.get("sessions", []))]
     voices = []
     for kind, mark, label in (("image", "⟦img:", "图片"), ("video", "⟦video:", "视频"),
-                              ("voice", "⟦voice:", "语音"), ("file", "⟦file:", "文件")):
+                              ("voice", "⟦voice:", "语音"), ("file", "⟦file:", "文件"), ("link", "⟦finder:", "视频号")):
         total = hit = 0
         for chat in filter(None, chats):
             if chat.startswith("-"):
@@ -153,6 +160,11 @@ def match_messages(base: str) -> None:
             total += len(lines)
             hit += sum(mark in line for line in lines)
             voices += [line.rsplit(mark, 1)[1].rstrip("⟧") for line in lines if kind == "voice" and mark in line]
+        if kind == "link":
+            # 链接类消息里只有视频号带标记，比例没意义，只报封面从哪来
+            got = [(step, routes["finder:" + step]) for step in ("本机", "网上", "没找到") if routes["finder:" + step]]
+            print("视频号封面:", "，".join("%s × %d" % kv for kv in got) or "最近会话里没有视频号消息")
+            continue
         print("消息对上本机数据 %s: %d 条里 %d 条" % (label, total, hit))
         key = {"image": "img"}.get(kind, kind)
         steps = [(step, routes[f"{key}:{step}"]) for step in ("当月", "其他月份", "hardlink", "没找到") if routes[f"{key}:{step}"]]

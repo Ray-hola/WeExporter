@@ -422,6 +422,58 @@ def sticker(token: str) -> tuple:
     raise MediaError("表情取不到")
 
 
+
+# ---------- 视频号 ----------
+# 视频号消息（appmsg type 51）里只有腾讯 CDN 的地址：封面是普通图片；视频是加密的，解密的密钥不在聊天记录里，放不了。
+# 微信给最近的视频号消息在 cache/<年-月>/Message/<会话 md5>/Thumb/<local_id>_<时间>_thumb.jpg 存了封面。
+# 标记里先放本机那张（cache:年-月/会话/local_id_时间），再放 XML 里的封面地址，换行拼起来 base64url。
+
+FINDER_LOCAL = re.compile(r"cache:(\d{4}-\d{2})/([0-9a-f]{32})/(\d{1,12})_(\d{1,12})")
+
+
+def finder_thumb(msg: Path, chat_hash: str, local_id: int, ts: int) -> Path:
+    month = datetime.fromtimestamp(ts).strftime("%Y-%m")
+    return msg.parent / "cache" / month / "Message" / chat_hash / "Thumb" / f"{local_id}_{ts}_thumb.jpg"
+
+
+def finder_token(msg: Path, chat_hash: str, local_id: int, ts: int, urls) -> str | None:
+    lines = []
+    if finder_thumb(msg, chat_hash, local_id, ts).is_file():
+        lines.append(f"cache:{datetime.fromtimestamp(ts).strftime('%Y-%m')}/{chat_hash}/{local_id}_{ts}")
+    lines += [u for u in dict.fromkeys(urls) if sticker_allowed(u)]
+    return _b64("\n".join(lines)) if lines else None
+
+
+def finder(msg: Path, token: str, full: bool = False) -> tuple:
+    """缩略图先用本机那张，看大图先去取原尺寸的封面；哪个拿到图片算哪个。"""
+    if not STICKER_TOKEN.fullmatch(token or ""):
+        raise MediaError("标记不对")
+    lines = _unb64(token).split("\n")
+    local = [x for x in lines if x.startswith("cache:")]
+    urls = [x for x in lines if not x.startswith("cache:")]
+    for line in urls + local if full else local + urls:
+        try:
+            if line.startswith("cache:"):
+                m = FINDER_LOCAL.fullmatch(line)
+                if not m:
+                    continue
+                month, chat, local_id, ts = m.groups()
+                path = msg.parent / "cache" / month / "Message" / chat / "Thumb" / f"{local_id}_{ts}_thumb.jpg"
+                if path.stat().st_size > MAX_STICKER:
+                    continue
+                raw = path.read_bytes()
+            elif sticker_allowed(line):
+                raw = fetch(line)
+            else:
+                continue
+        except (OSError, ValueError, MediaError):
+            continue
+        mime = sniff(raw)
+        if mime:
+            return raw, mime
+    raise MediaError("封面取不到")
+
+
 # ---------- 文件、语音 ----------
 
 def _plain_name(name: str) -> bool:

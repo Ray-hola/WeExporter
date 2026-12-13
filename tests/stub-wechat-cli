@@ -38,6 +38,9 @@ elif sub == "history":
     if hist is None:
         sys.stderr.write("找不到聊天对象: %s\n" % chat)
         sys.exit(1)
+    if hist.get("empty"):  # 会话在、本机一条消息都没存
+        sys.stderr.write("找不到 %s 的消息记录\n" % chat)
+        sys.exit(1)
     print(json.dumps({"chat": chat, "username": hist.get("username", chat),
                       "is_group": hist.get("is_group", False),
                       "messages": page(hist.get("messages", []))}, ensure_ascii=False))

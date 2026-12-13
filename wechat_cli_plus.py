@@ -35,6 +35,7 @@ TRANSFER = {"1": "转账", "3": "已收款", "4": "已退还"}
 MEDIA_TYPES = (3, 34, 42, 43, 48, 10002)
 MEDIA_KINDS = {3: "img", 43: "video"}
 CHAT_ALIASES = {"文件传输助手": "filehelper", "filehelper": "filehelper"}  # 通讯录里可能没有它
+WORK_CHAT = re.compile(r"[\w.-]+@(?:qy_[ug]|openim)")  # 企业微信会话：通讯录里常常没名字，会话列表里就显示这个 username
 MD5_BYTES = re.compile(rb"[0-9a-f]{32}")
 XML_MD5 = re.compile(r'\bmd5="([0-9a-f]{32})"|<md5>([0-9a-f]{32})</md5>')
 ROUTES = Counter()  # 每类媒体各靠哪一步找到文件，WECHAT_PLUS_MEDIA_STATS=1 时退出前打到 stderr（探针用）
@@ -154,7 +155,15 @@ def format_card(content: str, sub_type: int = 0) -> str | None:
         feed = app.find("finderFeed") if kind == 51 else app.find("finderLive")
         nick = _clean(feed.findtext("nickname")) if feed is not None else ""
         desc = _clean(feed.findtext("desc"), DESC_MAX) if feed is not None else ""
-        return "[%s] %s" % ("视频号" if kind == 51 else "直播", "：".join(x for x in (nick, desc or title) if x))
+        line = "[%s] %s" % ("视频号" if kind == 51 else "直播", "：".join(x for x in (nick, desc or title) if x))
+        media = feed.find("mediaList/media") if kind == 51 and feed is not None else None
+        if media is None:
+            return line
+        if (media.findtext("mediaType") or "").strip() == "2":  # 图文：几张图
+            count = _int(feed.findtext("mediaCount"))
+            return line + ("（%d 张图）" % count if count else "（图文）")
+        play = _int(media.findtext("videoPlayDuration"))
+        return line + ("（%d:%02d）" % divmod(play, 60) if play else "")
     if kind == 2000:
         pay = app.find("wcpayinfo")
         if pay is None:
@@ -289,11 +298,12 @@ def install(messages) -> None:
 
 
 def install_contacts(contacts) -> None:
-    """上游按通讯录把会话名解析成 username；文件传输助手常常不在通讯录里，解析不到时按固定名字兜底。"""
+    """上游按通讯录把会话名解析成 username；文件传输助手、企业微信会话常常不在通讯录里，解析不到时兜底。"""
     original = contacts.resolve_username
 
     def resolve(chat_name, *args, **kwargs):
-        return original(chat_name, *args, **kwargs) or CHAT_ALIASES.get(chat_name)
+        return (original(chat_name, *args, **kwargs) or CHAT_ALIASES.get(chat_name)
+                or (chat_name if WORK_CHAT.fullmatch(chat_name or "") else None))
 
     contacts.resolve_username = resolve
 
@@ -303,6 +313,7 @@ def install_media(messages, msg_dir, hardlink_db=lambda: None) -> None:
     再试消息 XML 里的 md5；磁盘上找不到就附 ⟦absent:img⟧ 这样的标记，控制台提示还没下载到本机
     （本机核对过：找不到的都是 packed 里有文件名、磁盘上没这个文件，也就是微信还没下载）。
     表情附 ⟦sticker:…⟧，里面是 XML 里的 CDN 地址（见 wechat_media.sticker_token）；
+    视频号附 ⟦finder:…⟧：本机缓存的封面和 XML 里的封面地址（见 wechat_media.finder_token），视频本身放不了；
     文件附 ⟦file:年-月/文件名⟧，本机没有就附 ⟦absent:file⟧；语音附 ⟦voice:server_id⟧，播放时再去 media_N.db 取。
     找文件按三步：消息当月前后 → 这个会话的所有月份 → hardlink.db（见 wechat_media 开头）。
     msg_dir() 给出 <账号目录>/msg，hardlink_db() 给出解密后的 hardlink.db 路径；
@@ -375,7 +386,16 @@ def install_media(messages, msg_dir, hardlink_db=lambda: None) -> None:
         if base == 49:
             root = _parse(content)
             app = root.find(".//appmsg") if root is not None else None
-            if app is None or (app.findtext("type") or "").strip() != "6" or not msg():
+            app_type = (app.findtext("type") or "").strip() if app is not None else ""
+            if app_type == "51" and msg():
+                media = app.find("finderFeed/mediaList/media")
+                urls = [(media.findtext(f) or "").strip() for f in ("coverUrl", "thumbUrl")] if media is not None else []
+                chat = hashlib.md5(ctx["username"].encode()).hexdigest()
+                token = wechat_media.finder_token(msg(), chat, row[0], row[2], urls)
+                local = wechat_media.finder_thumb(msg(), chat, row[0], row[2]).is_file()
+                ROUTES["finder:" + ("本机" if local else "网上" if token else "没找到")] += 1
+                return f" ⟦finder:{token}⟧" if token else ""
+            if app_type != "6" or not msg():
                 return ""
             title = app.findtext("title") or ""
             token = find("file", [

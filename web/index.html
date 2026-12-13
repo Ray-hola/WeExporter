@@ -15,6 +15,7 @@
     <nav class="views" id="views" aria-label="功能" hidden>
       <a href="#monitor" id="nav-monitor">增量监控</a>
       <a href="#history" id="nav-history">查询历史</a>
+      <a href="#channels" id="nav-channels">视频号</a>
     </nav>
     <div class="run">
       <p class="run-state" id="run-state" data-mode="idle" role="status"><i aria-hidden="true"></i><span>正在连接本机服务…</span></p>
@@ -157,6 +158,39 @@
           <ol class="messages" id="history-list"></ol>
           <p class="empty" id="history-empty">左边选一个会话按时间翻看；或输入关键词，在选中的会话（或全部会话）里搜索。</p>
         </div>
+      </section>
+     </div>
+
+     <!-- 视频号：贴分享链接，用元宝下载并总结 -->
+     <div class="channels" id="channels-view" hidden>
+      <section class="pane" aria-labelledby="channels-title">
+        <div class="pane-head">
+          <h2 id="channels-title">视频号</h2>
+          <span class="quiet" id="yuanbao-state" role="status"></span>
+          <button class="btn" type="button" id="yuanbao-login">登录元宝</button>
+        </div>
+        <p class="quiet">聊天记录里的视频号没有分享链接：在微信里点开视频号，点「分享 → 复制链接」贴到这里。
+          用你的元宝账号下载视频，再请元宝总结，存到 <span id="channels-dir">下载文件夹</span>。</p>
+        <form class="channels-form" id="channels-form">
+          <label class="sr-only" for="channels-input">视频号分享链接</label>
+          <textarea id="channels-input" rows="2" maxlength="8000" placeholder="https://weixin.qq.com/sph/…（可以一次贴多条）"></textarea>
+          <button class="btn primary" type="submit">下载并总结</button>
+        </form>
+        <details class="yuanbao-manual" id="yuanbao-manual">
+          <summary>手动粘贴元宝 Cookie</summary>
+          <p class="quiet">一键登录要在菜单栏 app 里用。在浏览器里登录 yuanbao.tencent.com，打开开发者工具 → Network，
+            点任意一个发往元宝的请求，复制请求头里完整的 Cookie 贴到这里（只存在本机）。</p>
+          <form class="channels-form" id="yuanbao-cookie-form">
+            <label class="sr-only" for="yuanbao-cookie">元宝 Cookie</label>
+            <textarea id="yuanbao-cookie" rows="2" maxlength="12000" autocomplete="off" spellcheck="false"></textarea>
+            <button class="btn" type="submit">保存</button>
+          </form>
+        </details>
+      </section>
+      <section class="pane" aria-labelledby="channels-list-title">
+        <div class="pane-head"><h2 id="channels-list-title">下载记录</h2></div>
+        <ol class="channel-list" id="channels-list"></ol>
+        <p class="empty" id="channels-empty">还没有下载过视频号。</p>
       </section>
      </div>
     </div>
