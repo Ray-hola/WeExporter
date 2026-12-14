@@ -5,7 +5,7 @@
 | | 仓库 | 管什么 |
 |---|---|---|
 | **发端 WeExporter** | 就是本项目：GitHub `Ray-hola/WeExporter`（原 `Ray-hola/wechat-cli`，旧地址自动跳转）；本地文件夹仍叫 `wechat-cli` | 读本机微信，按监控组的条件取历史、取增量，过滤后放进发件流，推给接收端，或开一个拉取口让接收端来取；也能翻查、搜索、导出历史聊天记录 |
-| **收端 WeImporter（前哨版，qianshao edition）** | 另一个仓库，现在只有专为前哨做的这一版，第二期，还没建；以后做成通用接收端时再改名 | 只管接收发端发来的数据：在前哨的固定网址等推送，或去够得着的发端拉取；去重落库，交给前哨 |
+| **收端 WeImporter（前哨版，qianshao edition）** | 另一个仓库 [Ray-hola/WeImporter-qianshao](https://github.com/Ray-hola/WeImporter-qianshao)（第二期，现在只有说明和协议副本）；现在只有专为前哨做的这一版，以后做成通用接收端时再改名 | 只管接收发端发来的数据：在前哨的固定网址等推送，或去够得着的发端拉取；去重落库，交给前哨 |
 
 两端用同一个带确认的发件流、同一个信封，协议是两个仓库共用的合约，见 [docs/protocol.md](docs/protocol.md)。
 菜单栏 app 的中文名「微信监控转发」不变。
