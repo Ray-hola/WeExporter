@@ -134,8 +134,10 @@ def _yuanbao(path: str, payload: dict, cookie: str, timeout: int = 20) -> dict:
         if e.code in (401, 403):
             raise LoginRequired("元宝登录过期了，重新登录一下。") from None
         raise YuanbaoError(f"元宝返回 HTTP {e.code}") from None
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, OSError) as e:
         raise YuanbaoError(f"连不上元宝（{type(getattr(e, 'reason', e)).__name__}）") from None
+    except ValueError:
+        raise YuanbaoError("元宝的回复不是 JSON（接口可能变了）") from None
     _check_auth((got.get("error") or {}).get("code") or got.get("code"))
     return got
 
@@ -221,6 +223,64 @@ def download(url: str, path: Path, progress=lambda done, total: None, referer: s
     return done
 
 
+# ---------- 微信里转发给「元宝」后的回复 ----------
+# 在微信里把视频号（或文章）转发给联系人「元宝」，元宝回一张链接卡片 yb.tencent.com/wx/ct/f/<编号>，
+# 点开是这段对话的公开页（Next.js，__NEXT_DATA__ 里一层层 JSON 字符串）：有被问的视频号和元宝的回答。
+# 不用登录，也不经过元宝网页端那个要设备签名的对话接口。视频号的 exportId 在这里拿得到，但没有临时凭据，换不出视频。
+
+REPLY_URL = re.compile(r"https://yb\.tencent\.com/wx/ct/f/[A-Za-z0-9_-]{6,80}")
+WX_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) "
+         "Mobile/15E148 MicroMessenger/8.0.50")
+
+
+def _turns(node, out: list) -> None:
+    """页面数据里所有的对话轮（带 speaker 和 speechesV2 的对象）；嵌着的 JSON 字符串也拆开找。"""
+    if isinstance(node, dict):
+        if "speaker" in node and "speechesV2" in node:
+            out.append(node)
+        for v in node.values():
+            _turns(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _turns(v, out)
+    elif isinstance(node, str) and node[:1] in "{[" and len(node) > 2:
+        try:
+            _turns(json.loads(node), out)
+        except ValueError:
+            pass
+
+
+def reply_page(url: str) -> dict:
+    """{"url", "answer": 元宝的回答, "channels": [被问的视频号]}。答案还没出来时 answer 为空。"""
+    if not REPLY_URL.fullmatch(url or ""):
+        raise YuanbaoError("不是元宝的回复链接")
+    try:
+        with _open(urllib.request.Request(url, headers={"User-Agent": WX_UA}), 20) as r:
+            page = r.read(4_000_000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        raise YuanbaoError(f"元宝回复页打不开（HTTP {e.code}）") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise YuanbaoError(f"连不上元宝（{type(getattr(e, 'reason', e)).__name__}）") from None
+    found = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
+    if not found:
+        raise YuanbaoError("元宝回复页的格式变了")
+    turns = []
+    try:
+        _turns(json.loads(found.group(1)), turns)
+    except ValueError:
+        raise YuanbaoError("元宝回复页的格式变了") from None
+    blocks = lambda human: [b for t in turns if (t.get("speaker") == "human") == human
+                            for s in t.get("speechesV2") or [] for b in s.get("content") or [] if isinstance(b, dict)]
+    answer = list(dict.fromkeys(b["msg"].strip() for b in blocks(False) if b.get("type") == "text" and (b.get("msg") or "").strip()))
+    feeds = {}
+    for b in blocks(True):
+        if b.get("type") == "finderFeed" and (b.get("exportId") or b.get("wxExportId")):
+            eid = b.get("exportId") or b.get("wxExportId")
+            feeds.setdefault(eid, {"export_id": eid, "author": b.get("author") or "", "description": b.get("content") or "",
+                                   "duration": b.get("duration") or 0, "cover_url": b.get("coverUrl") or ""})
+    return {"url": url, "answer": "\n\n".join(answer), "channels": list(feeds.values())}
+
+
 # ---------- 一条链接走完全程 ----------
 
 def folder_name(meta: dict) -> str:
@@ -282,7 +342,8 @@ def file_in(out_dir: Path, folder: str, name: str) -> Path:
 
 class Jobs:
     """排队下载，一次一条（元宝、视频号的接口都限频），状态给控制台轮询。
-    遇到没登录或登录过期就停下，标成「要登录」；重新登录后 resume() 接着下。"""
+    遇到没登录或登录过期就停下，标成「要登录」；重新登录后 resume() 接着下。
+    out_dir 随时可以改（设置里换了存放位置），正在下的这条不受影响，下一条起存到新位置。"""
 
     def __init__(self, out_dir: Path, fetch=fetch, cookie=load_cookie):
         self.out_dir, self._fetch, self._cookie = out_dir, fetch, cookie

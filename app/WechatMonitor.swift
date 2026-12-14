@@ -1,8 +1,9 @@
 // 「微信监控转发」：菜单栏常驻，后台起本机控制台（wechat-cli-upload web），窗口里嵌着控制台页面。
 // 这里只管起停和显示状态，逻辑都在项目的 Python 里：改项目代码不用重编这个 app。
-// 重编会让 macOS 把它当成新程序，「完全磁盘访问权限」要重新勾选一次。
+// 重编会让 macOS 把它当成新程序，要在「完全磁盘访问权限」里删掉旧的再加一次，通知也可能要重新允许。
 import AppKit
 import ServiceManagement
+import UserNotifications
 import WebKit
 
 let port = Int(ProcessInfo.processInfo.environment["WECHAT_MONITOR_PORT"] ?? "") ?? 8765  // 换端口只给测试用
@@ -26,6 +27,12 @@ let stampFormat: DateFormatter = {
 
 func note(_ text: String) {
     appLog?.write(Data("[app \(stampFormat.string(from: Date()))] \(text)\n".utf8))
+}
+
+/// 字符串变成能直接拼进 JS 的字面量（带引号、转义好）
+func jsLiteral(_ text: String) -> String {
+    let data = try? JSONSerialization.data(withJSONObject: text, options: .fragmentsAllowed)
+    return data.flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
 }
 
 /// 日志超过 5 MB 就换个新的，旧的留一份 .old
@@ -97,6 +104,11 @@ struct Status {
     var error = ""
     var monitorError = ""  // 监控在跑但最近一轮读不到或发不出去
     var csrf = ""
+    var unread = 0
+    var badge = true  // 菜单栏图标旁显示未读数
+    var notifyErrors = true
+    var launchAtLogin: Bool?  // 控制台没给（旧版）就是 nil，不去动开机启动
+    var groupNames: [String: String] = [:]  // 组 id → 组名，通知标题用
 
     init(_ phase: Phase = .starting, error: String = "") {
         self.phase = phase
@@ -114,6 +126,14 @@ struct Status {
         initialized = ((obj["setup"] as? [String: Any])?["state"] as? String) == "ready"
         error = obj["error"] as? String ?? ""
         csrf = obj["csrf"] as? String ?? ""
+        unread = obj["unread"] as? Int ?? 0
+        let settings = obj["settings"] as? [String: Any] ?? [:]
+        badge = settings["badge"] as? Bool ?? true
+        notifyErrors = settings["notify_errors"] as? Bool ?? true
+        launchAtLogin = settings["launch_at_login"] as? Bool
+        for g in monitor["groups"] as? [[String: Any]] ?? [] {
+            if let id = g["id"] as? String, let name = g["name"] as? String { groupNames[id] = name }
+        }
         // 活动记录最新在前。读不到微信数据时整轮失败、last_check 不更新，所以比它新的错误就是当前的；
         // 投递失败带会话名，下一轮重发成功会记一条「已发送」盖过它
         let activity = monitor["activity"] as? [[String: Any]] ?? []
@@ -127,8 +147,47 @@ struct Status {
     }
 }
 
+/// /api/events 里的一条新事件
+struct ConsoleEvent {
+    var seq = 0
+    var kind = ""  // message / error
+    var group = ""
+    var msg = ""
+    var text = ""
+    var quiet = false  // 免打扰时段内的，不弹
+
+    /// 这条事件代表几条新消息：后端每组每轮最多逐条提醒 3 条，其余合成一条没有 msg_id 的「另有 N 条新消息」，算 N 条
+    var count: Int {
+        guard kind == "message", msg.isEmpty, text.hasPrefix("另有"), let n = Int(text.filter(\.isNumber)) else { return 1 }
+        return n
+    }
+
+    init?(json o: [String: Any]) {
+        guard let seq = o["seq"] as? Int else { return nil }
+        self.seq = seq
+        kind = o["kind"] as? String ?? ""
+        group = Self.idText(o["group_id"])
+        msg = Self.idText(o["msg_id"])
+        text = o["text"] as? String ?? ""
+        quiet = o["quiet"] as? Bool ?? false
+    }
+
+    private static func idText(_ v: Any?) -> String {
+        if let s = v as? String { return s }
+        if let n = v as? Int { return String(n) }
+        return ""
+    }
+}
+
+/// 要弹的一条通知；hash 是点开后控制台页面要跳到的地址
+struct Banner {
+    var title: String
+    var body: String
+    var hash: String
+}
+
 @main
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     private static var shared: AppDelegate!
 
     static func main() {
@@ -146,6 +205,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var triedStart = false
     var quitting = false
     var atLogin = false
+    var eventCursor: Int?  // /api/events 读到哪了；nil = 还没拿过游标（第一次只记游标不弹）
+    var fetchingEvents = false
+    var eventsFailing = false
+    var authPending = false  // 正在等用户点「允许通知」
+    var waitingBanners: [Banner] = []  // 等授权期间攒着的通知
+    var loginSyncFailed: Bool?  // 开机启动对表失败过的目标值，同一个值不反复试
+    var adoptingLogin = false
+    var adoptRetryAt = Date.distantPast
+    var picking = false  // 选文件夹的面板开着
     var lastLine = ""
     var timer: Timer?
     var statusItem: NSStatusItem!
@@ -161,7 +229,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var console: ConsoleWindow = {
         let window = ConsoleWindow()
         window.onMessage = { [weak self] body in
-            if body["action"] as? String == "yuanbao-login" { self?.openYuanbaoLogin() }
+            switch body["action"] as? String {
+            case "yuanbao-login": self?.openYuanbaoLogin()
+            case "pick-folder": self?.pickFolder(key: body["key"] as? String ?? "")
+            default: break
+            }
         }
         return window
     }()
@@ -178,6 +250,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let event = NSAppleEventManager.shared().currentAppleEvent
         atLogin = event?.eventID == kAEOpenApplication
             && event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        // 代理要在启动完成前设好：点通知把 app 冷启动时，那次点击才送得到 didReceive
+        UNUserNotificationCenter.current().delegate = self
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -254,6 +328,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let was = status.phase
         if let fresh = parsed {
             status = fresh
+            syncLogin()
+            pollEvents()
             if !probed { probeSessions() }
             if was != .ready {
                 console.reloadIfWaiting()
@@ -293,6 +369,171 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }.resume()
     }
 
+    // MARK: 事件和通知
+
+    /// 状态读到之后顺手拉新事件。第一次不带 after，只记游标不弹；之后只处理比游标新的
+    func pollEvents() {
+        guard !fetchingEvents else { return }
+        var parts = URLComponents(url: base.appendingPathComponent("api/events"), resolvingAgainstBaseURL: false)
+        if let cursor = eventCursor { parts?.queryItems = [URLQueryItem(name: "after", value: String(cursor))] }
+        guard let url = parts?.url else { return }
+        fetchingEvents = true
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        session.dataTask(with: request) { data, response, _ in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let body = code == 200 ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
+            DispatchQueue.main.async {
+                self.fetchingEvents = false
+                if let body {
+                    self.eventsFailing = false
+                    self.handleEvents(body)
+                } else if !self.eventsFailing {
+                    self.eventsFailing = true
+                    note("读事件失败：" + (code == 0 ? "控制台没有响应" : "HTTP \(code)"))
+                }
+            }
+        }.resume()
+    }
+
+    func handleEvents(_ body: [String: Any]) {
+        guard let seq = body["seq"] as? Int else { return }
+        guard let cursor = eventCursor else {
+            eventCursor = seq
+            note("事件游标 \(seq)")
+            return
+        }
+        if seq < cursor {  // 控制台那边的事件库被重置了：从头对齐，不弹
+            eventCursor = seq
+            note("事件游标 \(seq)（比之前的 \(cursor) 小，重新对齐）")
+            return
+        }
+        let events = (body["events"] as? [[String: Any]] ?? []).compactMap(ConsoleEvent.init(json:))
+            .filter { $0.seq > cursor }.sorted { $0.seq < $1.seq }
+        let next = events.last?.seq ?? seq  // 一次没给全就从最新一条往后接着拉
+        if next != cursor {
+            eventCursor = next
+            note("事件游标 \(next)")
+        }
+        notify(events)
+    }
+
+    /// 免打扰的不弹；error 要看设置；同一轮超过 3 条合成一条
+    func notify(_ events: [ConsoleEvent]) {
+        var banners: [Banner] = []
+        var messages = 0  // 新消息条数（汇总事件按它写的 N 算）
+        var errors = 0
+        for e in events where !e.quiet {
+            let name = status.groupNames[e.group] ?? ""
+            let text = String(e.text.prefix(200))
+            switch e.kind {
+            case "message":
+                messages += e.count
+                banners.append(Banner(title: name.isEmpty ? "微信新消息" : name, body: text.isEmpty ? "有一条新消息" : text,
+                                      hash: e.msg.isEmpty ? "#inbox" : "#inbox/msg/" + e.msg))
+            case "error" where status.notifyErrors:
+                errors += 1
+                banners.append(Banner(title: name.isEmpty ? "监控出错" : "监控出错 · " + name, body: text.isEmpty ? "看看控制台" : text,
+                                      hash: e.group.isEmpty ? "#inbox" : "#inbox/" + e.group))
+            default: break
+            }
+        }
+        guard !banners.isEmpty else { return }
+        if banners.count > 3 {
+            let parts = [messages > 0 ? "\(messages) 条新消息" : "", errors > 0 ? "\(errors) 个监控出错" : ""].filter { !$0.isEmpty }
+            banners = [Banner(title: "微信监控转发", body: parts.joined(separator: "，"), hash: "#inbox")]
+        }
+        deliver(banners)
+    }
+
+    /// 第一次要弹时才向系统要通知权限；等用户点的时候新来的先攒着
+    func deliver(_ banners: [Banner]) {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            let state = settings.authorizationStatus
+            DispatchQueue.main.async {
+                switch state {
+                case .notDetermined:
+                    self.waitingBanners = Array((self.waitingBanners + banners).suffix(10))
+                    guard !self.authPending else { return }
+                    self.authPending = true
+                    center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+                        DispatchQueue.main.async {
+                            self.authPending = false
+                            let queued = self.waitingBanners
+                            self.waitingBanners = []
+                            note("通知授权：" + (granted ? "允许" : "不允许" + (error.map { "（\($0.localizedDescription)）" } ?? "")))
+                            if granted { self.show(queued) }
+                        }
+                    }
+                case .denied:
+                    note("通知没有授权，丢掉 \(banners.count) 条（系统设置 → 通知 里打开）")
+                default:
+                    self.show(banners)
+                }
+            }
+        }
+    }
+
+    func show(_ banners: [Banner]) {
+        let center = UNUserNotificationCenter.current()
+        for b in banners {
+            let content = UNMutableNotificationContent()
+            content.title = b.title
+            content.body = b.body
+            content.sound = .default
+            content.userInfo = ["hash": b.hash]
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
+                if let error { DispatchQueue.main.async { note("发通知失败：\(error.localizedDescription)") } }
+            }
+        }
+        note("弹通知 \(banners.count) 条")
+    }
+
+    /// 点通知：打开窗口，页面跳到 #inbox/msg/<id>
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let hash = response.notification.request.content.userInfo["hash"] as? String
+        let isClick = response.actionIdentifier == UNNotificationDefaultActionIdentifier
+        DispatchQueue.main.async {
+            if isClick { self.console.open(hash: hash) }
+            completionHandler()
+        }
+    }
+
+    // MARK: 选文件夹
+
+    /// 页面发来 pick-folder：弹文件夹选择面板，选好把绝对路径用 folder-picked 事件交回页面；取消就什么都不发
+    func pickFolder(key: String) {
+        guard ["archive_dir", "channels_dir"].contains(key), !picking else { return }
+        picking = true
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择"
+        panel.message = key == "archive_dir" ? "选一个文件夹，存微信消息的 JSON 文件" : "选一个文件夹，存下载的视频号文件"
+        let finished: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            self?.picking = false
+            guard response == .OK, let path = panel.url?.path else {
+                note("选文件夹：取消")
+                return
+            }
+            note("选文件夹 \(key)：\(path)")
+            self?.console.web.evaluateJavaScript("""
+                window.dispatchEvent(new CustomEvent('folder-picked', {detail: {key: \(jsLiteral(key)), path: \(jsLiteral(path))}}))
+                """) { _, error in
+                if let error { note("交回文件夹路径失败：\(error.localizedDescription)") }
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if console.window.isVisible {
+            panel.beginSheetModal(for: console.window, completionHandler: finished)
+        } else {
+            panel.begin(completionHandler: finished)
+        }
+    }
+
     func render() {
         let problem = [status.error, readError, status.monitorError].first { !$0.isEmpty } ?? ""
         let needsDisk = problem.contains("磁盘访问") || problem.contains("PermissionError")
@@ -319,7 +560,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: line)
         image?.isTemplate = true
         statusItem.button?.image = image
-        statusItem.button?.title = status.running && status.forwarded > 0 ? " \(status.forwarded)" : ""
+        // 图标旁的数字只表示未读数：badge 关了或没有未读就什么都不显示
+        statusItem.button?.title = status.phase == .ready && status.badge && status.unread > 0 ? " \(status.unread)" : ""
         statusItem.button?.toolTip = "微信监控转发：" + line
         toggleItem.title = status.running ? "停止监控" : "开始监控"
         toggleItem.isHidden = status.phase != .ready || !status.initialized
@@ -413,20 +655,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         poll()
     }
 
+    /// 开关存在控制台的设置里（settings.launch_at_login），存好后再由 syncLogin 去改系统的登录项
     @objc func toggleLogin() {
-        let service = SMAppService.mainApp
-        do {
-            if service.status == .enabled {
-                try service.unregister()
-            } else {
-                try service.register()
-            }
-        } catch {
-            alert("没能修改登录时自动打开", error.localizedDescription)
+        guard status.launchAtLogin != nil else {
+            alert("没能修改登录时自动打开", "控制台还没连上：这个开关存在控制台的设置里，等控制台启动好再试。")
+            return
         }
-        if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-        note("登录时自动打开：\(service.status == .enabled ? "开" : "关")")
-        render()
+        let want = SMAppService.mainApp.status != .enabled
+        // 只发这一项：控制台把它合并进当前设置，不会盖掉刚在页面上改的别的项
+        post("settings-save", ["launch_at_login": want]) { error in
+            if let error {
+                self.alert("没能修改登录时自动打开", error)
+                return
+            }
+            self.status.launchAtLogin = want
+            self.syncLogin(userInitiated: true)
+            self.render()
+            self.poll()
+        }
+    }
+
+    /// 系统的登录项跟着设置走：不一致才注册 / 注销，改不成写日志（同一个目标值不在每次轮询里反复试）
+    func syncLogin(userInitiated: Bool = false) {
+        guard let want = status.launchAtLogin, !adoptingLogin else { return }
+        let service = SMAppService.mainApp
+        // 升级前登录项是 app 自己直接开关的，设置里还是默认的「关」：第一次对表以系统里已有的为准写回设置，不悄悄关掉
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: "loginItemAdopted") && !userInitiated {
+            if !want && service.status == .enabled {
+                if Date() >= adoptRetryAt { adoptLoginItem() }
+                return
+            }
+            defaults.set(true, forKey: "loginItemAdopted")
+        }
+        defer {
+            if userInitiated && want && service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        }
+        let isOn = service.status == .enabled || service.status == .requiresApproval
+        guard isOn != want else {
+            loginSyncFailed = nil
+            return
+        }
+        guard loginSyncFailed != want || userInitiated else { return }
+        do {
+            if want { try service.register() } else { try service.unregister() }
+            loginSyncFailed = nil
+            note("登录时自动打开：跟着设置\(want ? "开" : "关")")
+        } catch {
+            loginSyncFailed = want
+            note("登录时自动打开：跟着设置\(want ? "开" : "关")失败：\(error.localizedDescription)")
+            if userInitiated {
+                alert("没能修改登录时自动打开", error.localizedDescription)
+            } else if want {
+                revertLogin()  // 页面上开了、系统却开不上：只回写这一次（上面的 loginSyncFailed 让之后的轮询不再进到这里）
+            }
+        }
+    }
+
+    /// 页面把开机自动启动开成了「开」、系统注册不上：把设置改回「关」，别让页面一直显示开着
+    func revertLogin() {
+        post("settings-save", ["launch_at_login": false]) { error in
+            if let error {
+                note("登录时自动打开：注册不上，想把设置改回关也没存进去：\(error)")
+            } else {
+                self.status.launchAtLogin = false
+                note("登录时自动打开：注册不上，把设置改回关")
+                self.render()
+            }
+        }
+    }
+
+    /// 系统里登录项已经开着、设置里却是「关」：把「开」写回设置
+    func adoptLoginItem() {
+        adoptingLogin = true
+        post("settings-save", ["launch_at_login": true]) { error in
+            self.adoptingLogin = false
+            if error != nil {
+                self.adoptRetryAt = Date().addingTimeInterval(60)  // 存不进去就一分钟后再试，别每 3 秒一次
+            } else {
+                UserDefaults.standard.set(true, forKey: "loginItemAdopted")
+                self.status.launchAtLogin = true
+                note("登录时自动打开：系统里已经开着，把设置也改成开")
+            }
+        }
     }
 
     @objc func openLog() { NSWorkspace.shared.open(logURL) }
@@ -524,6 +835,25 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
 
     func load() { web.load(URLRequest(url: base)) }
 
+    /// 通知点开：窗口带到前面，页面跳到 hash；页面还没载入控制台就带着 hash 直接载入
+    func open(hash: String?) {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        guard let hash, hash.hasPrefix("#") else {
+            if !showingConsole { load() }
+            return
+        }
+        if showingConsole {
+            web.evaluateJavaScript("location.hash = \(jsLiteral(hash))") { _, error in
+                if let error { note("跳到 \(hash) 失败：\(error.localizedDescription)") }
+            }
+        } else {
+            var parts = URLComponents(url: base, resolvingAgainstBaseURL: false)
+            parts?.fragment = String(hash.dropFirst())
+            web.load(URLRequest(url: parts?.url ?? base))
+        }
+    }
+
     func reloadIfWaiting() { if !showingConsole { load() } }
 
     private func isConsole(_ url: URL) -> Bool { url.host == "127.0.0.1" && url.port == port }
@@ -540,7 +870,7 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
         guard let url = action.request.url else { return decisionHandler(.cancel) }
         if action.shouldPerformDownload { return decisionHandler(.download) }
         if isConsole(url) || ["blob", "about", "data"].contains(url.scheme ?? "") { return decisionHandler(.allow) }
-        NSWorkspace.shared.open(url)
+        openExternal(url)
         decisionHandler(.cancel)
     }
 
@@ -558,11 +888,16 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
         placeholder()
     }
 
+    // 页面外的链接只放 http(s) 给默认浏览器：链接来自聊天内容，file://、自定义协议会打开本机程序
+    private func openExternal(_ url: URL) {
+        if ["http", "https"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url) }
+    }
+
     // 链接是 target=_blank：控制台自己的页面留在窗口里，别的交给默认浏览器
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = action.request.url {
-            if isConsole(url) { webView.load(action.request) } else { NSWorkspace.shared.open(url) }
+            if isConsole(url) { webView.load(action.request) } else { openExternal(url) }
         }
         return nil
     }

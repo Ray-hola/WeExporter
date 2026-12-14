@@ -28,6 +28,7 @@ DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 MSG_TYPES = ("text", "link", "file", "image", "voice", "video", "sticker", "location", "call", "system")
 PAGE_SIZE = 50
 SEARCH_MAX = 500  # wechat-cli search 单次最多返回 500 条
+AT_RANGE = (946684800, 4102444800)  # 定位到某一秒：2000-01-01 到 2100-01-01 之间才算合理
 URL = re.compile(r"https?://[^\s<>\"'，。；：！？、（）【】「」《》]+")
 ARTICLE_HOST = "mp.weixin.qq.com"
 
@@ -235,14 +236,21 @@ def parse_search_line(line: str) -> dict:
     return {**parse_line("[%s] %s" % (stamp, rest)), "chat": chat, "raw": line}
 
 
-def query_args(start: str = "", end: str = "", msg_type: str = "") -> list:
-    """查询条件 → wechat-cli 参数，逐项校验。结束日期由 wechat-cli 按整天计入。"""
+def query_args(start: str = "", end: str = "", msg_type: str = "", at=None) -> list:
+    """查询条件 → wechat-cli 参数，逐项校验。结束日期由 wechat-cli 按整天计入；
+    at（Unix 秒）取到这一秒为止（本机时间，带时分秒），给了就盖过 end。"""
     args = []
+    if at is not None:
+        if type(at) is not int or not AT_RANGE[0] <= at <= AT_RANGE[1]:
+            raise ValueError("定位的时间不正确。")
+        end = ""
     for value, flag in ((start, "--start-time"), (end, "--end-time")):
         if value:
             if not isinstance(value, str) or not DATE.fullmatch(value):
                 raise ValueError("日期格式应为 YYYY-MM-DD")
             args += [flag, value]
+    if at is not None:
+        args += ["--end-time", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(at))]
     if msg_type:
         if msg_type not in MSG_TYPES:
             raise ValueError("消息类型无效")
@@ -255,11 +263,13 @@ NO_RECORDS = re.compile(r"找不到 (.+) 的消息记录$")  # wechat-cli 的原
 
 def query_messages(wechat_cli: str, chat: str = "", keyword: str = "", start: str = "", end: str = "",
                    msg_type: str = "", offset: int = 0, limit: int = PAGE_SIZE, timeout: int = 60,
-                   media: bool = False):
+                   media: bool = False, records: bool = False, at=None):
     """查历史，返回 (标题, 消息列表)。消息按时间正序；offset 从最新一条往前数。
 
     没有关键词时按会话翻页（history）；有关键词时走 search，chat 为空表示全部会话。
     media=True 时图片、视频消息末尾带 ⟦img:…⟧ 标记（见 wechat_cli_plus.install_media），只给控制台显示用。
+    records=True 时每条是结构化记录（见 wechat_cli_plus.build_record、wechat_records），不再拆成字符串。
+    at 是 Unix 秒：只取到这一秒为止的（见 query_args）。
     """
     if keyword:
         args = ["search", keyword, "--limit", str(min(limit, SEARCH_MAX))] + (["--chat", chat] if chat else [])
@@ -268,17 +278,20 @@ def query_messages(wechat_cli: str, chat: str = "", keyword: str = "", start: st
     else:
         raise ValueError("请先选择会话。")
     try:
-        out = run_cli(wechat_cli, *args, "--offset", str(offset), *query_args(start, end, msg_type), timeout=timeout,
-                      env={**os.environ, "WECHAT_PLUS_MEDIA": "1"} if media else None)
+        extra = {"WECHAT_PLUS_JSON": "1"} if records else {"WECHAT_PLUS_MEDIA": "1"} if media else None
+        out = run_cli(wechat_cli, *args, "--offset", str(offset), *query_args(start, end, msg_type, at), timeout=timeout,
+                      env={**os.environ, **extra} if extra else None)
     except PipelineError as e:
         # 会话列表里有、本机却一条消息都没存的（多是很久没动静的公众号）：当成空的，不算出错
         empty = NO_RECORDS.search(str(e))
         if not empty:
             raise
         return empty.group(1), []
-    if keyword:
-        return out.get("scope") or chat or "全部会话", [parse_search_line(x) for x in out.get("results") or []]
-    return out.get("chat") or chat, [parse_line(x) for x in out.get("messages") or []]
+    rows = out.get("results" if keyword else "messages") or []
+    title = (out.get("scope") or chat or "全部会话") if keyword else (out.get("chat") or chat)
+    if records:
+        return title, [r for r in rows if isinstance(r, dict)]
+    return title, [parse_search_line(x) if keyword else parse_line(x) for x in rows]
 
 
 def article_links(text: str) -> list:

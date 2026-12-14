@@ -1,6 +1,6 @@
 #!/bin/bash
 # 编出「微信监控转发.app」并装到 ~/Applications。只有改了 app/ 里的 Swift 才需要重跑：
-# 重编后 macOS 把它当成新程序，「完全磁盘访问权限」要重新勾选一次。改项目里的 Python、网页不用重编。
+# 重编后 macOS 把它当成新程序，要在「完全磁盘访问权限」里删掉旧的再加一次，通知也可能要重新允许。改项目里的 Python、网页不用重编。
 set -euo pipefail
 cd "$(dirname "$0")"
 PROJ="$(cd .. && pwd -P)"
@@ -48,4 +48,5 @@ mkdir -p "$HOME/Applications"
 rm -rf "$HOME/Applications/$NAME.app"
 ditto "$OUT" "$HOME/Applications/$NAME.app"
 echo "已装好：$HOME/Applications/$NAME.app"
-echo "第一次用（或重编后）：系统设置 → 隐私与安全性 → 完全磁盘访问权限，把它加进去并打开开关。"
+echo "第一次用：系统设置 → 隐私与安全性 → 完全磁盘访问权限，把它加进去并打开开关。"
+echo "重编后：先在这个列表里删掉旧的「微信监控转发」，再加一次；通知也可能要重新允许（第一次弹通知时点允许）。"

@@ -3,13 +3,15 @@
 
 history/search 按真 wechat-cli 的口径分页：offset 从最新一条往前数，返回的那页按时间正序。
 """
+from datetime import datetime
 import json, os, sys
 
 state = json.load(open(os.environ["STUB_STATE"], encoding="utf-8"))
 with open(os.environ["STUB_STATE"] + ".argv", "a", encoding="utf-8") as f:
-    # 控制台查历史时带 WECHAT_PLUS_MEDIA=1，记在参数后面方便断言
-    f.write(json.dumps(sys.argv[1:] + (["media"] if os.environ.get("WECHAT_PLUS_MEDIA") == "1" else []),
-                       ensure_ascii=False) + "\n")
+    # 控制台查历史时带 WECHAT_PLUS_MEDIA=1、要结构化记录时带 WECHAT_PLUS_JSON=1，记在参数后面方便断言
+    f.write(json.dumps(sys.argv[1:] + (["media"] if os.environ.get("WECHAT_PLUS_MEDIA") == "1" else [])
+                       + (["json"] if os.environ.get("WECHAT_PLUS_JSON") == "1" else []), ensure_ascii=False) + "\n")
+JSON = os.environ.get("WECHAT_PLUS_JSON") == "1"
 
 args = sys.argv[1:]
 sub = args[0] if args else ""
@@ -23,6 +25,19 @@ while i < len(args):
         i += 1
 limit = int(opts.get("--limit", ["50"])[0])
 offset = int(opts.get("--offset", ["0"])[0])
+
+
+def record(line, chat, username, n):
+    """WECHAT_PLUS_JSON=1 时每条换成结构化记录（字段同 wechat_cli_plus.build_record）；state 里直接写的 dict 原样给。"""
+    if isinstance(line, dict):
+        return line
+    stamp, rest = line[1:].split("] ", 1)
+    sender, text = rest.split(": ", 1) if ": " in rest else ("", rest)
+    when = datetime.strptime(stamp, "%Y-%m-%d %H:%M")
+    return {"schema": "wechat-message/1", "id": "%s:%d" % (username, n), "server_id": "",
+            "chat": {"id": username, "name": chat, "kind": "group" if username.endswith("@chatroom") else "private"},
+            "sender": {"id": "", "name": sender}, "time": when.astimezone().isoformat(), "timestamp": int(when.timestamp()),
+            "type": "text", "text": text, "links": [], "wechat_type": 1, "wechat_subtype": 0, "_line": line}
 
 
 def page(lines):
@@ -41,20 +56,23 @@ elif sub == "history":
     if hist.get("empty"):  # 会话在、本机一条消息都没存
         sys.stderr.write("找不到 %s 的消息记录\n" % chat)
         sys.exit(1)
-    print(json.dumps({"chat": chat, "username": hist.get("username", chat),
-                      "is_group": hist.get("is_group", False),
-                      "messages": page(hist.get("messages", []))}, ensure_ascii=False))
+    user = hist.get("username", chat)
+    lines = [record(x, chat, user, i + 1) if JSON else x for i, x in enumerate(hist.get("messages", []))]
+    print(json.dumps({"chat": chat, "username": user, "is_group": hist.get("is_group", False),
+                      "messages": page(lines)}, ensure_ascii=False))
 elif sub == "search":
     keyword, chats = pos[0], opts.get("--chat", [])
     hits = []
     for chat, hist in state.get("history", {}).items():
         if chats and chat not in chats:
             continue
-        for line in hist.get("messages", []):
-            if keyword in line:
-                stamp, rest = line[1:].split("] ", 1)
-                hits.append("[%s] [%s] %s" % (stamp, chat, rest))
-    hits.sort()
+        for i, line in enumerate(hist.get("messages", [])):
+            text = line["_line"] if isinstance(line, dict) else line
+            if keyword in text:
+                stamp, rest = text[1:].split("] ", 1)
+                hits.append(record(line, chat, hist.get("username", chat), i + 1) if JSON
+                            else "[%s] [%s] %s" % (stamp, chat, rest))
+    hits.sort(key=lambda h: h["_line"] if isinstance(h, dict) else h)
     print(json.dumps({"scope": chats[0] if len(chats) == 1 else "全部消息", "keyword": keyword,
                       "results": page(hits)}, ensure_ascii=False))
 else:

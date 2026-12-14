@@ -13,14 +13,13 @@
   <header class="top">
     <h1 class="brand"><img src="/icon.svg" alt="" width="22" height="22">微信监控转发</h1>
     <nav class="views" id="views" aria-label="功能" hidden>
-      <a href="#monitor" id="nav-monitor">增量监控</a>
+      <a href="#inbox" id="nav-inbox">收件箱</a>
       <a href="#history" id="nav-history">查询历史</a>
       <a href="#channels" id="nav-channels">视频号</a>
+      <a href="#settings" id="nav-settings">设置</a>
     </nav>
-    <div class="run">
-      <p class="run-state" id="run-state" data-mode="idle" role="status"><i aria-hidden="true"></i><span>正在连接本机服务…</span></p>
-      <button class="btn primary" type="button" id="run-toggle" disabled>开始监控</button>
-    </div>
+    <!-- 几个组在监控、上次检查；出错时变红写原因，点它去相关的地方（某个组的消息、设置） -->
+    <a class="run-state" id="run-state" href="#inbox" data-mode="idle" aria-live="polite"><i aria-hidden="true"></i><span>正在连接本机服务…</span></a>
   </header>
 
   <main class="page">
@@ -56,63 +55,150 @@
       </details>
     </section>
 
-    <!-- 就绪后的工作台 -->
+    <!-- 就绪后的工作台：四个页面都是「左栏 + 右栏」同一套网格，卡片边缘对齐 -->
     <div class="console" id="console" hidden>
-     <div id="monitor-view">
-      <section class="figures" aria-label="概况">
-        <div><span class="num" id="fig-watched">0</span><span class="label">监控中的会话</span></div>
-        <div><span class="num" id="fig-dests">0</span><span class="label">目的地</span></div>
-        <div><span class="num" id="fig-forwarded">0</span><span class="label">本次已转发消息</span></div>
+
+     <!-- 收件箱：左边「全部」和各监控组，右边选中的消息；点「组设置」右边换成这个组的编辑页 -->
+     <div class="split" id="inbox-view">
+      <section class="pane" aria-labelledby="folders-title">
+        <div class="pane-head"><h2 id="folders-title">收件箱</h2></div>
+        <ul class="rows group-list" id="folder-list"></ul>
       </section>
 
-      <div class="workbench">
-        <section class="pane" aria-labelledby="sessions-title">
-          <div class="pane-head">
-            <h2 id="sessions-title">监控谁</h2>
-            <span class="quiet" id="save-state" role="status"></span>
-            <button class="btn ghost" type="button" id="sessions-refresh">刷新</button>
-          </div>
-          <div class="filters">
-            <label class="sr-only" for="session-search">搜索会话</label>
-            <input id="session-search" type="search" maxlength="120" placeholder="搜索会话" autocomplete="off">
-            <fieldset class="seg">
-              <legend class="sr-only">显示</legend>
-              <label><input type="radio" name="session-filter" value="all" checked><span>全部</span></label>
-              <label><input type="radio" name="session-filter" value="watched"><span id="filter-watched">已选</span></label>
-            </fieldset>
-          </div>
-          <ul class="sessions" id="session-list"></ul>
-          <p class="empty" id="sessions-empty" hidden></p>
-        </section>
-
-        <div class="side">
-          <section class="pane" aria-labelledby="dests-title">
-            <div class="pane-head">
-              <h2 id="dests-title">发送到</h2>
-              <button class="btn ghost" type="button" id="dest-open">添加</button>
-            </div>
-            <ul class="dests" id="dest-list"></ul>
-            <p class="empty" id="dest-empty">还没有目的地。没有目的地时，新消息只记录不转发。</p>
-          </section>
-
-          <section class="pane" aria-labelledby="activity-title">
-            <div class="pane-head"><h2 id="activity-title">活动</h2></div>
-            <ol class="activity" id="activity-list"></ol>
-            <p class="empty" id="activity-empty">开始监控后，转发记录显示在这里。</p>
-          </section>
+      <section class="pane inbox" id="inbox-pane" aria-labelledby="inbox-title">
+        <div class="pane-head inbox-head">
+          <h2 id="inbox-title" tabindex="-1">全部</h2>
+          <span class="pill" id="inbox-status" data-mode="idle" hidden><i aria-hidden="true"></i><span></span></span>
+          <span class="head-actions">
+            <button class="btn small" type="button" id="inbox-run" hidden>开始</button>
+            <button class="btn small" type="button" id="inbox-settings" hidden>组设置</button>
+          </span>
         </div>
-      </div>
+        <p class="inbox-alert" id="inbox-alert" role="alert" hidden></p>
+        <div class="inbox-bar">
+          <fieldset class="seg">
+            <legend class="sr-only">显示哪些消息</legend>
+            <label><input type="radio" name="inbox-view" value="unread" checked><span>未读</span></label>
+            <label><input type="radio" name="inbox-view" value="all"><span>全部</span></label>
+            <label><input type="radio" name="inbox-view" value="starred"><span>收藏</span></label>
+          </fieldset>
+          <button class="btn small" type="button" id="inbox-read-all">全部标为已读</button>
+        </div>
+        <div class="results-scroll inbox-scroll" id="inbox-scroll">
+          <ol class="messages inbox-list" id="inbox-list"></ol>
+          <p class="empty" id="inbox-empty" hidden></p>
+          <div class="more-row"><button class="btn" type="button" id="inbox-more" hidden>加载更早</button></div>
+        </div>
+      </section>
+
+      <section class="pane editor" id="group-editor" aria-labelledby="g-title" hidden>
+        <form id="group-form" novalidate>
+          <div class="pane-head editor-head">
+            <button class="btn ghost" type="button" id="g-back"><span aria-hidden="true">‹</span>返回消息</button>
+            <h2 id="g-title">组设置</h2>
+            <span class="pill" id="g-status" data-mode="idle"><i aria-hidden="true"></i><span></span></span>
+          </div>
+
+          <div class="form-row">
+            <label class="row-label" for="g-name">名称</label>
+            <div class="row-body">
+              <input id="g-name" name="name" maxlength="30" placeholder="给这个组起个名字" autocomplete="off" required>
+            </div>
+          </div>
+
+          <div class="form-row" role="group" aria-labelledby="g-chats-label">
+            <div class="row-label" id="g-chats-label">盯哪些会话</div>
+            <div class="row-body">
+              <ul class="chips" id="g-chats"></ul>
+              <button class="btn small" type="button" id="g-chats-add">选择会话</button>
+            </div>
+          </div>
+
+          <div class="form-row" role="group" aria-labelledby="g-filter-label">
+            <div class="row-label" id="g-filter-label">只要哪些消息<small>都不填就全要</small></div>
+            <div class="row-body">
+              <div class="toggles" id="g-types" aria-label="消息类型">
+                <label><input type="checkbox" name="types" value="text"><span>文字</span></label>
+                <label><input type="checkbox" name="types" value="link"><span>链接</span></label>
+                <label><input type="checkbox" name="types" value="channels"><span>视频号</span></label>
+                <label><input type="checkbox" name="types" value="image"><span>图片</span></label>
+                <label><input type="checkbox" name="types" value="video"><span>视频</span></label>
+                <label><input type="checkbox" name="types" value="file"><span>文件</span></label>
+                <label><input type="checkbox" name="types" value="voice"><span>语音</span></label>
+                <label><input type="checkbox" name="types" value="chat_record"><span>合并转发</span></label>
+                <label><input type="checkbox" name="types" value="other"><span>其他</span></label>
+              </div>
+              <div class="fields">
+                <label class="field"><span class="field-label">包含关键词</span>
+                  <input name="include" maxlength="1200" placeholder="芯片，GPU（有一个就算）" autocomplete="off"></label>
+                <label class="field"><span class="field-label">排除关键词</span>
+                  <input name="exclude" maxlength="1200" placeholder="广告，招聘" autocomplete="off"></label>
+                <label class="field wide"><span class="field-label">只看这些人</span>
+                  <input name="senders" maxlength="1200" placeholder="备注名或微信号，逗号隔开" autocomplete="off"></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-row" role="group" aria-labelledby="g-dests-label">
+            <div class="row-label" id="g-dests-label">发到哪儿</div>
+            <div class="row-body">
+              <ul class="checklist" id="g-dests"></ul>
+              <p class="quiet" id="g-dests-empty">还没有目的地。不发也行，新消息照样收进收件箱。</p>
+              <button class="btn small" type="button" id="g-dest-add">添加目的地</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="row-label" for="g-poll">多久查一次</label>
+            <div class="row-body">
+              <select id="g-poll" name="poll_sec"></select>
+            </div>
+          </div>
+
+          <div class="form-row" role="group" aria-labelledby="g-notify-label">
+            <div class="row-label" id="g-notify-label">提醒</div>
+            <div class="row-body switches">
+              <label class="switch"><input type="checkbox" name="notify" role="switch">
+                <span>新消息弹通知<small>菜单栏 app 弹；免打扰时段不弹，见「<a href="#settings/alerts">设置 → 提醒</a>」</small></span></label>
+            </div>
+          </div>
+
+          <div class="form-row" role="group" aria-labelledby="g-more-label">
+            <div class="row-label" id="g-more-label">另外</div>
+            <div class="row-body switches">
+              <label class="switch"><input type="checkbox" name="archive" role="switch">
+                <span>存 JSON<small id="g-archive-path"></small><small id="g-archive-note">改组名会换一个新文件夹存，旧文件夹不再按「保留多久」清理。</small></span></label>
+              <label class="switch"><input type="checkbox" name="channels" role="switch">
+                <span>视频号分享链接自动下载<small>需要元宝登录，见「<a href="#settings/account">设置 → 账号</a>」</small></span></label>
+            </div>
+          </div>
+
+          <div class="form-foot">
+            <button class="btn ghost danger" type="button" id="g-delete">删除这个组</button>
+            <span class="quiet" id="g-save-state" role="status"></span>
+            <button class="btn primary" type="submit" id="g-save">保存</button>
+          </div>
+        </form>
+
+        <div class="form-row activity-row" role="group" aria-labelledby="g-activity-label">
+          <div class="row-label" id="g-activity-label">活动</div>
+          <div class="row-body">
+            <ol class="activity" id="activity-list"></ol>
+            <p class="quiet" id="activity-empty">开始监控后，这个组的转发记录显示在这里。</p>
+          </div>
+        </div>
+      </section>
      </div>
 
      <!-- 查询历史 -->
-     <div class="history" id="history-view" hidden>
-      <section class="pane picker" aria-labelledby="picker-title">
+     <div class="split" id="history-view" hidden>
+      <section class="pane" aria-labelledby="picker-title">
         <div class="pane-head"><h2 id="picker-title">会话</h2></div>
         <label class="sr-only" for="picker-search">搜索会话</label>
         <input id="picker-search" type="search" maxlength="120" placeholder="搜索会话" autocomplete="off">
         <fieldset>
           <legend class="sr-only">选择会话</legend>
-          <ul class="picker-list" id="picker-list"></ul>
+          <ul class="rows picker-list" id="picker-list"></ul>
         </fieldset>
       </section>
 
@@ -141,17 +227,19 @@
                 <option value="system">系统消息</option>
               </select>
             </label>
-            <span class="query-export">
-              <button class="btn ghost" type="button" id="export-txt" disabled>导出 .txt</button>
-              <button class="btn ghost" type="button" id="export-md" disabled>导出 .md</button>
-              <button class="btn ghost" type="button" id="export-links" disabled
-                      title="这个会话全部历史里出现过的链接，不管上面的筛选条件">导出链接</button>
-            </span>
           </div>
         </form>
         <div class="results-head">
+          <a class="btn ghost back-link" id="history-back" href="#inbox" hidden><span aria-hidden="true">‹</span>返回收件箱</a>
           <h2 id="history-title">查询历史</h2>
           <span class="quiet" id="history-count" role="status"></span>
+          <span class="export">
+            <button class="btn small" type="button" id="export-md" disabled>导出 .md</button>
+            <button class="btn small" type="button" id="export-json" disabled
+                    title="每条消息一个 JSON 对象，连同图片、视频、文件打成 zip，存进「下载」">导出 JSON</button>
+            <button class="btn small" type="button" id="export-links" disabled
+                    title="这个会话全部历史里出现过的链接，不管上面的筛选条件">导出链接</button>
+          </span>
         </div>
         <div class="results-scroll" id="results-scroll">
           <div class="more-row"><button class="btn" type="button" id="history-more" hidden>加载更早</button></div>
@@ -161,57 +249,249 @@
       </section>
      </div>
 
-     <!-- 视频号：贴分享链接，用元宝解析后下载 -->
-     <div class="channels" id="channels-view" hidden>
+     <!-- 视频号：左边贴链接（元宝登录在「设置 → 账号」），右边下载记录和元宝总结 -->
+     <div class="split" id="channels-view" hidden>
       <section class="pane" aria-labelledby="channels-title">
-        <div class="pane-head">
-          <h2 id="channels-title">视频号</h2>
-          <span class="quiet" id="yuanbao-state" role="status"></span>
-          <button class="btn" type="button" id="yuanbao-login">登录元宝</button>
-        </div>
-        <p class="quiet">聊天记录里的视频号没有分享链接：在微信里点开视频号，点「分享 → 复制链接」贴到这里。
-          用你的元宝账号解析后下载视频，存到 <span id="channels-dir">下载文件夹</span>。</p>
-        <form class="channels-form" id="channels-form">
+        <div class="pane-head"><h2 id="channels-title">下载视频号</h2></div>
+        <form class="stack-form" id="channels-form">
           <label class="sr-only" for="channels-input">视频号分享链接</label>
-          <textarea id="channels-input" rows="2" maxlength="8000" placeholder="https://weixin.qq.com/sph/…（可以一次贴多条）"></textarea>
+          <textarea id="channels-input" rows="3" maxlength="8000" placeholder="https://weixin.qq.com/sph/…（可以一次贴多条）"></textarea>
           <button class="btn primary" type="submit">下载</button>
         </form>
-        <details class="yuanbao-manual" id="yuanbao-manual">
-          <summary>手动粘贴元宝 Cookie</summary>
-          <p class="quiet">一键登录要在菜单栏 app 里用。在浏览器里登录 yuanbao.tencent.com，打开开发者工具 → Network，
-            点任意一个发往元宝的请求，复制请求头里完整的 Cookie 贴到这里（只存在本机）。</p>
-          <form class="channels-form" id="yuanbao-cookie-form">
-            <label class="sr-only" for="yuanbao-cookie">元宝 Cookie</label>
-            <textarea id="yuanbao-cookie" rows="2" maxlength="12000" autocomplete="off" spellcheck="false"></textarea>
-            <button class="btn" type="submit">保存</button>
-          </form>
-        </details>
+        <p class="quiet note">在微信里点开视频号，「分享 → 复制链接」贴到这里。聊天里的视频号卡片没有分享链接，下载不了。存到 <span id="channels-dir">下载文件夹</span>。</p>
+        <p class="note login-hint" id="channels-login" role="status" hidden></p>
       </section>
       <section class="pane" aria-labelledby="channels-list-title">
         <div class="pane-head"><h2 id="channels-list-title">下载记录</h2></div>
-        <ol class="channel-list" id="channels-list"></ol>
+        <ol class="rows channel-list" id="channels-list"></ol>
         <p class="empty" id="channels-empty">还没有下载过视频号。</p>
       </section>
+     </div>
+
+     <!-- 设置：左边六个栏目，右边选中栏目的内容（#settings/<栏目>） -->
+     <div class="split" id="settings-view" hidden>
+      <nav class="pane" aria-labelledby="settings-title">
+        <div class="pane-head"><h2 id="settings-title">设置</h2></div>
+        <ul class="rows group-list" id="settings-nav">
+          <li><a class="row-button" href="#settings/general" data-section="general"><span class="row-name">通用</span><span class="row-sub">刷新间隔、保留多久、存放位置</span></a></li>
+          <li><a class="row-button" href="#settings/alerts" data-section="alerts"><span class="row-name">提醒</span><span class="row-sub">未读数、出错通知、免打扰、各组通知</span></a></li>
+          <li><a class="row-button" href="#settings/destinations" data-section="destinations"><span class="row-name">目的地</span><span class="row-sub">新消息发到哪儿</span></a></li>
+          <li><a class="row-button" href="#settings/account" data-section="account"><span class="row-name">账号</span><span class="row-sub">元宝登录</span></a></li>
+          <li><a class="row-button" href="#settings/wechat" data-section="wechat"><span class="row-name">微信数据</span><span class="row-sub">密钥、图片、权限</span></a></li>
+          <li><a class="row-button" href="#settings/api" data-section="api"><span class="row-name">数据接口</span><span class="row-sub">JSON 文件夹、本机接口</span></a></li>
+        </ul>
+      </nav>
+
+      <div class="column">
+        <!-- 通用 -->
+        <section class="pane" id="set-general" data-section-pane="general" aria-labelledby="set-general-title" hidden>
+          <div class="pane-head"><h2 id="set-general-title" tabindex="-1">通用</h2></div>
+          <div class="form-row">
+            <label class="row-label" for="s-poll">刷新间隔</label>
+            <div class="row-body">
+              <select id="s-poll"></select>
+              <p class="quiet hint">各组没单独设「多久查一次」的，都按这个查。</p>
+            </div>
+          </div>
+          <div class="form-row">
+            <label class="row-label" for="s-retention">保留多久</label>
+            <div class="row-body">
+              <select id="s-retention">
+                <option value="7">7 天</option>
+                <option value="30">30 天</option>
+                <option value="90">90 天</option>
+                <option value="365">365 天</option>
+                <option value="0">一直留</option>
+              </select>
+              <p class="quiet hint">收件箱和存下的 JSON 都按这个清（控制台启动时，和有组在监控时每天一次）。收件箱里收藏的消息会留着；存下的 JSON 只按日期清。</p>
+            </div>
+          </div>
+          <div class="form-row" role="group" aria-labelledby="s-dirs-label">
+            <div class="row-label" id="s-dirs-label">存放位置</div>
+            <div class="row-body folders">
+              <!-- 浏览器里直接填路径（回车或「保存」）；在 app 里点「更改…」弹系统选文件夹窗口 -->
+              <form class="folder" data-key="archive_dir" novalidate>
+                <label class="field-label" for="s-archive_dir" id="s-archive-label">消息 JSON</label>
+                <div class="folder-edit">
+                  <input id="s-archive_dir" type="text" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="~/Downloads/微信消息">
+                  <button class="btn small" type="submit" aria-describedby="s-archive-label">保存</button>
+                </div>
+                <div class="folder-show" hidden><code></code><button class="btn small" type="button" aria-describedby="s-archive-label">更改…</button></div>
+              </form>
+              <form class="folder" data-key="channels_dir" novalidate>
+                <label class="field-label" for="s-channels_dir" id="s-channels-label">视频号下载</label>
+                <div class="folder-edit">
+                  <input id="s-channels_dir" type="text" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="~/Downloads/视频号">
+                  <button class="btn small" type="submit" aria-describedby="s-channels-label">保存</button>
+                </div>
+                <div class="folder-show" hidden><code></code><button class="btn small" type="button" aria-describedby="s-channels-label">更改…</button></div>
+              </form>
+              <p class="form-error" id="s-dirs-error" role="alert" hidden></p>
+              <p class="quiet hint" id="s-dirs-note">只影响以后的新文件，已有的不搬。换了视频号的文件夹，视频号页只列新文件夹里的下载；换了 JSON 的文件夹，旧文件夹里的不再按「保留多久」清理。</p>
+            </div>
+          </div>
+          <div class="form-row" role="group" aria-labelledby="s-login-label">
+            <div class="row-label" id="s-login-label">开机自动启动</div>
+            <div class="row-body switches">
+              <label class="switch"><input type="checkbox" id="s-login" role="switch">
+                <span>登录 Mac 后自动打开菜单栏 app<small>和菜单栏 app 里的「登录时自动打开」是同一个开关</small></span></label>
+            </div>
+          </div>
+        </section>
+
+        <!-- 提醒 -->
+        <section class="pane" id="set-alerts" data-section-pane="alerts" aria-labelledby="set-alerts-title" hidden>
+          <div class="pane-head"><h2 id="set-alerts-title" tabindex="-1">提醒</h2></div>
+          <div class="form-row" role="group" aria-labelledby="s-menubar-label">
+            <div class="row-label" id="s-menubar-label">菜单栏</div>
+            <div class="row-body switches">
+              <label class="switch"><input type="checkbox" id="s-badge" role="switch"><span>图标旁显示收件箱未读数</span></label>
+            </div>
+          </div>
+          <div class="form-row" role="group" aria-labelledby="s-errors-label">
+            <div class="row-label" id="s-errors-label">出错时</div>
+            <div class="row-body switches">
+              <label class="switch"><input type="checkbox" id="s-errors" role="switch"><span>弹通知<small>发不出去、读不到微信数据这类</small></span></label>
+            </div>
+          </div>
+          <div class="form-row" role="group" aria-labelledby="s-quiet-label">
+            <div class="row-label" id="s-quiet-label">免打扰</div>
+            <div class="row-body switches">
+              <label class="switch"><input type="checkbox" id="s-quiet-on" role="switch">
+                <span>这段时间不弹通知<small>期间照样抓、存、转发，只是不弹</small></span></label>
+              <div class="quiet-times">
+                <label class="mini">从 <input type="time" id="s-quiet-from" required></label>
+                <label class="mini">到 <input type="time" id="s-quiet-to" required></label>
+              </div>
+              <p class="form-error" id="s-quiet-error" role="alert" hidden></p>
+            </div>
+          </div>
+          <div class="form-row" role="group" aria-labelledby="s-notify-label">
+            <div class="row-label" id="s-notify-label">各组新消息<small>和组设置里的「提醒」是同一个开关</small></div>
+            <div class="row-body switches">
+              <ul class="notify-list" id="s-notify-list"></ul>
+              <p class="quiet" id="s-notify-empty" hidden>还没有监控组。到「收件箱」里<a href="#inbox/new/settings">新建监控组</a>。</p>
+            </div>
+          </div>
+          <p class="quiet pane-note">通知都由菜单栏 app 弹；在浏览器里打开控制台时不弹。</p>
+        </section>
+
+        <!-- 目的地 -->
+        <section class="pane" id="set-destinations" data-section-pane="destinations" aria-labelledby="dests-title" hidden>
+          <div class="pane-head">
+            <h2 id="dests-title" tabindex="-1">目的地</h2>
+            <button class="btn ghost" type="button" id="dest-open">添加</button>
+          </div>
+          <ul class="rows dests" id="dest-list"></ul>
+          <p class="empty" id="dest-empty">还没有目的地。在这里加好，再到各组的「组设置 → 发到哪儿」里勾选。</p>
+        </section>
+
+        <!-- 账号 -->
+        <section class="pane" id="set-account" data-section-pane="account" aria-labelledby="set-account-title" hidden>
+          <div class="pane-head"><h2 id="set-account-title" tabindex="-1">账号</h2></div>
+          <div class="form-row" role="group" aria-labelledby="s-yuanbao-label">
+            <div class="row-label" id="s-yuanbao-label">元宝</div>
+            <div class="row-body">
+              <div class="login-row">
+                <span class="pill" id="yuanbao-state" role="status"><i aria-hidden="true"></i><span>正在读登录状态…</span></span>
+                <button class="btn small" type="button" id="yuanbao-login">登录元宝</button>
+              </div>
+              <p class="quiet hint">下载视频号要用你的元宝账号解析分享链接。在菜单栏 app 里点「登录元宝」会弹出登录窗口，登录好自动保存。</p>
+              <details class="manual" id="yuanbao-manual">
+                <summary>手动粘贴元宝 Cookie</summary>
+                <p class="quiet">一键登录要在菜单栏 app 里用。在浏览器里登录 yuanbao.tencent.com，开发者工具 → Network，点任意一个发往元宝的请求，复制请求头里完整的 Cookie 贴到这里（只存在本机）。</p>
+                <form class="stack-form" id="yuanbao-cookie-form">
+                  <label class="sr-only" for="yuanbao-cookie">元宝 Cookie</label>
+                  <textarea id="yuanbao-cookie" rows="2" maxlength="12000" autocomplete="off" spellcheck="false"></textarea>
+                  <button class="btn" type="submit">保存</button>
+                </form>
+              </details>
+            </div>
+          </div>
+        </section>
+
+        <!-- 微信数据 -->
+        <section class="pane" id="set-wechat" data-section-pane="wechat" aria-labelledby="set-wechat-title" hidden>
+          <div class="pane-head"><h2 id="set-wechat-title" tabindex="-1">微信数据</h2></div>
+          <ul class="rows env-list" id="env-list">
+            <li data-key="installed"><i aria-hidden="true"></i><span>wechat-cli<small></small></span></li>
+            <li data-key="wechat"><i aria-hidden="true"></i><span>微信在运行<small></small></span></li>
+            <li data-key="keys"><i aria-hidden="true"></i><span>数据库密钥<small></small></span></li>
+            <li data-key="cards"><i aria-hidden="true"></i><span>卡片还原<small></small></span></li>
+            <li data-key="images"><i aria-hidden="true"></i><span>图片解密<small></small></span></li>
+            <li data-key="voice"><i aria-hidden="true"></i><span>语音播放<small></small></span></li>
+          </ul>
+          <div class="pane-foot">
+            <button class="btn small" type="button" id="image-key" hidden>获取图片密钥</button>
+            <button class="btn small" type="button" id="reinit">重新提取密钥</button>
+          </div>
+          <dl class="facts notes">
+            <dt>提取密钥</dt>
+            <dd>会弹出系统密码框，并对微信重新签名（保留原有权限）。微信自动更新后可能要重新提取。获取图片密钥提示「没有权限读取微信内存」时，先重新提取密钥，完全退出并重开微信，再获取。</dd>
+            <dt>磁盘权限</dt>
+            <dd>微信的数据在受保护的目录里。读不到（报 PermissionError）时，到「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里加入「微信监控转发」（在终端里用 <code>./start.sh</code> 起的，加入那个终端）。用 <code>app/build.sh</code> 重编 app 后，要在列表里删掉旧的再加一次。</dd>
+          </dl>
+        </section>
+
+        <!-- 数据接口 -->
+        <section class="pane" id="set-api" data-section-pane="api" aria-labelledby="data-title" hidden>
+          <div class="pane-head">
+            <h2 id="data-title" tabindex="-1">数据接口</h2>
+            <button class="btn ghost" type="button" id="archive-open">在访达中显示</button>
+          </div>
+          <dl class="facts">
+            <dt>JSON 文件夹</dt><dd><code id="archive-dir">~/Downloads/微信消息</code>/组名/日期.jsonl，图片文件的副本放同名文件夹</dd>
+            <dt>本机接口</dt><dd><code id="api-example">GET /api/messages?chat=会话名&amp;limit=50</code>，参数同查询历史</dd>
+            <dt>格式说明</dt><dd>项目里的 <code>docs/message-json.md</code></dd>
+          </dl>
+        </section>
+      </div>
      </div>
     </div>
   </main>
 
-  <footer class="env">
-    <ul id="env-list">
-      <li data-key="installed"><i aria-hidden="true"></i>wechat-cli</li>
-      <li data-key="wechat"><i aria-hidden="true"></i>微信</li>
-      <li data-key="keys"><i aria-hidden="true"></i>数据库密钥</li>
-      <li data-key="cards"><i aria-hidden="true"></i>卡片还原</li>
-      <li data-key="images"><i aria-hidden="true"></i>图片解密</li>
-      <li data-key="voice"><i aria-hidden="true"></i>语音播放</li>
-    </ul>
-    <div class="env-actions">
-      <button class="btn link" type="button" id="image-key" hidden>获取图片密钥</button>
-      <button class="btn link" type="button" id="reinit" hidden>重新提取密钥</button>
-    </div>
-  </footer>
-
   <p class="toast" id="toast" role="status" hidden></p>
+
+  <!-- 选会话：勾的就是这个组要盯的 -->
+  <dialog id="chat-dialog" closedby="any" aria-labelledby="chat-dialog-title">
+    <div class="dialog-head">
+      <h1 id="chat-dialog-title">选择会话</h1>
+      <span class="quiet" id="chat-picked"></span>
+    </div>
+    <div class="filters">
+      <label class="sr-only" for="chat-search">搜索会话</label>
+      <input id="chat-search" type="search" maxlength="120" placeholder="搜索会话" autocomplete="off">
+      <fieldset class="seg">
+        <legend class="sr-only">显示</legend>
+        <label><input type="radio" name="chat-filter" value="all" checked><span>全部</span></label>
+        <label><input type="radio" name="chat-filter" value="picked"><span>已选</span></label>
+      </fieldset>
+    </div>
+    <ul class="rows sessions" id="chat-list"></ul>
+    <p class="empty" id="chat-empty" hidden></p>
+    <div class="dialog-actions">
+      <button class="btn ghost" type="button" id="chat-refresh">刷新列表</button>
+      <button class="btn primary" type="button" id="chat-done">完成</button>
+    </div>
+  </dialog>
+
+  <!-- 发到…：把收件箱里的一条（连着发的一块）手动发给任一目的地，补发失败的也用它 -->
+  <dialog id="send-dialog" closedby="any" aria-labelledby="send-title">
+    <div class="dialog-head">
+      <h1 id="send-title">发到…</h1>
+      <span class="quiet" id="send-what"></span>
+    </div>
+    <fieldset>
+      <legend class="sr-only">目的地</legend>
+      <ul class="checklist" id="send-dests"></ul>
+    </fieldset>
+    <p class="quiet" id="send-empty" hidden>还没有目的地。到「<a href="#settings/destinations">设置 → 目的地</a>」里添加。</p>
+    <p class="send-result" id="send-result" role="status" hidden></p>
+    <div class="dialog-actions">
+      <button class="btn" type="button" id="send-close">关闭</button>
+      <button class="btn primary" type="button" id="send-go">发送</button>
+    </div>
+  </dialog>
 
   <dialog id="dest-dialog" closedby="any" aria-labelledby="dest-dialog-title">
     <form id="dest-form" class="dest-form">
@@ -237,7 +517,7 @@
       <fieldset class="field">
         <legend class="field-label">发送内容</legend>
         <div class="seg wide">
-          <label><input type="radio" name="content" value="messages" checked><span>新消息全文</span></label>
+          <label><input type="radio" name="content" value="records" checked><span>结构化 JSON</span></label>
           <label><input type="radio" name="content" value="links"><span>仅公众号文章链接</span></label>
         </div>
       </fieldset>

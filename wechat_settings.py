@@ -1,0 +1,157 @@
+"""全局设置：刷新间隔、保留多久、存放位置、免打扰、提醒开关。
+
+存在 config 同级的 settings.json（权限 600），仅本机自用。读写都校验：保存时哪项不对就报哪项、不落盘；
+读出来时文件里缺的、不合法的项用默认值（手改坏一项不会让监控停摆；但清理看到文件坏了就不删东西，见 broken）。
+"""
+from __future__ import annotations
+
+import copy
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+from threading import Lock
+
+POLL_CHOICES = (10, 30, 60, 120, 300, 600, 1800)  # 刷新间隔（秒）
+RETENTION_CHOICES = (7, 30, 90, 365, 0)  # 保留多久（天），0 = 一直留
+DEFAULTS = {
+    "poll_sec": 30, "retention_days": 30,
+    "archive_dir": "~/Downloads/微信消息", "channels_dir": "~/Downloads/视频号",
+    "quiet": {"on": False, "from": "23:00", "to": "08:00"},
+    "badge": True, "notify_errors": True, "launch_at_login": False,
+}
+TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+FOLDERS = {"archive_dir": "存放位置", "channels_dir": "视频号存放位置"}  # 存放位置的设置项 → 提示里的叫法
+PACKAGES = (".app", ".bundle", ".framework", ".plugin", ".kext", ".pkg", ".mpkg")  # 应用程序、安装包：访达里看着是一个文件，不能往里存
+
+
+def _poll(v):
+    if type(v) is not int or v not in POLL_CHOICES:
+        raise ValueError("刷新间隔只能选 " + "、".join(map(str, POLL_CHOICES)) + " 秒")
+    return v
+
+
+def _retention(v):
+    if type(v) is not int or v not in RETENTION_CHOICES:
+        raise ValueError("保留多久只能选 " + "、".join(map(str, RETENTION_CHOICES[:-1])) + " 天，或 0（一直留）")
+    return v
+
+
+def _flag(label):
+    def check(v):
+        if type(v) is not bool:
+            raise ValueError(f"{label}只能开或关")
+        return v
+    return check
+
+
+def _folder(key):
+    def check(v):
+        try:
+            path = Path(v).expanduser() if isinstance(v, str) else None
+            ok = path is not None and path.is_absolute()
+        except RuntimeError:  # ~某人/... 里的「某人」不存在，找不到他的家目录
+            ok = False
+        if not ok:
+            raise ValueError(f"{FOLDERS[key]}要写绝对路径，或以 ~ 开头")
+        if any(part.lower().endswith(PACKAGES) for part in path.parts):
+            raise ValueError(f"{FOLDERS[key]}不能放在应用程序、安装包里面")
+        # 清理会在存放位置下按组名找文件夹删旧文件，家目录、根目录本身太宽了
+        if path.resolve() in (Path.home().resolve(), Path("/")):
+            raise ValueError(f"{FOLDERS[key]}不能是家目录或根目录本身，选里面的一个文件夹")
+        return v
+    return check
+
+
+def _quiet(v):
+    if not isinstance(v, dict):
+        raise ValueError("免打扰设置格式不对")
+    q = {**DEFAULTS["quiet"], **v}
+    if type(q["on"]) is not bool:
+        raise ValueError("免打扰只能开或关")
+    for k in ("from", "to"):
+        if not isinstance(q[k], str) or not TIME_RE.fullmatch(q[k]):
+            raise ValueError("免打扰时间要写成 HH:MM，如 23:00")
+    return {"on": q["on"], "from": q["from"], "to": q["to"]}
+
+
+CHECKS = {
+    "poll_sec": _poll, "retention_days": _retention,
+    "archive_dir": _folder("archive_dir"), "channels_dir": _folder("channels_dir"),
+    "quiet": _quiet,
+    "badge": _flag("菜单栏未读数"), "notify_errors": _flag("出错通知"), "launch_at_login": _flag("开机自动启动"),
+}
+
+
+class Settings:
+    """settings.json 的读写。线程安全；每次 get 都重新读文件，手改后不用重启。
+    save 只改传进来的项，没传的保持现在的值。"""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.lock = Lock()
+
+    def get(self) -> dict:
+        return self.read()[0]
+
+    def broken(self) -> bool:
+        """文件在、但手改坏了：读不了、不是 JSON 对象，或者写了的项不合法（get 里这些项用的是默认值）。
+        文件不在、缺几项都不算坏。清理看到坏了就不删东西：不能拿默认值去删。"""
+        return self.read()[1]
+
+    def read(self) -> tuple:
+        """(设置, 坏没坏)，只读一次文件（清理用：两次读之间文件可能正被改）。缺的、不合法的项用默认值。"""
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raw = {}
+        except (ValueError, OSError):
+            return copy.deepcopy(DEFAULTS), True
+        bad = not isinstance(raw, dict)
+        if bad:
+            raw = {}
+        out = {}
+        for key, check in CHECKS.items():
+            try:
+                out[key] = check(raw[key]) if key in raw else copy.deepcopy(DEFAULTS[key])
+            except ValueError:
+                out[key], bad = copy.deepcopy(DEFAULTS[key]), True
+        return out, bad
+
+    def save(self, data: dict) -> dict:
+        """data 里给了的项盖在现在的设置上（没给的保持原样，免打扰里没给的起止也一样），整体校验后才写。"""
+        if not isinstance(data, dict):
+            raise ValueError("设置格式不对")
+        with self.lock:  # 读—合并—写在一把锁里，两个只改一项的保存不会互相盖掉
+            current = self.get()
+            merged = {**current, **data}
+            if isinstance(data.get("quiet"), dict):
+                merged["quiet"] = {**current["quiet"], **data["quiet"]}
+            out = {key: check(merged[key]) for key, check in CHECKS.items()}
+            for key, label in FOLDERS.items():
+                try:
+                    Path(out[key]).expanduser().mkdir(parents=True, exist_ok=True)
+                except (OSError, ValueError, RuntimeError):
+                    raise ValueError(f"{label}建不了：{out[key]}") from None
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(out, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        return out
+
+    def archive_dir(self) -> Path:
+        return Path(self.get()["archive_dir"]).expanduser()
+
+    def channels_dir(self) -> Path:
+        return Path(self.get()["channels_dir"]).expanduser()
+
+    def in_quiet(self, now: datetime) -> bool:
+        """现在在不在免打扰时段里。时段可以跨午夜；没开、起止相同都算不在。"""
+        q = self.get()["quiet"]
+        start, end, t = q["from"], q["to"], now.strftime("%H:%M")
+        if not q["on"] or start == end:
+            return False
+        return start <= t < end if start < end else t >= start or t < end

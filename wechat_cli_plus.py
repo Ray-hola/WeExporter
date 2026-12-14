@@ -8,6 +8,7 @@
 _format_app_message_text 和 _format_message_text，再照常进入 wechat-cli 的命令行。只能用于 Python 版 wechat-cli（项目 .venv）；npm 的编译版没法替换。
 控制台查询历史时（环境变量 WECHAT_PLUS_MEDIA=1）还会替换 _build_history_line 和 _build_search_entry，
 在图片、视频、表情消息末尾附一个 ⟦img:相对路径⟧ 之类的标记，控制台据此显示缩略图；导出和监控转发不带这个标记。
+WECHAT_PLUS_JSON=1 时每条消息换成结构化记录（build_record，格式见 docs/message-json.md），监控、/api/messages、导出 JSON 用。
 升级 wechat-cli 时要核对这几个内部函数名和参数是否还在。
 """
 from __future__ import annotations
@@ -24,6 +25,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 import wechat_media
+import wechat_pipeline
 
 MAX_XML = 1_000_000  # 上游限 2 万字符，合并转发的聊天记录常常超过
 UNSAFE = re.compile(r"<!DOCTYPE|<!ENTITY", re.I)
@@ -268,6 +270,228 @@ def _fallback(content: str) -> str | None:
     return _lines("[卡片] " + title if title else "[卡片]", url) if title or url else None
 
 
+# ---------- 结构化记录（WECHAT_PLUS_JSON=1）：每条消息一个 JSON 对象，字段说明见 docs/message-json.md ----------
+
+SCHEMA = "wechat-message/1"
+BASE_TYPES = {1: "text", 3: "image", 34: "voice", 42: "contact", 43: "video", 47: "emoji", 48: "location",
+              50: "call", 10000: "system"}
+CARD_TYPES = {5: "link", 4: "link", 3: "music", 6: "file", 74: "file", 19: "chat_record", 57: "quote",
+              33: "miniprogram", 36: "miniprogram", 44: "miniprogram", 51: "channels", 63: "channels_live",
+              2000: "transfer", 2001: "red_packet", 24: "note", 53: "solitaire", 87: "group_notice", 62: "pat",
+              17: "location_share", 8: "emoji", 2: "image"}
+RECORD_ITEM_TYPES = {"1": "text", "2": "image", "3": "voice", "4": "video", "5": "link", "6": "location",
+                     "8": "file", "15": "video", "17": "chat_record"}
+MEDIA_NAMES = {"img": "image", "video": "video", "file": "file", "voice": "voice", "sticker": "emoji", "finder": "cover"}
+CHANNELS_URL = re.compile(r"^https?://(?:weixin\.qq\.com/sph/|channels\.weixin\.qq\.com/)")
+YUANBAO_REPLY = re.compile(r"^https://yb\.tencent\.com/wx/ct/f/")  # 微信里转发给「元宝」后它回的链接，见 wechat_yuanbao.reply_page
+
+
+def _float(raw):
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _card_fields(kind: int, app, root) -> dict:
+    """卡片消息（类型 49）里各类的字段。"""
+    title = _clean(app.findtext("title"))
+    if kind in (3, 4, 5) or kind not in CARD_TYPES:
+        return {"title": title, "description": _clean(app.findtext("des")), "url": (app.findtext("url") or "").strip(),
+                "source": _clean(app.findtext("sourcedisplayname") or app.findtext(".//mmreader/category/name")
+                                 or app.findtext("appinfo/appname"))}
+    if kind in (6, 74):
+        return {"name": title, "size": _int(app.findtext("appattach/totallen")),
+                "ext": _clean(app.findtext("appattach/fileext"))}
+    if kind == 19:
+        rec = _parse(app.findtext("recorditem") or "")
+        items = rec.findall(".//datalist/dataitem") if rec is not None else []
+        out = []
+        for item in items[:RECORD_MAX]:
+            dtype = item.get("datatype", "")
+            entry = {"sender": _clean(item.findtext("sourcename")), "time": _clean(item.findtext("sourcetime")),
+                     "type": RECORD_ITEM_TYPES.get(dtype, "unknown"),
+                     "text": _clean(item.findtext("datadesc") or item.findtext("datatitle"), RECORD_TEXT_MAX)}
+            url = (item.findtext(".//link") or item.findtext(".//weburlitem/link") or "").strip()
+            if url:
+                entry["url"] = url
+            out.append(entry)
+        return {"title": title, "count": len(items), "items": out}
+    if kind == 57:
+        ref = app.find(".//refermsg")
+        quoted = {}
+        if ref is not None:
+            ref_type = _int(ref.findtext("type"))
+            content = ref.findtext("content") or ""
+            quoted = {"sender": _clean(ref.findtext("displayname")),
+                      "sender_id": _clean(ref.findtext("chatusr") or ref.findtext("fromusr")),
+                      "server_id": _clean(ref.findtext("svrid")), "type": BASE_TYPES.get(ref_type, "card" if ref_type == 49 else "unknown"),
+                      "text": ((format_card(content) or "[卡片]").split("\n")[0] if ref_type == 49 else _clean(content, DESC_MAX))}
+        return {"reply": title, "quoted": quoted}
+    if kind in (33, 36, 44):
+        return {"title": title, "app_name": _clean(app.findtext("sourcedisplayname") or app.findtext("weappinfo/appname")),
+                "app_id": _clean(app.findtext("weappinfo/appid")), "page_path": _clean(app.findtext("weappinfo/pagepath")),
+                "url": (app.findtext("url") or "").strip()}
+    if kind == 51:
+        feed = app.find("finderFeed")
+        if feed is None:
+            return {"description": title}
+        media = feed.find("mediaList/media")
+        images = media is not None and (media.findtext("mediaType") or "").strip() == "2"
+        out = {"author": _clean(feed.findtext("nickname")), "author_id": _clean(feed.findtext("username")),
+               "description": _clean(feed.findtext("desc")), "object_id": _clean(feed.findtext("objectId")),
+               "nonce_id": _clean(feed.findtext("objectNonceId")), "media_type": "images" if images else "video"}
+        if images:
+            out["image_count"] = _int(feed.findtext("mediaCount"))
+        elif media is not None:
+            out["duration"] = _int(media.findtext("videoPlayDuration"))
+        if media is not None:
+            out["cover_url"] = (media.findtext("coverUrl") or media.findtext("thumbUrl") or "").strip()
+        return out
+    if kind == 63:
+        live = app.find("finderLive")
+        return {"author": _clean(live.findtext("nickname")) if live is not None else "",
+                "author_id": _clean(live.findtext("username")) if live is not None else "",
+                "description": _clean(live.findtext("desc")) if live is not None else title}
+    if kind in (2000, 2001):
+        pay = app.find("wcpayinfo")
+        if pay is None:
+            return {}
+        if kind == 2001:
+            return {"wish": _clean(pay.findtext("sendertitle") or pay.findtext("receivertitle")) or title}
+        return {"status": TRANSFER.get((pay.findtext("paysubtype") or "").strip(), "转账"),
+                "amount": _clean(pay.findtext("feedesc")), "memo": _clean(pay.findtext("pay_memo")),
+                "transfer_id": _clean(pay.findtext("transferid"))}
+    if kind == 24:
+        return {"title": title, "description": _clean(app.findtext("des"))}
+    if kind == 53:
+        return {"title": (app.findtext("title") or "").strip()}
+    if kind == 87:
+        return {"text": (app.findtext(".//textannouncement") or root.findtext(".//textannouncement") or title).strip()}
+    return {}
+
+
+def structure(base: int, sub: int, body: str) -> tuple:
+    """(标准类型名, 这一类的字段, 卡片子类型)。body 是去掉群聊发送者前缀后的消息内容（文本或 XML）。"""
+    if base == 1:
+        return "text", {}, 0
+    root = _parse(body) if body and not UNSAFE.search(body) else None
+    if base == 49:
+        app = None if root is None else root if root.tag == "appmsg" else root.find(".//appmsg")
+        if app is None:
+            return "card", {}, sub
+        kind = _int(app.findtext("type")) or sub
+        return CARD_TYPES.get(kind, "card"), _card_fields(kind, app, root), kind
+    if base == 10002:
+        sys_msg = None if root is None else root if root.tag == "sysmsg" else root.find(".//sysmsg")
+        kind = sys_msg.get("type") if sys_msg is not None else ""
+        if kind == "revokemsg":
+            return "revoke", {"text": _clean(root.findtext(".//replacemsg"))}, 0
+        return ("pat" if kind == "pat" else "system"), {}, 0
+    name, detail = BASE_TYPES.get(base, "unknown"), {}
+    if root is None:
+        return name, detail, 0
+    if base == 3:
+        img = root.find(".//img")
+        if img is not None:
+            detail = {"size": max(_int(img.get("hdlength")), _int(img.get("length")))}
+    elif base == 34:
+        voice, trans = root.find(".//voicemsg"), root.find(".//voicetrans")
+        detail = {"duration": round(_int(voice.get("voicelength")) / 1000) if voice is not None else 0,
+                  "transcript": _clean(trans.get("transtext")) if trans is not None else ""}
+    elif base == 43:
+        video = root.find(".//videomsg")
+        if video is not None:
+            detail = {"duration": _int(video.get("playlength")), "size": _int(video.get("length"))}
+    elif base == 48:
+        loc = root.find(".//location")
+        if loc is not None:  # 微信的 x 是纬度、y 是经度
+            detail = {"name": _clean(loc.get("poiname")), "label": _clean(loc.get("label")),
+                      "latitude": _float(loc.get("x")), "longitude": _float(loc.get("y"))}
+    elif base == 42:
+        card = root if root.get("username") else root.find(".//*[@username]")
+        if card is not None:
+            user = card.get("username") or ""
+            detail = {"name": _clean(card.get("nickname")), "alias": _clean(card.get("alias")), "username": user,
+                      "official": user.startswith("gh_")}
+    return name, detail, 0
+
+
+def links_of(detail: dict, text: str) -> list:
+    """卡片里的链接、合并转发里的链接、正文里的链接；公众号文章去掉跟踪参数，同一个只留一次。"""
+    found = {}
+
+    def add(url, source, title=""):
+        url = (url or "").strip().replace("&amp;", "&")
+        if not re.match(r"https?://", url) or "..." in url or "…" in url:  # 截断的链接，先于去掉结尾标点判断
+            return
+        url = url.rstrip(".,;:!?)]}'\"")
+        article = wechat_pipeline.article_links(url)
+        key = article[0] if article else url
+        if key not in found:
+            kind = ("article" if article else "channels" if CHANNELS_URL.match(url)
+                    else "yuanbao" if YUANBAO_REPLY.match(url) else "web")
+            found[key] = {"url": key, "kind": kind, "from": source, **({"title": title} if title else {})}
+
+    add(detail.get("url"), "card", detail.get("title", ""))
+    for item in detail.get("items") or []:
+        add(item.get("url"), "chat_record", item.get("text", ""))
+    for url in wechat_pipeline.URL.findall(text or ""):
+        add(url, "text")
+    return list(found.values())
+
+
+def _chat_kind(ctx) -> str:
+    user = ctx.get("username") or ""
+    if ctx.get("is_group"):
+        return "group"
+    if user.startswith("gh_"):
+        return "official"
+    if user == "filehelper":
+        return "filehelper"
+    return "work" if WORK_CHAT.fullmatch(user) else "private"
+
+
+def build_record(messages, row, ctx, names, id_to_username, display_name_fn, line: str = "", media=None, server_id=None) -> dict:
+    """一条消息 → 结构化记录。以下划线开头的字段只给控制台内部用（原样的那一行、媒体的本机位置），对外输出前去掉。"""
+    from datetime import datetime
+    local_id, local_type, create_time, real_sender_id, raw, ct = row
+    content = messages.decompress_content(raw, ct) or ""
+    base, sub = messages._split_msg_type(local_type)
+    from_content, text = messages._format_message_text(local_id, local_type, content, ctx["is_group"], ctx["username"],
+                                                       ctx["display_name"], names, display_name_fn, create_time_ts=create_time)
+    sender_id = id_to_username.get(real_sender_id, "")
+    if ctx["is_group"] and (not sender_id or sender_id == ctx["username"]):
+        sender_id = from_content or ""
+    body = messages._parse_message_content(content, local_type, ctx["is_group"])[1]
+    try:
+        kind, detail, card = structure(base, sub, body)
+    except Exception:
+        kind, detail, card = "unknown", {}, 0
+    record = {
+        "schema": SCHEMA,
+        "id": f"{ctx['username']}:{local_id}",
+        "server_id": str(server_id) if server_id else "",
+        "chat": {"id": ctx["username"], "name": ctx["display_name"], "kind": _chat_kind(ctx)},
+        "sender": {"id": sender_id, "name": messages._resolve_sender_label(
+            real_sender_id, from_content, ctx["is_group"], ctx["username"], ctx["display_name"], names, id_to_username,
+            display_name_fn)},
+        "time": datetime.fromtimestamp(create_time).astimezone().isoformat(),
+        "timestamp": create_time,
+        "type": kind,
+        "text": text or "",
+        "links": links_of(detail, text if kind in ("text", "quote", "link", "music", "note") else ""),
+        "wechat_type": base,
+        "wechat_subtype": card,
+        "_line": line,
+    }
+    if detail:
+        record[kind] = detail
+    if media:
+        record["media"] = {"kind": MEDIA_NAMES.get(media["k"], media["k"]), "available": bool(media["p"]), "_ref": media}
+    return record
+
+
 def install(messages) -> None:
     """替换上游的卡片和媒体格式化；新格式化认不出或出错时回到上游原逻辑。"""
     original_card = messages._format_app_message_text
@@ -308,7 +532,7 @@ def install_contacts(contacts) -> None:
     contacts.resolve_username = resolve
 
 
-def install_media(messages, msg_dir, hardlink_db=lambda: None) -> None:
+def install_media(messages, msg_dir, hardlink_db=lambda: None, structured: bool = False) -> None:
     """图片、视频消息末尾附上 ⟦img:…⟧ / ⟦video:…⟧。文件名优先用 packed_info_data 里的 md5，
     再试消息 XML 里的 md5；磁盘上找不到就附 ⟦absent:img⟧ 这样的标记，控制台提示还没下载到本机
     （本机核对过：找不到的都是 packed 里有文件名、磁盘上没这个文件，也就是微信还没下载）。
@@ -317,7 +541,8 @@ def install_media(messages, msg_dir, hardlink_db=lambda: None) -> None:
     文件附 ⟦file:年-月/文件名⟧，本机没有就附 ⟦absent:file⟧；语音附 ⟦voice:server_id⟧，播放时再去 media_N.db 取。
     找文件按三步：消息当月前后 → 这个会话的所有月份 → hardlink.db（见 wechat_media 开头）。
     msg_dir() 给出 <账号目录>/msg，hardlink_db() 给出解密后的 hardlink.db 路径；
-    都要等命令行解析完配置才知道，所以第一次用到时才取。"""
+    都要等命令行解析完配置才知道，所以第一次用到时才取。
+    structured=True（WECHAT_PLUS_JSON=1）时不加标记，每条消息换成 build_record 的结构化记录。"""
     conns, dirs, links = {}, [], []
 
     def column(ctx, name, local_id):
@@ -373,15 +598,17 @@ def install_media(messages, msg_dir, hardlink_db=lambda: None) -> None:
         ROUTES[f"{kind}:没找到"] += 1
         return None
 
-    def mark(row, ctx) -> str:
+    def media_ref(row, ctx):
+        """这条消息的媒体在本机哪儿：{"k": 控制台 /api/media 的类型, "p": 相对路径或标记}，文件不在本机时 p 为空；
+        不是媒体消息返回 None。"""
         base = row[1] & 0xFFFFFFFF
         content = messages.decompress_content(row[4], row[5]) or ""
         if base == 47:
             token = wechat_media.sticker_token(content)
-            return f" ⟦sticker:{token}⟧" if token else ""
+            return {"k": "sticker", "p": token} if token else None
         if base == 34:
             sid = column(ctx, "server_id", row[0])
-            return f" ⟦voice:{sid}⟧" if type(sid) is int and sid else ""
+            return {"k": "voice", "p": str(sid)} if type(sid) is int and sid else None
         xml_md5s = [a or b for a, b in XML_MD5.findall(content)]
         if base == 49:
             root = _parse(content)
@@ -394,19 +621,19 @@ def install_media(messages, msg_dir, hardlink_db=lambda: None) -> None:
                 token = wechat_media.finder_token(msg(), chat, row[0], row[2], urls)
                 local = wechat_media.finder_thumb(msg(), chat, row[0], row[2]).is_file()
                 ROUTES["finder:" + ("本机" if local else "网上" if token else "没找到")] += 1
-                return f" ⟦finder:{token}⟧" if token else ""
+                return {"k": "finder", "p": token} if token else None
             if app_type != "6" or not msg():
-                return ""
+                return None
             title = app.findtext("title") or ""
             token = find("file", [
                 ("当月", lambda: wechat_media.file_token(msg(), row[2], title)),
                 ("其他月份", lambda: wechat_media.file_token(msg(), row[2], title, all_months=True)),
                 ("hardlink", lambda: hardlink("file", xml_md5s)),
             ])
-            return f" ⟦file:{token}⟧" if token else " ⟦absent:file⟧"
+            return {"k": "file", "p": token or ""}
         kind = MEDIA_KINDS.get(base)
         if not kind or not msg():
-            return ""
+            return None
         blob = column(ctx, "packed_info_data", row[0]) or b""
         md5s = [m.decode() for m in MD5_BYTES.findall(blob.encode() if isinstance(blob, str) else blob)] + xml_md5s
         rel = find(kind, [
@@ -417,22 +644,34 @@ def install_media(messages, msg_dir, hardlink_db=lambda: None) -> None:
         if not rel and len(MISSES) < 200:
             MISSES.append({"kind": kind, "chat": hashlib.md5(ctx["username"].encode()).hexdigest(), "ts": row[2],
                            "local_id": row[0], "server_id": column(ctx, "server_id", row[0]), "md5s": md5s})
-        return f" ⟦{kind}:{rel}⟧" if rel else f" ⟦absent:{kind}⟧"
+        return {"k": kind, "p": rel or ""}
 
     def wrap(build):
         def wrapped(row, ctx, *args, **kwargs):
             entry = build(row, ctx, *args, **kwargs)
-            if entry:
+            if not entry:
+                return entry
+            try:
+                ref = media_ref(row, ctx)
+            except Exception:
+                ref = None
+            if structured:
                 try:
-                    tag = mark(row, ctx)
-                except Exception:
-                    tag = ""
-                entry = (entry[0], entry[1] + tag) if tag else entry
-            return entry
+                    return entry[0], build_record(messages, row, ctx, *args[:3], line=entry[1], media=ref,
+                                                  server_id=column(ctx, "server_id", row[0]))
+                except Exception as e:  # 认不出的也要给一条记录，不能让整页失败
+                    return entry[0], {"schema": SCHEMA, "id": f"{ctx.get('username')}:{row[0]}", "timestamp": entry[0],
+                                      "type": "unknown", "text": entry[1], "error": type(e).__name__, "_line": entry[1]}
+            return (entry[0], entry[1] + media_tag(ref)) if ref else entry
         return wrapped
 
     messages._build_history_line = wrap(messages._build_history_line)
     messages._build_search_entry = wrap(messages._build_search_entry)
+
+
+def media_tag(ref) -> str:
+    """控制台显示用的标记：⟦img:相对路径⟧，文件不在本机时 ⟦absent:img⟧。"""
+    return f" ⟦{ref['k']}:{ref['p']}⟧" if ref["p"] else f" ⟦absent:{ref['k']}⟧"
 
 
 def voice(server_id: str) -> int:
@@ -474,11 +713,12 @@ def main() -> None:
     install_contacts(contacts)
     if sys.argv[1:2] == ["voice"] and len(sys.argv) == 3:
         sys.exit(voice(sys.argv[2]))
-    if os.environ.get("WECHAT_PLUS_MEDIA") == "1":
+    structured = os.environ.get("WECHAT_PLUS_JSON") == "1"
+    if structured or os.environ.get("WECHAT_PLUS_MEDIA") == "1":
         import click
         app = lambda: click.get_current_context().obj
         install_media(messages, lambda: wechat_media.msg_dir(app().db_dir),
-                      lambda: app().cache.get("hardlink/hardlink.db"))
+                      lambda: app().cache.get("hardlink/hardlink.db"), structured)
         if os.environ.get("WECHAT_PLUS_MEDIA_STATS") == "1":
             atexit.register(lambda: print("MEDIA_STATS " + json.dumps(ROUTES, ensure_ascii=False) + "\nMEDIA_MISS "
                                           + json.dumps(MISSES), file=sys.stderr))

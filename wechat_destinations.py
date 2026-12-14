@@ -12,14 +12,16 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
 from threading import Lock
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import wechat_cli as gateway
+import wechat_records
 
-CONTENT_MODES = ("messages", "links")
+CONTENT_MODES = ("records", "links")  # records：结构化 JSON（wechat-message/1），只给 webhook；links：公众号文章链接
 NAME_RE = re.compile(r"^.{1,60}$")
 
 
@@ -93,13 +95,17 @@ class DestinationStore:
                 reveal = dest["secret"]
             else:  # qianshao：只能发链接，口令进 keychain
                 gw = gateway.gateway_origin((data.get("gateway") or data.get("url") or "").strip())
-                if content != "links":
+                if content != "links":  # 前哨只收文章链接
                     raise DestinationError("前哨网关只支持发送文章链接")
                 password = (data.get("password") or "").strip()
-                if password:
-                    gateway.keychain_token(gw, password)
-                else:
-                    gateway.upload_token(gw)  # 确认 keychain 里已有
+                try:
+                    if password:
+                        gateway.keychain_token(gw, password)
+                    else:
+                        gateway.upload_token(gw)  # 确认 keychain 里已有
+                except subprocess.SubprocessError:  # 钥匙串里没有、或存不进去：说清楚，不报成笼统的服务意外
+                    raise DestinationError("钥匙串里没有这个网关的上传口令，请填上口令再添加" if not password
+                                           else "上传口令没能存进钥匙串，请重试")
                 dest["gateway"] = gw
             rows.append(dest)
             self._save(rows)
@@ -126,18 +132,20 @@ class DestinationStore:
         raise DestinationError("没有这个目的地")
 
     # ---- 投递 ----
-    def deliver_all(self, session: dict, messages: list, cli_bin: str) -> list:
-        """把某会话的新消息投给所有目的地，返回每个目的地的结果。"""
-        results = []
-        for d in self._load():
-            results.append(self._deliver(d, session, messages, cli_bin))
-        return results
+    def deliver_to(self, ids: list, session: dict, messages: list, cli_bin: str) -> list:
+        """把某会话的新消息投给监控组选的那几个目的地，返回每个目的地的结果；已删掉的跳过。"""
+        return [self._deliver(d, session, messages, cli_bin) for d in self._load() if d["id"] in ids]
 
     def test(self, dest_id: str, cli_bin: str) -> dict:
         dest = self._get(dest_id)
         sample = {"chat": "测试会话", "username": "test"}
-        msgs = [{"time": now(), "sender": "测试", "text": "这是一条测试消息 https://mp.weixin.qq.com/s/TESTtest123",
-                 "raw": "[测试] 这是一条测试消息"}]
+        text = "这是一条测试消息 https://mp.weixin.qq.com/s/TESTtest123"
+        record = {"schema": wechat_records.SCHEMA, "id": "test:1", "server_id": "",
+                  "chat": {"id": "test", "name": "测试会话", "kind": "private"}, "sender": {"id": "test", "name": "测试"},
+                  "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "timestamp": int(time.time()), "type": "text", "text": text,
+                  "links": [{"url": "https://mp.weixin.qq.com/s/TESTtest123", "kind": "article", "from": "text"}],
+                  "wechat_type": 1, "wechat_subtype": 0}
+        msgs = [{"time": now(), "sender": "测试", "text": text, "raw": "[测试] 这是一条测试消息", "record": record}]
         return self._deliver(dest, sample, msgs, cli_bin, test=True)
 
     def _deliver(self, dest: dict, session: dict, messages: list, cli_bin: str, test: bool = False) -> dict:
@@ -147,7 +155,7 @@ class DestinationStore:
             else:
                 detail = self._deliver_qianshao(dest, messages)
             record = {"time": now(), "ok": True, "detail": detail}
-        except (DestinationError, HTTPError, URLError, OSError, ValueError) as e:
+        except (DestinationError, HTTPError, URLError, OSError, ValueError, subprocess.SubprocessError) as e:  # SubprocessError：钥匙串里读不到前哨口令（security 命令失败）
             record = {"time": now(), "ok": False, "detail": _reason(e)}
         self.status[dest["id"]] = record
         return {"id": dest["id"], "name": dest["name"], **record}
@@ -165,8 +173,8 @@ class DestinationStore:
                         links.append(url)
             body["links"] = links
         else:
-            body["messages"] = [{"time": m.get("time", ""), "sender": m.get("sender", ""),
-                                 "text": m.get("text", "")} for m in messages]
+            body["schema"] = wechat_records.SCHEMA
+            body["messages"] = [wechat_records.public(m["record"]) for m in messages if m.get("record")]
         return body
 
     def _deliver_webhook(self, dest: dict, session: dict, messages: list, test: bool) -> str:
@@ -211,4 +219,6 @@ def _reason(error: Exception) -> str:
         return "连接失败"
     if isinstance(error, DestinationError):
         return str(error)
+    if isinstance(error, subprocess.SubprocessError):  # security 命令的输出不往外带
+        return "读不到前哨口令（钥匙串里没有或读取失败），请删掉这个目的地重新添加"
     return "投递失败：%s" % type(error).__name__
