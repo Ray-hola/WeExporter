@@ -80,6 +80,18 @@ export function changed(key, value) {
   return true;
 }
 
+// 给人看的日期、时刻一律台北时间（各台设备时区可能不一样，见 spec 9.1）：Unix 秒 → 台北的「YYYY-MM-DD」和「HH:MM」
+const TAIPEI = new Intl.DateTimeFormat("zh-CN", {timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
+export function taipei(ts) {
+  if (!Number.isFinite(ts)) return {date: "", time: ""};
+  const p = Object.fromEntries(TAIPEI.formatToParts(new Date(ts * 1000)).map((x) => [x.type, x.value]));
+  return {date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}`};
+}
+
+// 条数：1,284
+export const fmtNum = (n) => Number(n ?? 0).toLocaleString("zh-CN");
+
 // 聊天里来的链接只认 http(s)：别的（file://、自定义协议、javascript:）在菜单栏 app 里会直接交给系统打开，一律不做成链接
 export const webUrl = (url) => (typeof url === "string" && /^https?:\/\//i.test(url) ? url : "");
 

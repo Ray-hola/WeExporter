@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 
 import wechat_media
 import wechat_pipeline
+from wechat_records import taipei_iso
 
 MAX_XML = 1_000_000  # 上游限 2 万字符，合并转发的聊天记录常常超过
 UNSAFE = re.compile(r"<!DOCTYPE|<!ENTITY", re.I)
@@ -454,7 +455,6 @@ def _chat_kind(ctx) -> str:
 
 def build_record(messages, row, ctx, names, id_to_username, display_name_fn, line: str = "", media=None, server_id=None) -> dict:
     """一条消息 → 结构化记录。以下划线开头的字段只给控制台内部用（原样的那一行、媒体的本机位置），对外输出前去掉。"""
-    from datetime import datetime
     local_id, local_type, create_time, real_sender_id, raw, ct = row
     content = messages.decompress_content(raw, ct) or ""
     base, sub = messages._split_msg_type(local_type)
@@ -476,7 +476,7 @@ def build_record(messages, row, ctx, names, id_to_username, display_name_fn, lin
         "sender": {"id": sender_id, "name": messages._resolve_sender_label(
             real_sender_id, from_content, ctx["is_group"], ctx["username"], ctx["display_name"], names, id_to_username,
             display_name_fn)},
-        "time": datetime.fromtimestamp(create_time).astimezone().isoformat(),
+        "time": taipei_iso(create_time),  # 给人看的时间一律台北时间；以 timestamp 为准
         "timestamp": create_time,
         "type": kind,
         "text": text or "",

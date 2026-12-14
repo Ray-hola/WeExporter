@@ -24,8 +24,9 @@ export function renderSettings(section, moveFocus = false) {
   for (const pane of byId("settings-view").querySelectorAll("[data-section-pane]")) pane.hidden = pane.dataset.sectionPane !== section;
   for (const a of byId("settings-nav").querySelectorAll("a")) a.setAttribute("aria-current", a.dataset.section === section ? "page" : "false");
   // 每次打开都重新读：开机自动启动在菜单栏 app 的菜单里也能改（app 直接存进设置）。读回来之前先用轮询带来的（renderSettingsLive），免得下拉框先显示第一项
-  if (section === "general" || section === "alerts") loadSettings(true);
+  if (section === "general" || section === "alerts" || section === "api") loadSettings(true);
   if (section === "account") loadAccount();
+  if (section === "api") loadSources();
   renderSettingsLive();
   if (moveFocus) byId("set-" + section).querySelector("h2").focus();
 }
@@ -38,6 +39,7 @@ export function renderSettingsLive() {
   if (state.view.archive_dir) byId("archive-dir").textContent = state.view.archive_dir;
   const origin = location.protocol.startsWith("http") ? location.origin : "http://127.0.0.1:8765";
   byId("api-example").textContent = `GET ${origin}/api/messages?chat=会话名&limit=50`;
+  renderFeedState();
 }
 
 /* ---------- 通用、提醒：读、填、存 ---------- */
@@ -79,14 +81,17 @@ function fill(s, reset = false) {
       input.removeAttribute("aria-invalid");
     }
   }
-  if (reset) byId("s-dirs-error").hidden = byId("s-quiet-error").hidden = true;
+  fillFeed(s.feed ?? FEED, reset);
+  if (reset) byId("s-dirs-error").hidden = byId("s-quiet-error").hidden = byId("s-feed-error").hidden = true;
 }
 
-// 改一项存一项：只发这一项，服务端合并进现在的设置。不合法时服务端说是哪项：有 errorBox 写在这一栏里，没有就弹提示条；控件回到存着的值
+// 改一项存一项：只发这一项，服务端合并进现在的设置。不合法时服务端说是哪项：有 errorBox 写在这一栏里，没有就弹提示条；控件回到存着的值。
+// 回应里多一项 feed_state：保存后拉取口实际的状态（同 /api/state.feed），拉取口的提示按它说，不按设置说
 async function save(patch, errorBox = null) {
   edits++;
   try {
-    const saved = await api("settings-save", patch);
+    const {feed_state: feed, ...saved} = await api("settings-save", patch);
+    if (feed) state.view.feed = feed;
     if (errorBox) errorBox.hidden = true;
     setLocal("settings", saved);  // 组设置里「跟随全局（…）」马上用新的
     fill(saved);
@@ -185,6 +190,113 @@ async function setNotify(gid, box) {
   } finally {
     box.disabled = false;
     render();
+  }
+}
+
+/* ---------- 数据接口：拉取口、来源 ---------- */
+const FEED = {on: false, host: "127.0.0.1", port: 8766};
+const feedNow = () => current?.feed ?? FEED;
+
+// 开关、地址框（正在改的不盖掉）、不是 127.0.0.1 时的提示、curl 示例都跟着存好的设置
+function fillFeed(feed, reset) {
+  byId("s-feed-on").checked = feed.on;
+  const input = byId("s-feed-addr");
+  const addr = `${feed.host}:${feed.port}`;
+  if (reset || input.value === filled.feed) {
+    input.value = filled.feed = addr;
+    input.removeAttribute("aria-invalid");
+  }
+  const lan = byId("s-feed-lan");
+  lan.hidden = feed.host === "127.0.0.1";
+  lan.textContent = `拉取口监听 ${feed.host}：同一个局域网（或 Tailscale）里的设备也能连上来（仍然要拉取令牌）。`
+    + "明文传输，令牌也是明文：只在信得过的网络里开。只在这台 Mac 上用就改回 127.0.0.1。";
+  // 监听 0.0.0.0 时本机用 127.0.0.1 连
+  const host = feed.host === "0.0.0.0" ? "127.0.0.1" : feed.host;
+  byId("feed-curl").textContent = `curl -H "Authorization: Bearer <令牌>" "http://${host}:${feed.port}/v1/feed/next?after=0&limit=10"`;
+}
+
+// 拉取口现在的状态（/api/state 的 feed）：没开 / 在运行 · 地址 / 起不来的原因
+function renderFeedState() {
+  const feed = state.view.feed;
+  const [mode, text] = !feed?.on ? ["idle", "没开"] : feed.error ? ["error", feed.error] : feed.running ? ["running", `在运行 · ${feed.address}`] : ["idle", "正在启动…"];
+  const box = byId("feed-state");
+  if (box.dataset.mode !== mode || box.lastElementChild.textContent !== text) pill(box, mode, text);
+}
+
+async function saveFeed(patch) {
+  const {on, host, port} = {...feedNow(), ...patch};
+  const saved = await save({feed: {on, host, port}}, byId("s-feed-error"));
+  if (saved) renderFeedState();
+  return saved;
+}
+
+// 存好拉取口之后的提示：按实际起没起来说（settings-save 回的 feed_state）；起不来的开着时每分钟自动再试
+function feedToast(saved) {
+  const feed = state.view.feed;
+  if (!saved.feed.on) return toast("拉取口关了。");
+  if (feed?.running) return toast(`拉取口在运行 · ${feed.address}`);
+  if (feed?.error) return toast(`已保存。${feed.error}（开着的话每分钟再试一次）`, "error");
+  toast("已保存，拉取口正在启动…");
+}
+
+// 地址写成「IP:端口」；格式不对就地说，合不合法（公网地址、端口和控制台一样）由服务端说
+async function saveFeedAddr() {
+  const input = byId("s-feed-addr");
+  const box = byId("s-feed-error");
+  const m = /^\s*(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})\s*$/.exec(input.value);
+  if (!m) {
+    box.textContent = "地址要写成「IP:端口」，比如 127.0.0.1:8766。";
+    box.hidden = false;
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    return;
+  }
+  const [host, port] = [m[1], Number(m[2])];
+  if (host === feedNow().host && port === feedNow().port) {
+    input.value = filled.feed = `${host}:${port}`;
+    input.removeAttribute("aria-invalid");
+    box.hidden = true;
+    return;
+  }
+  const saved = await saveFeed({host, port});
+  if (!saved) {
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    return;
+  }
+  input.value = filled.feed = `${saved.feed.host}:${saved.feed.port}`;
+  input.removeAttribute("aria-invalid");
+  if (saved.feed.on) feedToast(saved);
+  else toast("已保存。");
+}
+
+// 来源（现在只有本机微信）：就绪 / 要初始化 / 出错
+const SOURCE_STATES = {ready: "就绪", needs_init: "要初始化", error: "出错"};
+async function loadSources() {
+  try {
+    const list = await api("sources");
+    byId("source-list").replaceChildren(...list.map((src) => {
+      const li = el("li");
+      li.dataset.state = src.state;
+      const words = el("span");
+      words.append(el("span", "source-name", `${src.name} · ${Object.hasOwn(SOURCE_STATES, src.state ?? "") ? SOURCE_STATES[src.state] : src.state}`));
+      if (src.detail) words.append(el("small", "", src.detail));
+      li.append(el("i"), words);
+      return li;
+    }));
+  } catch (error) {
+    toast(error.message, "error");
+  }
+}
+
+async function copyText(button, text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = "已复制";
+    setTimeout(() => { button.textContent = "复制"; }, 2000);
+  } catch {
+    // 复制不了（比如不是 127.0.0.1 打开的页面）：选中，手动复制
+    getSelection().selectAllChildren(byId("feed-curl"));
   }
 }
 
@@ -340,4 +452,15 @@ export function init() {
   byId("reinit").addEventListener("click", runInit);
   byId("image-key").addEventListener("click", getImageKey);
   byId("archive-open").addEventListener("click", () => api("archive-reveal", {}).catch((e) => toast(e.message, "error")));
+
+  // 数据接口：拉取口开关、地址、复制 curl
+  byId("s-feed-on").addEventListener("change", async (event) => {
+    const saved = await saveFeed({on: event.target.checked});
+    if (saved) feedToast(saved);
+  });
+  byId("s-feed-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveFeedAddr();
+  });
+  byId("feed-copy").addEventListener("click", (event) => copyText(event.currentTarget, byId("feed-curl").textContent));
 }

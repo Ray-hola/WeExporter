@@ -1,6 +1,8 @@
 """本机网页控制台：初始化、选会话、配目的地、跑监控。只监听 127.0.0.1。"""
 from __future__ import annotations
 
+from datetime import datetime
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -10,18 +12,23 @@ import functools
 import secrets
 import sqlite3
 import subprocess
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
 from urllib.parse import parse_qs, quote, urlsplit
 
 import wechat_links
 import wechat_records
+import wechat_sources
 import wechat_yuanbao
 import wechat_media
 import wechat_pipeline as pipeline
+from wechat_backfill import Backfill
 from wechat_destinations import DestinationError, DestinationStore
+from wechat_feed import FeedServer
 from wechat_inbox import Inbox, MANUAL
 from wechat_monitor import Monitor
+from wechat_outbox import ACTIVE_JOBS, Outbox
+from wechat_sender import Sender
 from wechat_settings import Settings
 
 ASSETS = {
@@ -35,6 +42,7 @@ ASSETS = {
     "/js/destinations.js": ("js/destinations.js", "text/javascript"),
     "/js/inbox.js": ("js/inbox.js", "text/javascript"),
     "/js/group-editor.js": ("js/group-editor.js", "text/javascript"),
+    "/js/backfill.js": ("js/backfill.js", "text/javascript"),
     "/js/settings.js": ("js/settings.js", "text/javascript"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
@@ -42,7 +50,9 @@ POST_ACTIONS = {"init", "image-key", "history", "export", "export-links", "monit
                 "group-save", "group-delete", "group-run", "archive-reveal", "settings-save",
                 "channels-add", "channels-reveal", "yuanbao-cookie",
                 "destination-add", "destination-delete", "destination-test",
-                "inbox-read", "inbox-star", "inbox-send"}
+                "inbox-read", "inbox-star", "inbox-send",
+                "backfill-start", "backfill-confirm", "backfill-cancel", "outbox-retry", "outbox-discard",
+                "outbox-retry-all", "outbox-discard-all", "destination-update-token", "destination-rotate-token"}
 MAX_BODY = 16 * 1024
 INBOX_LIMIT = 200  # 收件箱一页最多几条
 CURSOR_MAX = 10 ** 12  # before、after 这类数字参数的上限（SQLite 的整数装得下）
@@ -53,6 +63,18 @@ EXPORT_MAX = 20000  # 按会话导出的上限
 EXPORT_SEARCH_MAX = 5000  # 关键词导出的上限（search 每页 500，越往后越慢）
 SESSION_LIST_MAX = 5000  # 页面上列全部会话；监控轮询仍只看最近 50 个（有新消息的一定排在前面）
 SPECIAL_NAMES = {"filehelper": "文件传输助手"}  # 通讯录里没有备注时，上游只显示 username
+DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # 提取历史的起始日期（台北）
+BIND_REASONS = {errno.EADDRINUSE: "端口已被占用", errno.EADDRNOTAVAIL: "本机没有这个地址", errno.EACCES: "没有权限监听这个端口"}  # 拉取口起不来的原因
+FEED_RETRY_SEC = 60  # 拉取口开着但没起来（Tailscale、局域网地址晚到，端口一时被占）：隔这么久再试一次绑定
+TOKEN_MAX = 512  # 「更新令牌」的令牌最长几个字（同添加时的输入框）
+
+
+def session_time(row: dict) -> str:
+    """会话列表的时间（月-日 时:分）按台北：上游按本机时区写，有 timestamp 就按它换。"""
+    ts = row.get("timestamp")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+        return datetime.fromtimestamp(ts, wechat_records.TAIPEI).strftime("%m-%d %H:%M")
+    return row.get("time", "")
 
 
 def folder_entry(username: str) -> bool:
@@ -98,25 +120,97 @@ def summary_key(author, description):
     return (author, head) if head else None
 
 
-class App:
-    """把三个后端模块收在一处，端点都走它。"""
+class BrokenOutbox:
+    """outbox.db 打不开（库坏了、没权限）时顶上的发件流：每个操作都抛 sqlite3.OperationalError（带打开时的原因）。
+    监控照「发件流写不进去」处理：进收件箱、存 JSON 照做，有目的地的组游标不动、下一轮重来（不丢）；发送线程、拉取口不起；
+    提取历史、发件流的操作、手动发送回 400 说原因。修好（或挪走）outbox.db 后重启控制台。"""
 
-    def __init__(self, config_path: Path):
+    def __init__(self, reason: str):
+        self.reason = reason
+
+    def __getattr__(self, name):
+        def broken(*args, **kwargs):
+            raise sqlite3.OperationalError(self.reason)
+        return broken
+
+
+def taipei_now() -> str:
+    return datetime.now(wechat_records.TAIPEI).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def upstream_time(day, end: bool = False) -> str:
+    """查询历史的起止日期是台北的日子；上游 wechat-cli 按本机时区读 --start-time / --end-time，这里换成本机时间：
+    起 = 那天台北 0 点，止（end）= 那天台北 23:59:59。空 = 不限。不是 YYYY-MM-DD 的真日子抛 ValueError。"""
+    if day is None or day == "":
+        return ""
+    try:
+        if not isinstance(day, str) or not DATE_RE.fullmatch(day):
+            raise ValueError
+        ts = wechat_records.taipei_midnight(day)
+    except ValueError:
+        raise ValueError("日期格式应为 YYYY-MM-DD") from None
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts + (86399 if end else 0)))
+
+
+def bind_reason(error: OSError) -> str:
+    return BIND_REASONS.get(error.errno) or error.strerror or type(error).__name__
+
+
+class App:
+    """把后端模块收在一处，端点都走它。"""
+
+    def __init__(self, config_path: Path, console_port: int | None = None):
+        self.console_port = console_port  # 控制台自己的端口：拉取口不能用同一个
         self.settings = Settings(config_path.with_name("settings.json"))  # 全局设置，见 wechat_settings
         self.destinations = DestinationStore(config_path.with_name("destinations.json"))
         self.channels = wechat_yuanbao.Jobs(self.settings.channels_dir())  # 视频号下载，见 wechat_yuanbao
         self.inbox = Inbox(config_path.with_name("inbox.db"))  # 收件箱，见 wechat_inbox
-        # 每条新消息存 JSONL；里面的视频号分享链接自动排进下载；过了组过滤的进收件箱
+        self.source = wechat_sources.default_source(cli_bin())  # 从哪儿取消息，见 wechat_sources
+        self.outbox_error = ""  # 发件流打不开的原因；空 = 好的
+        try:  # 进程里只能有这一个 Outbox（打开时把上次没发完的 sending 改回 pending）
+            self.outbox = Outbox(config_path.with_name("outbox.db"))  # 发件流，见 wechat_outbox
+        except (sqlite3.Error, OSError) as e:  # 坏的 outbox.db 不能挡住控制台起来
+            self.outbox_error = "发件流打不开（outbox.db：%s），提取历史、往目的地发都先停着；修好或挪走这个文件后重启控制台" % (
+                getattr(e, "strerror", None) or str(e) or type(e).__name__)
+            self.outbox = BrokenOutbox(self.outbox_error)
+        archives, archives_lock = {}, Lock()
+
+        def archive_for(g):  # 同一个组文件夹只用一个 Archive：监控和提取历史写同一天的 JSONL 时排同一把锁，不会交错
+            folder = wechat_records.group_dir(g, self.settings.archive_dir())
+            with archives_lock:
+                if str(folder) not in archives:
+                    archives[str(folder)] = wechat_records.Archive(folder, cli_bin)
+                return archives[str(folder)]
+        # 每条新消息存 JSONL；里面的视频号分享链接自动排进下载；过了组过滤的进收件箱，再放进每个目的地的发件流
         self.monitor = Monitor(cli_bin(), self.destinations, config_path.with_name("monitor-state.json"),
-                               archive_for=lambda g: wechat_records.Archive(
-                                   wechat_records.group_dir(g, self.settings.archive_dir()), cli_bin),
-                               channels=self.channels, inbox=self.inbox, settings=self.settings)
+                               archive_for=archive_for, channels=self.channels, inbox=self.inbox, settings=self.settings,
+                               outbox=self.outbox, source=self.source)
+        activity = lambda kind, text: self.monitor._log(None, None, kind, text)
+        # 发送线程，见 wechat_sender；保留期（设置里的「保留多久」）到了，拉取口没人来取的、搁置的批次由它每小时清掉
+        self.sender = Sender(self.outbox, self.destinations, self.inbox, log=activity, alert=self.monitor.alert,
+                             retention=lambda: self.settings.get()["retention_days"])
+        self.backfill = Backfill(self.outbox, self.monitor, self.source, self.destinations, self.inbox, archive_for,
+                                 wechat_records.EXPORT_DIR, cli_bin(), log=activity)  # 提取历史，见 wechat_backfill
+        self.feed = None  # 拉取口（wechat_feed.FeedServer），设置里开了才起
+        self.feed_error = ""  # 拉取口起不来的原因
+        self.feed_lock = Lock()
+        self.feed_thread = None  # 拉取口开着但没起来时，每 FEED_RETRY_SEC 秒再试一次
+        self.closing = Event()  # 控制台退出（close）
         self.links_before = config_path.with_name("links-before")  # 进群前的链接，见 wechat_links
 
     def start(self) -> None:
         """端口绑上之后才做的事：接着上次在监控的组，再清一次过期消息。别的控制台占着端口时，这个控制台不该动监控和清理。"""
         if self.inbox.recovered:  # 收件箱库坏了、启动时改名重建过：活动里留一句
             self.monitor._log(None, None, "error", self.inbox.recovered)
+        if self.outbox_error:  # 发件流打不开：活动里说清楚，提醒一次；发送线程、回填都不起
+            self.monitor._log(None, None, "error", self.outbox_error)
+            self.monitor.alert(self.outbox_error, ("outbox", "open"))
+        else:
+            self.sender.start()  # 线程起来先清一次发件流（7 天前发完的、过了保留期没发出去的），之后每小时一次
+            self.backfill.resume()  # 上次没做完的提取历史接着做
+        self.apply_feed()
+        self.feed_thread = Thread(target=self._feed_loop, name="feed-retry", daemon=True)
+        self.feed_thread.start()
         self.monitor.resume()
         self.monitor.last_cleanup = time.time()  # 记下这次清理：监控线程 5 秒后第一次醒来就不再清一遍（两遍同时删同一批文件）
         try:  # 没有组在跑时监控线程不起，清理就永远不跑；启动时清一次，出意外只记一条，不挡控制台起来
@@ -127,7 +221,218 @@ class App:
     def state(self) -> dict:
         return {"setup": pipeline.setup_status(cli_bin()), "monitor": self.monitor.status(),
                 "destinations": self.destinations.public(), "archive_dir": str(self.settings.archive_dir()),
-                "settings": self.settings.get(), "unread": self.unread_total()}
+                "settings": self.settings.get(), "unread": self.unread_total(), "feed": self.feed_state(),
+                "outbox_error": self.outbox_error}
+
+    # ---- 拉取口 ----
+    def apply_feed(self) -> None:
+        """按设置起停拉取口：关了就停；开着、地址没变、起着的不动；地址变了先停旧的，再按新的起。
+        起不来（端口被占、没有这个地址）只记活动和原因（state.feed.error），不挡设置保存、不挡控制台。"""
+        cfg = self.settings.get()["feed"]
+        with self.feed_lock:
+            old = self.feed
+            if old and (not cfg["on"] or (old.host, old.port) != (cfg["host"], cfg["port"])):
+                old.stop()
+                self.feed = None
+            before, self.feed_error = self.feed_error, ""
+            if not cfg["on"] or self.feed or self.closing.is_set():
+                return
+            if self.outbox_error:
+                self.feed_error = self.outbox_error
+                return
+            feed = FeedServer(self.outbox, self.destinations, cfg["host"], cfg["port"], on_ack=self.taken)
+            try:
+                feed.start()
+            except OSError as e:
+                self.feed_error = "拉取口起不来（%s:%d）：%s" % (cfg["host"], cfg["port"], bind_reason(e))
+                if self.feed_error != before:  # 每分钟重试一次：同样的原因只记一条活动
+                    self.monitor._log(None, None, "error", self.feed_error)
+                return
+            self.feed = feed
+
+    def retry_feed(self) -> None:
+        """拉取口开着但没在跑（地址晚到、端口一时被占）：再试一次绑定。关着的、已经在跑的、发件流打不开的不动。"""
+        if self.feed is None and not self.outbox_error and self.settings.get()["feed"]["on"]:
+            self.apply_feed()
+
+    def _feed_loop(self) -> None:
+        while not self.closing.wait(FEED_RETRY_SEC):
+            try:
+                self.retry_feed()
+            except Exception as e:  # 设置一时读不了之类：下一分钟再试，线程不能死
+                self.monitor._log(None, None, "error", "拉取口重试出错：%s" % type(e).__name__)
+
+    def close(self) -> None:
+        """控制台退出：停重试拉取口的线程和发送线程，放开拉取口的端口。监控线程由调用方停（退出不算「停止监控」）。"""
+        self.closing.set()
+        if self.feed_thread:
+            self.feed_thread.join(5)
+        self.sender.stop()
+        with self.feed_lock:
+            if self.feed:
+                self.feed.stop()
+                self.feed = None
+
+    def feed_state(self) -> dict:
+        """给页面：{"on", "address", "running", "error"}。没在跑时 address 是设置里的地址。"""
+        cfg, feed = self.settings.get()["feed"], self.feed
+        return {"on": cfg["on"], "address": feed.address if feed else "%s:%d" % (cfg["host"], cfg["port"]),
+                "running": feed is not None, "error": self.feed_error}
+
+    def taken(self, dest: dict, batch_ids: list) -> None:
+        """拉取口确认了这些批次：收件箱里这些记录对这个目的地记「已被取走」。在拉取口的线程里调，出错由它吞掉。"""
+        when = taipei_now()
+        for batch_id in batch_ids:
+            batch = self.outbox.batch(batch_id, dest["id"])
+            ids = self.outbox.record_ids(batch_id, dest["id"])
+            if batch and ids:
+                self.inbox.record_delivery(ids, batch["group_id"], [{"id": dest["id"], "name": dest.get("name", ""), "ok": True,
+                                                                     "detail": "已被取走", "time": when, "state": "taken"}])
+
+    # ---- 发件流、提取历史 ----
+    def need_outbox(self) -> None:
+        if self.outbox_error:
+            raise ValueError(self.outbox_error)
+
+    def outbox_status(self) -> dict:
+        """/api/outbox：每个目的地的发件状态（Outbox.status：排队批数、搁置的批次、最近一次发出的台北时间）。"""
+        return {d["id"]: self.outbox.status(d["id"]) for d in self.destinations.public()}
+
+    def backfill_job(self, gid) -> dict:
+        """/api/backfill?group=：这个组最新的一个提取历史任务，没有是 null。"""
+        if not isinstance(gid, str) or not any(g["id"] == gid for g in self.monitor.groups()):
+            raise ValueError("这个监控组不存在了，刷新一下。")
+        return {"job": self.backfill.get_for_group(gid)}
+
+    def backfill_start(self, data: dict) -> dict:
+        """开始提取历史：start 是台北的日期（那天 0 点起），空 = 全部；then_run = 做完让这个组开始监控。"""
+        self.need_outbox()
+        gid, start, then_run = data.get("group"), data.get("start", ""), data.get("then_run", False)
+        if not isinstance(gid, str) or not isinstance(then_run, bool) or not isinstance(start, str):
+            raise ValueError("请求格式不正确。")
+        start_ts = None
+        if start:
+            try:
+                start_ts = wechat_records.taipei_midnight(start) if DATE_RE.fullmatch(start) else None
+            except ValueError:
+                start_ts = None
+            if start_ts is None:
+                raise ValueError("起始日期要写成 YYYY-MM-DD。")
+            if start_ts > time.time():
+                raise ValueError("起始日期不能晚于今天。")
+        return {"job": self.backfill.start(gid, start_ts, then_run, time.time())}
+
+    def job_arg(self, data: dict) -> int:
+        self.need_outbox()
+        job = data.get("job")
+        if type(job) is not int or not 0 <= job <= CURSOR_MAX:  # 太大的数 SQLite 装不下，会变成 500
+            raise ValueError("请求格式不正确。")
+        return job
+
+    def parked_batch(self, data: dict) -> tuple:
+        """outbox-retry / outbox-discard 的参数：(目的地, batch_id)。目的地不在抛 DestinationError。"""
+        self.need_outbox()
+        dest_id, batch_id = data.get("dest"), data.get("batch")
+        if not isinstance(dest_id, str) or not isinstance(batch_id, str) or len(batch_id) > 128:
+            raise ValueError("请求格式不正确。")
+        return self.destinations.get(dest_id), batch_id
+
+    def outbox_retry(self, data: dict) -> dict:
+        """搁置的批次重来：放回发件流（发送线程下一轮发），收件箱里这批的记录重新显示「排队中」。"""
+        dest, batch_id = self.parked_batch(data)
+        if not self.outbox.retry(batch_id, dest["id"]):
+            raise ValueError("这一批已经不在搁置里了，刷新一下。")
+        self.mark_batches(dest, [{"batch_id": batch_id, "group_id": None}], "queued", "重试的批次")
+        return {"ok": True}
+
+    def outbox_discard(self, data: dict) -> dict:
+        """丢弃搁置的批次：这些记录不会再发到这个目的地（入过队的登记留着，「发到…」也不再发，Ruling 11）；收件箱里记「已丢弃」。"""
+        dest, batch_id = self.parked_batch(data)
+        if not self.outbox.discard(batch_id, dest["id"]):
+            raise ValueError("这一批已经不在搁置里了，刷新一下。")
+        self.mark_batches(dest, [{"batch_id": batch_id, "group_id": None}], "failed", "丢弃的批次")
+        return {"ok": True}
+
+    def outbox_dest(self, data: dict) -> dict:
+        """outbox-retry-all / outbox-discard-all 的参数：目的地。不在抛 DestinationError。"""
+        self.need_outbox()
+        dest_id = data.get("dest")
+        if not isinstance(dest_id, str) or not dest_id or len(dest_id) > 64:
+            raise ValueError("请求格式不正确。")
+        return self.destinations.get(dest_id)
+
+    def outbox_retry_all(self, data: dict) -> dict:
+        """「全部重试」：这个目的地搁置的批次全放回发件流，排队的计时清零，解除暂停（改好令牌、地址之后点）。
+        回 {ok, batches: 放回了几批}；收件箱里放回的这些重新显示「排队中」。"""
+        dest = self.outbox_dest(data)
+        batches = self.outbox.retry_all(dest["id"])
+        self.mark_batches(dest, batches, "queued", "重试的批次")
+        return {"ok": True, "batches": len(batches)}
+
+    def outbox_discard_all(self, data: dict) -> dict:
+        """「全部丢弃」：这个目的地排队的、搁置的批次都丢掉（正在发的那一批不动），解除暂停。这些记录不会再发到这个目的地
+        （入过队的登记留着，「发到…」也不再发，Ruling 11）。回 {ok, batches: 丢了几批}；收件箱里这些记「已丢弃」。"""
+        dest = self.outbox_dest(data)
+        batches = self.outbox.discard_all(dest["id"], time.time())
+        self.mark_batches(dest, batches, "failed", "丢弃的批次")
+        return {"ok": True, "batches": len(batches)}
+
+    def mark_batches(self, dest: dict, batches: list, state: str, what: str) -> None:
+        """重试、丢弃之后把收件箱里这些批次的记录改成「排队中」（queued，盖过之前的失败）或「已丢弃」（failed）。
+        group_id 为 None 的从发件流里查。发件流已经改好了，收件箱记不上只记一条活动。"""
+        when, detail = taipei_now(), "已排进发件流" if state == "queued" else "已丢弃"
+        result = {"id": dest["id"], "name": dest.get("name", ""), "ok": False, "detail": detail, "time": when, "state": state}
+        try:
+            for b in batches:
+                group = b["group_id"] or (self.outbox.batch(b["batch_id"], dest["id"]) or {}).get("group_id")
+                ids = self.outbox.record_ids(b["batch_id"], dest["id"])
+                if group and ids:
+                    self.inbox.record_delivery(ids, group, [result], force=state == "queued")
+        except (sqlite3.Error, OSError) as e:
+            self.monitor._log(None, None, "error", "%s没记进收件箱：%s" % (what, type(e).__name__))
+
+    def update_token(self, data: dict) -> dict:
+        """「更新令牌」：WeImporter、前哨存进钥匙串，webhook 换对方令牌；目的地 id 不变，发件流里排队、搁置的都还在。回 {ok}，不回令牌。"""
+        dest_id, token = data.get("dest"), data.get("token")
+        if not isinstance(dest_id, str) or not isinstance(token, str) or len(token) > TOKEN_MAX:
+            raise ValueError("请求格式不正确。")
+        self.destinations.update_token(dest_id, token)
+        return {"ok": True}
+
+    def rotate_token(self, data: dict) -> dict:
+        """拉取口「换一个令牌」：回新令牌（只这一次）；旧令牌立刻不能用。"""
+        dest_id = data.get("dest")
+        if not isinstance(dest_id, str):
+            raise ValueError("请求格式不正确。")
+        return {"token": self.destinations.rotate_token(dest_id), "note": "拉取令牌只显示这一次；旧令牌已经不能用了，接收端换上新的"}
+
+    def delete_destination(self, dest_id: str) -> dict:
+        """删目的地；它排队的、搁置的批次一起丢掉（发送线程就不用一批批搁置、提醒），收件箱里这些记录记成失败「目的地已删除」。"""
+        name = next((d["name"] for d in self.destinations.public() if d["id"] == dest_id), dest_id)
+        out = self.destinations.delete(dest_id)
+        if self.outbox_error:
+            return out
+        try:
+            when = taipei_now()
+            for batch in self.outbox.drop_dest(dest_id, time.time()):
+                ids = self.outbox.record_ids(batch["batch_id"], dest_id)
+                if ids:
+                    self.inbox.record_delivery(ids, batch["group_id"], [{"id": dest_id, "name": name, "ok": False, "detail": "目的地已删除",
+                                                                         "time": when, "state": "failed"}])
+        except (sqlite3.Error, OSError) as e:  # 目的地已经删了：发送线程碰到它的批次会按「目的地已删除」搁置
+            self.monitor._log(None, None, "error", "删目的地时丢弃它的批次失败：%s" % type(e).__name__)
+        return out
+
+    def delete_group(self, gid: str) -> None:
+        """删组；它有还没结束的提取历史就先取消。"""
+        if not self.outbox_error:
+            try:
+                job = self.backfill.get_for_group(gid)
+                if job and job["state"] in ACTIVE_JOBS:
+                    self.backfill.cancel(job["id"])
+            except (sqlite3.Error, OSError, ValueError) as e:
+                self.monitor._log(None, None, "error", "删组时取消提取历史失败：%s" % type(e).__name__)
+        self.monitor.delete_group(gid)
 
     def unread_total(self) -> int:
         """总未读数。收件箱读不出来（库坏了、被锁住）时给 0：状态是页面和菜单栏 app 一直在拉的，不能因为它整个失灵。"""
@@ -196,30 +501,45 @@ class App:
         return {"unread": self.unread()}
 
     def inbox_send(self, data: dict) -> dict:
-        """把收件箱里的一条手动发给一个目的地；发不出去不算请求有错，ok 为 false 带原因。结果记进这条的投递，组记作 manual（wechat_inbox.MANUAL）。"""
+        """把收件箱里的一条手动发给一个目的地：放进这个目的地的发件流（kind=manual，组 manual，见 wechat_inbox.MANUAL），
+        发送线程当场发（send_now），返回 {ok, detail, name}；发不出去不算请求有错，ok 为 false 带原因。
+        已经入过队的不再入队：发出去了的说「已经发过了」；还在排队的当场再发一次；搁置的说去哪儿处理；丢弃过的不会再发到这个目的地
+        （Ruling 11）；批次 7 天后清理掉了的不知道当时是发出还是丢弃，照实说。拉取口是排进去等对方来取。"""
         msg_id, dest_id = data.get("id"), data.get("dest")
         if not isinstance(msg_id, str) or not isinstance(dest_id, str):
             raise ValueError("请求格式不正确。")
         record = self.inbox.get(msg_id)
         if record is None:
             raise ValueError("消息不在收件箱里")
-        if not any(d["id"] == dest_id for d in self.destinations.public()):
-            raise DestinationError("没有这个目的地")
-        if isinstance(record.get("media"), dict):  # 控制台取文件的地址对外没用，和自动投递的记录保持一致
-            record["media"].pop("url", None)
-        chat, sender = record.get("chat") or {}, (record.get("sender") or {}).get("name") or ""
-        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(record.get("timestamp") or 0))
-        text = record.get("text") or ""
-        message = {"time": stamp, "sender": sender, "text": text, "raw": "[%s] %s%s" % (stamp, sender + ": " if sender else "", text),
-                   "record": record}
-        results = self.destinations.deliver_to([dest_id], {"chat": chat.get("name", ""), "username": chat.get("id", "")}, [message], cli_bin())
-        if not results:  # 刚好被删了
-            raise DestinationError("没有这个目的地")
-        try:
-            self.inbox.record_delivery([msg_id], MANUAL, results)
-        except (sqlite3.Error, OSError) as e:  # 已经发出去了：别让页面报错、用户重发一遍；记一条活动（不带消息内容）就行
-            self.monitor._log(None, None, "error", "手动发送的结果没记进收件箱：%s" % type(e).__name__)
-        return {"ok": results[0]["ok"], "detail": results[0]["detail"], "name": results[0]["name"]}
+        dest = self.destinations.get(dest_id)
+        self.need_outbox()
+        name, now = dest.get("name") or dest_id, time.time()
+        seen, batch_id = self.outbox.item_batch(dest_id, msg_id)
+        if not seen:
+            self.outbox.enqueue(dest, {"id": MANUAL, "name": "手动发送"}, [record], "manual", self.source.source_id, now)
+            _, batch_id = self.outbox.item_batch(dest_id, msg_id)
+        batch = self.outbox.batch(batch_id, dest_id) if batch_id else None
+        status = batch["status"] if batch else "gone"
+        if batch_id is None:  # 链接型目的地，这条没有文章链接
+            return {"ok": True, "detail": "没有文章链接，不用发", "name": name}
+        if status in ("sent", "acked"):
+            return {"ok": True, "detail": "已经发过了", "name": name}
+        if status == "gone":  # 发完、丢弃 7 天后批次清掉了，或没发出去、过了保留期删了（入过队的登记还在）
+            return {"ok": False, "detail": "之前已经处理过（发出或丢弃，也可能没发出去、过了保留期删掉了），不会再发到这个目的地", "name": name}
+        if status == "parked":
+            return {"ok": False, "detail": "已搁置：%s（在「设置 → 目的地」里重试或丢弃）" % (batch["last_error"] or "发不出去"), "name": name}
+        if status == "discarded":
+            return {"ok": False, "detail": "已丢弃：这条不会再发到这个目的地", "name": name}
+        if dest["type"] == "pull":
+            result = {"id": dest_id, "name": name, "ok": True, "detail": "已排进发件流，等对方来取", "time": taipei_now(), "state": "queued"}
+        else:
+            result = self.sender.send_now(dest_id, [batch_id], now)  # 发出、搁置的结果它自己记进收件箱
+        if result["state"] == "queued":  # 稍后重试 / 等对方来取：记「排队中」
+            try:
+                self.inbox.record_delivery(self.outbox.record_ids(batch_id, dest_id), batch["group_id"], [result])
+            except (sqlite3.Error, OSError) as e:  # 已经排进去了：别让页面报错、用户重发一遍；记一条活动（不带消息内容）就行
+                self.monitor._log(None, None, "error", "手动发送的结果没记进收件箱：%s" % type(e).__name__)
+        return {"ok": result["ok"], "detail": result["detail"], "name": result["name"]}
 
     def sessions(self) -> dict:
         rows = pipeline.list_sessions(cli_bin(), limit=SESSION_LIST_MAX)
@@ -228,7 +548,7 @@ class App:
             "chat": SPECIAL_NAMES.get(r.get("chat") or r["username"], r.get("chat", "")), "username": r["username"],
             "is_group": bool(r.get("is_group")),
             "unread": r.get("unread", 0), "last_message": r.get("last_message", ""),
-            "time": r.get("time", ""), "watched": r["username"] in watched,
+            "time": session_time(r), "watched": r["username"] in watched,
         } for r in rows if not folder_entry(r["username"])]}
 
     def action(self, name: str, data: dict) -> dict:
@@ -239,7 +559,7 @@ class App:
         if name == "group-save":
             return {"group": self.monitor.save_group(data), "monitor": self.monitor.status()}
         if name == "group-delete":
-            self.monitor.delete_group(str(data.get("id", "")))
+            self.delete_group(str(data.get("id", "")))
             return self.monitor.status()
         if name == "group-run":
             self.monitor.set_running(str(data.get("id", "")), data.get("running") is True)
@@ -256,21 +576,22 @@ class App:
             return {"ok": True, "path": str(folder)}
         if name == "settings-save":  # 整体校验，不合法抛 ValueError（400）；视频号存放位置换了就从下一条起生效
             days = self.settings.get()["retention_days"]
-            saved = self.settings.save(data)
+            saved = self.settings.save(data, console_port=self.console_port)
             self.channels.out_dir = self.settings.channels_dir()
             if saved["retention_days"] != days:  # 保留期换了：清理时间归零，监控线程下一次醒来就按新的清，不等到一天以后
                 self.monitor.last_cleanup = 0.0
-            return saved
+            self.apply_feed()  # 拉取口按新设置起停；起不来不算保存失败，原因在 state.feed.error
+            return {**saved, "feed_state": self.feed_state()}  # 页面按拉取口实际起没起来说，不按设置说
         if name == "history":
             offset = data.get("offset", 0)
             if type(offset) is not int or not 0 <= offset <= 1_000_000:
                 raise ValueError("翻页参数不正确。")
             query, at = self.query(data), data.get("at")  # at：取到这一秒为止（定位到某条），由 pipeline 校验
-            title, msgs = pipeline.query_messages(cli_bin(), **query, offset=offset, media=True, at=at)
+            title, msgs = self.source.query(display=True, **query, offset=offset, at=at)  # 每行的时间是台北时间
             out = {"title": title, "messages": msgs, "offset": offset,
                    "has_more": len(msgs) == pipeline.PAGE_SIZE, "search": bool(query["keyword"])}
             if at is not None:  # 前端高亮的那条：at 那一分钟里最后一条（页是取到 at 为止的，也就是 at 当时或之前最新的）
-                minute = time.strftime("%Y-%m-%d %H:%M", time.localtime(at))
+                minute = datetime.fromtimestamp(at, wechat_records.TAIPEI).strftime("%Y-%m-%d %H:%M")
                 out["focus"] = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i]["time"][:16] == minute), None)
             return out
         if name == "export":
@@ -305,9 +626,9 @@ class App:
         if name == "destination-add":
             return self.destinations.add(data)
         if name == "destination-delete":
-            return self.destinations.delete(str(data.get("id", "")))
-        if name == "destination-test":
-            return self.destinations.test(str(data.get("id", "")), cli_bin())
+            return self.delete_destination(str(data.get("id", "")))
+        if name == "destination-test":  # 推一批测试数据（不进发件流）
+            return self.destinations.test(str(data.get("id", "")))
         if name == "inbox-read":
             return self.inbox_read(data)
         if name == "inbox-star":
@@ -317,11 +638,30 @@ class App:
             return {"ok": True}
         if name == "inbox-send":
             return self.inbox_send(data)
+        if name == "backfill-start":
+            return self.backfill_start(data)
+        if name == "backfill-confirm":
+            return {"job": self.backfill.confirm(self.job_arg(data))}
+        if name == "backfill-cancel":
+            return {"job": self.backfill.cancel(self.job_arg(data))}
+        if name == "outbox-retry":
+            return self.outbox_retry(data)
+        if name == "outbox-discard":
+            return self.outbox_discard(data)
+        if name == "outbox-retry-all":
+            return self.outbox_retry_all(data)
+        if name == "outbox-discard-all":
+            return self.outbox_discard_all(data)
+        if name == "destination-update-token":
+            return self.update_token(data)
+        if name == "destination-rotate-token":
+            return self.rotate_token(data)
         raise ValueError("操作不存在。")
 
     @staticmethod
     def query(data: dict) -> dict:
-        """查询历史的条件：会话、关键词、起止日期、消息类型。日期和类型由 pipeline 再校验。"""
+        """查询历史的条件：会话、关键词、起止日期、消息类型。起止是台北的日子，这里换成传给上游的本机时间（见 upstream_time）；
+        类型由 pipeline 再校验。"""
         chat, keyword = data.get("chat") or "", data.get("keyword") or ""
         if not isinstance(chat, str) or not isinstance(keyword, str) or len(chat) > 200 or len(keyword) > 100:
             raise ValueError("查询条件不正确。")
@@ -329,35 +669,41 @@ class App:
         # 以 - 开头会被 wechat-cli 当成选项
         if chat.startswith("-") or keyword.startswith("-"):
             raise ValueError("会话名和关键词不能以 - 开头。")
-        return {"chat": chat, "keyword": keyword, "start": data.get("start") or "",
-                "end": data.get("end") or "", "msg_type": data.get("type") or ""}
+        return {"chat": chat, "keyword": keyword, "start": upstream_time(data.get("start")),
+                "end": upstream_time(data.get("end"), end=True), "msg_type": data.get("type") or ""}
 
     def export(self, data: dict) -> dict:
         fmt = data.get("format")
         if fmt not in ("txt", "md", "json"):
             raise ValueError("导出格式无效。")
         query, records = self.query(data), fmt == "json"
+        days = {"start": data.get("start") or "", "end": data.get("end") or ""}  # 给人看的起止：台北的日子（query 里是传给上游的本机时间）
+
+        def fetch(**kw):  # JSON 要结构化记录；txt / md 要「行」，时间换成台北
+            if records:
+                return self.source.query(**query, **kw)
+            title, rows = pipeline.query_messages(cli_bin(), **query, **kw)
+            return title, [wechat_sources._to_taipei(m) for m in rows]
         if query["keyword"]:
             title, msgs, offset = "", [], 0
             while len(msgs) < EXPORT_SEARCH_MAX:
-                title, page = pipeline.query_messages(cli_bin(), **query, offset=offset,
-                                                      limit=pipeline.SEARCH_MAX, timeout=180, records=records)
+                title, page = fetch(offset=offset, limit=pipeline.SEARCH_MAX, timeout=180)
                 msgs = page + msgs  # 越往后越早
                 if len(page) < pipeline.SEARCH_MAX:
                     break
                 offset += pipeline.SEARCH_MAX
             truncated = len(msgs) >= EXPORT_SEARCH_MAX
         else:
-            title, msgs = pipeline.query_messages(cli_bin(), **query, limit=EXPORT_MAX, timeout=300, records=records)
+            title, msgs = fetch(limit=EXPORT_MAX, timeout=300)
             truncated = len(msgs) >= EXPORT_MAX
         if records:  # 结构化 JSON 连同图片视频文件打成 zip，直接存进「下载」
             if not query["keyword"]:  # 搜索结果不是连着的消息，不分组
                 wechat_records.assign_groups(msgs)
             path = wechat_records.export_zip(title, msgs, wechat_records.EXPORT_DIR, cli_bin(),
-                                             {"query": {k: v for k, v in query.items() if v}, "truncated": truncated})
+                                             {"query": {k: v for k, v in {**query, **days}.items() if v}, "truncated": truncated})
             return {"saved": str(path), "filename": path.name, "count": len(msgs), "truncated": truncated}
         cond = [f"关键词「{query['keyword']}」" if query["keyword"] else "",
-                f"{query['start'] or '最早'} 至 {query['end'] or '最新'}" if query["start"] or query["end"] else "",
+                f"{days['start'] or '最早'} 至 {days['end'] or '最新'}" if days["start"] or days["end"] else "",
                 TYPE_NAMES.get(query["msg_type"], "")]
         summary = " · ".join([c for c in cond if c] + [f"共 {len(msgs)} 条" + ("（已达上限）" if truncated else "")])
         if fmt == "txt":
@@ -368,7 +714,8 @@ class App:
                 head = " · ".join(x for x in (f"**{m['sender']}**" if m["sender"] else "", m["time"], m.get("chat", "")) if x)
                 parts += [head + "  ", m["text"], ""]
             body = "\n".join(parts)
-        return {"filename": f"{wechat_links.safe_name(title)}-{time.strftime('%Y%m%d')}.{fmt}", "content": body,
+        day = datetime.now(wechat_records.TAIPEI).strftime("%Y%m%d")  # 文件名里的日期按台北
+        return {"filename": f"{wechat_links.safe_name(title)}-{day}.{fmt}", "content": body,
                 "count": len(msgs), "truncated": truncated}
 
 
@@ -439,7 +786,8 @@ def make_server(config_path: Path, port: int):
                 except pipeline.PipelineError as e:
                     self.reply(200, {"setup": {"state": "error"}, "monitor": self.monitor_safe(),
                                      "destinations": app.destinations.public(), "settings": app.settings.get(),
-                                     "unread": app.unread_total(), "error": str(e), "csrf": csrf})
+                                     "unread": app.unread_total(), "feed": app.feed_state(), "outbox_error": app.outbox_error,
+                                     "error": str(e), "csrf": csrf})
             elif self.path == "/api/sessions":
                 try:
                     self.reply(200, app.sessions())
@@ -460,6 +808,13 @@ def make_server(config_path: Path, port: int):
                 self.events()
             elif self.path == "/api/destinations":
                 self.reply(200, {"destinations": app.destinations.public()})
+            elif self.path == "/api/outbox":
+                self.outbox_read(app.outbox_status)
+            elif self.path == "/api/backfill" or self.path.startswith("/api/backfill?"):
+                q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                self.outbox_read(lambda: app.backfill_job(q.get("group")))
+            elif self.path == "/api/sources":
+                self.reply(200, self.sources())
             elif self.path.startswith("/api/media?"):
                 self.media()
             elif self.path == "/api/messages" or self.path.startswith("/api/messages?"):
@@ -473,6 +828,24 @@ def make_server(config_path: Path, port: int):
                 self.send(200, raw, media)
             else:
                 self.reply(404, {"error": "页面不存在。"})
+
+        def outbox_read(self, read):
+            """读发件流的 GET：参数不对 400；发件流读不出来（打不开、被锁住）500 带原因。"""
+            if app.outbox_error:
+                return self.reply(500, {"error": app.outbox_error})
+            try:
+                self.reply(200, read())
+            except ValueError as e:
+                self.reply(400, {"error": str(e)})
+            except sqlite3.Error:
+                self.reply(500, {"error": "发件流读取失败，请重试。"})
+
+        def sources(self):
+            """/api/sources：来源列表（现在只有本机微信），[{id, name, state, detail}]。微信的状态读不出来算 error。"""
+            try:
+                return [app.source.status()]
+            except pipeline.PipelineError as e:
+                return [{"id": app.source.source_id, "name": app.source.name, "state": "error", "detail": str(e)}]
 
         def monitor_safe(self):
             try:
@@ -514,7 +887,7 @@ def make_server(config_path: Path, port: int):
             except (ValueError, DestinationError, OSError, wechat_yuanbao.YuanbaoError) as e:
                 self.reply(400, {"error": error_message(e)})
             except sqlite3.Error:
-                self.reply(500, {"error": "收件箱读写失败，请重试。"})
+                self.reply(500, {"error": "本机数据库（收件箱、发件流）读写失败，请重试。"})
 
         def inbox_list(self):
             """/api/inbox?group=&view=unread|all|starred&before=&limit=：收件箱一页，新的在前。group 为空是全部。"""
@@ -550,7 +923,7 @@ def make_server(config_path: Path, port: int):
                 query = App.query(q)
                 # 按会话翻页时往前多取几条，这页开头那组要是从上一页开始的，组号也接得上；搜索结果不分组
                 extra = 0 if query["keyword"] else wechat_records.GROUP_CONTEXT
-                title, rows = pipeline.query_messages(cli_bin(), **query, offset=offset, limit=limit + extra, records=True)
+                title, rows = app.source.query(**query, offset=offset, limit=limit + extra)
             except pipeline.PipelineError as e:
                 return self.reply(502, {"error": str(e)})
             except ValueError as e:
@@ -651,7 +1024,7 @@ def make_server(config_path: Path, port: int):
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)  # 先绑端口：被占了就在这里抛，App 还没建、监控和清理都没动
     try:
-        app = App(Path(config_path))  # Handler 里用的 app 就是这个，要到真有请求时才取，这时候已经建好
+        app = App(Path(config_path), server.server_port)  # Handler 里用的 app 就是这个，要到真有请求时才取，这时候已经建好
         app.start()
     except BaseException:
         server.server_close()
@@ -669,3 +1042,4 @@ def serve(config_path: Path, port: int):
             pass
         finally:
             app.monitor.request_stop(remember=False)  # 退出不算「停止监控」，下次起来接着监控
+            app.close()  # 发送线程、拉取口的重试线程停下，放开拉取口的端口

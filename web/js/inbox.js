@@ -1,9 +1,10 @@
 // 收件箱（首页）：左栏「全部」+ 各监控组（未读数、在跑的绿点）+「新建监控组」；右栏选中的组（或全部）的消息，
 // 点「组设置」换成这个组的编辑页（group-editor.js）。地址：#inbox、#inbox/<组id>、#inbox/<组id>/settings、#inbox/msg/<消息id>
-import {byId, el, toast, api, changed, state, groups, ready, pill, fmtPoll, recentError, render, centerIn, webUrl, foldToggle, isLong, setLocal} from "./core.js";
+import {byId, el, toast, api, changed, state, groups, ready, pill, fmtPoll, recentError, render, centerIn, webUrl, foldToggle, isLong, setLocal, taipei} from "./core.js";
 import {linkify, mediaNode} from "./history.js";
 import {destKind} from "./destinations.js";
 import {openEditor, closeEditor, leaveOk} from "./group-editor.js";
+import {openBackfill, setBackfillGroup} from "./backfill.js";
 
 const PAGE = 50;
 // 当前看的：group 空串 = 全部；items 是已加载的消息（新的在前）；seq 防止换了组、视图后旧请求的结果画上来
@@ -20,6 +21,7 @@ export function routeInbox(rest, moveFocus = false) {
   const [gid = "", sub = ""] = rest.split("/");
   if (sub === "settings") {
     editing = gid;
+    setBackfillGroup("");  // 提取历史的进度行在消息那页上，组设置里不用读
     byId("inbox-pane").hidden = true;
     openEditor(gid, moveFocus);
     renderFolders();
@@ -45,6 +47,7 @@ const decode = (s) => {
 function select(gid, view) {
   Object.assign(box, {group: gid, view, items: [], hasMore: false, loaded: false, loading: false, error: "", missing: 0, focus: ""});
   box.seq++;
+  setBackfillGroup(gid);
   for (const radio of document.querySelectorAll("input[name=inbox-view]")) radio.checked = radio.value === view;
   renderHead();
   renderFolders();
@@ -224,9 +227,9 @@ function renderHead() {
   const status = byId("inbox-status");
   status.hidden = !g;
   if (g) pill(status, g.running ? "running" : "idle", g.running ? `监控中 · 每 ${fmtPoll(g.poll_sec_effective ?? g.poll_sec ?? 30)}` : "已暂停");
-  // 「全部」没有暂停和组设置
+  // 「全部」没有暂停、提取历史和组设置
   const run = byId("inbox-run");
-  run.hidden = byId("inbox-settings").hidden = !g;
+  run.hidden = byId("inbox-settings").hidden = byId("inbox-backfill").hidden = !g;
   run.textContent = g?.running ? "暂停" : "开始";
   run.disabled = runBusy;
   // 顶栏变红的那个错误是这个组的：在这里写明
@@ -299,7 +302,7 @@ function renderList() {
   const rows = [];
   let day = "";
   for (const b of blocks) {
-    const label = dayLabel(b.newest.time);
+    const label = dayLabel(b.newest.timestamp);
     if (label !== day) {
       day = label;
       rows.push(el("li", "day", label));
@@ -323,12 +326,11 @@ function syncMore() {
   more.disabled = box.loading;
 }
 
-// 今天、昨天，更早的写日期
-function dayLabel(time) {
-  const date = (time || "").slice(0, 10);
-  const local = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  const now = new Date(Date.now());
-  return date === local(now) ? "今天" : date === local(new Date(now.getTime() - 86400000)) ? "昨天" : date;
+// 今天、昨天，更早的写日期；都按台北的日子算（台北没有夏令时，昨天就是往前 86400 秒）
+function dayLabel(ts) {
+  const date = taipei(ts).date;
+  const now = Date.now() / 1000;
+  return date === taipei(now).date ? "今天" : date === taipei(now - 86400).date ? "昨天" : date;
 }
 
 function blockRow(b) {
@@ -355,7 +357,7 @@ function blockRow(b) {
 // 时间 · 会话 · 发送者；「全部」里标上属于哪些组
 function metaLine(m, groupIds) {
   const meta = el("div", "msg-meta");
-  const time = el("time", "", (m.time || "").slice(11, 16));
+  const time = el("time", "", taipei(m.timestamp).time);
   time.dateTime = m.time || "";
   meta.append(time, el("b", "", m.chat?.name || m.chat?.id || ""));
   const sender = m.sender?.name || "";
@@ -473,21 +475,24 @@ function yuanbaoNode(m) {
 }
 
 /* ---------- 投递结果 ---------- */
-// 每个目的地一行：块里有一条没发出去就算失败；监控发的失败下一轮会重试，手动发的（组 id 是 manual）不会
+// 每个目的地一行，状态跟着发件流：排队中 → 已发 / 已被取走（拉取口）/ 失败：原因（搁置了，到「设置 → 目的地」里重试）。
+// 老行没有 state，按 ok 补成已发 / 失败。块里几条状态不一样：有失败算失败，有在排队算排队中
+const DELIVERY = {failed: "失败", queued: "排队中", sent: "已发", taken: "已被取走"};
+const RANK = Object.keys(DELIVERY);
 function deliveries(b) {
   const side = el("div", "dlvs");
   const byDest = new Map();
   for (const d of b.parts.flatMap((m) => m.deliveries ?? [])) {
+    const st = Object.hasOwn(DELIVERY, d.state ?? "") ? d.state : d.ok ? "sent" : "failed";
     const prev = byDest.get(d.id);
-    byDest.set(d.id, {name: d.name || d.id, ok: (prev?.ok ?? true) && d.ok,
-      retry: Boolean(prev?.retry) || (!d.ok && d.group_id !== "manual"),
-      detail: !d.ok || !prev ? d.detail : prev.detail, time: d.time});
+    if (!prev || RANK.indexOf(st) < RANK.indexOf(prev.state)) byDest.set(d.id, {name: d.name || d.id, state: st, detail: d.detail, time: d.time});
   }
   for (const d of byDest.values()) {
     const line = el("span", "dlv");
-    line.dataset.ok = String(d.ok);
+    line.dataset.state = d.state;
+    line.dataset.ok = String(d.state !== "failed");
     line.title = [d.detail, d.time].filter(Boolean).join(" · ");
-    line.append(el("i"), el("span", "", d.ok ? `已发 → ${d.name}` : `发送失败 → ${d.name}` + (d.retry ? " · 重试中" : "")));
+    line.append(el("i"), el("span", "", d.state === "failed" ? `失败：${d.detail || "原因不明"} → ${d.name}` : `${DELIVERY[d.state]} → ${d.name}`));
     side.append(line);
   }
   if (!byDest.size) {
@@ -629,6 +634,7 @@ export function init() {
   byId("inbox-read-all").addEventListener("click", readAll);
   byId("inbox-run").addEventListener("click", toggleRun);
   byId("inbox-settings").addEventListener("click", () => { location.hash = `#inbox/${box.group}/settings`; });
+  byId("inbox-backfill").addEventListener("click", () => openBackfill(box.group));
   byId("send-go").addEventListener("click", send);
   byId("send-close").addEventListener("click", () => byId("send-dialog").close());
   byId("send-dialog").addEventListener("close", () => { sending = null; });

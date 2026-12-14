@@ -25,6 +25,7 @@ CONFIG_FILE = STATE_DIR / "config.json"
 LINE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)\] (.*)$", re.S)
 SEARCH_CHAT = re.compile(r"^\[([^\]]*)\] (.*)$", re.S)  # search 结果在时间后多一段 [会话名]
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+LOCAL_TIME = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")  # 控制台把台北的日子换成的本机时间（见 wechat_cli_web.upstream_time）
 MSG_TYPES = ("text", "link", "file", "image", "voice", "video", "sticker", "location", "call", "system")
 PAGE_SIZE = 50
 SEARCH_MAX = 500  # wechat-cli search 单次最多返回 500 条
@@ -237,8 +238,8 @@ def parse_search_line(line: str) -> dict:
 
 
 def query_args(start: str = "", end: str = "", msg_type: str = "", at=None) -> list:
-    """查询条件 → wechat-cli 参数，逐项校验。结束日期由 wechat-cli 按整天计入；
-    at（Unix 秒）取到这一秒为止（本机时间，带时分秒），给了就盖过 end。"""
+    """查询条件 → wechat-cli 参数，逐项校验。start / end 是本机的日期（结束日期由 wechat-cli 按整天计入）或本机时间
+    「YYYY-MM-DD HH:MM:SS」（控制台按台北的日子换好的）；at（Unix 秒）取到这一秒为止（本机时间，带时分秒），给了就盖过 end。"""
     args = []
     if at is not None:
         if type(at) is not int or not AT_RANGE[0] <= at <= AT_RANGE[1]:
@@ -246,7 +247,7 @@ def query_args(start: str = "", end: str = "", msg_type: str = "", at=None) -> l
         end = ""
     for value, flag in ((start, "--start-time"), (end, "--end-time")):
         if value:
-            if not isinstance(value, str) or not DATE.fullmatch(value):
+            if not isinstance(value, str) or not (DATE.fullmatch(value) or LOCAL_TIME.fullmatch(value)):
                 raise ValueError("日期格式应为 YYYY-MM-DD")
             args += [flag, value]
     if at is not None:

@@ -2,7 +2,8 @@
 // 显示、隐藏由 inbox.js 的路由调 openEditor / closeEditor；离开前问不问：页面里换地址的地方先调 leaveOk，返回、前进键由 app.js 的路由调
 import {byId, el, toast, api, changed, painted, state, groups, pill, POLL_CHOICES, fmtPoll, render, setLocal} from "./core.js";
 import {chatName, openChatPicker, onSessionsLoaded} from "./sessions.js";
-import {destKind} from "./destinations.js";
+import {destKind, queueOf} from "./destinations.js";
+import {openBackfill} from "./backfill.js";
 
 let selected = null;  // 正在编辑的组 id；"new" 是还没保存的新组；null = 没在编辑
 let draft = null;     // 编辑中的组：会话、目的地在这里改，其余字段在表单里
@@ -67,6 +68,7 @@ function fillForm() {
   byId("g-archive-note").hidden = isNew;
   byId("g-delete").textContent = isNew ? "放弃新建" : "删除这个组";
   byId("g-save").textContent = isNew ? "保存并开始" : "保存";
+  byId("g-save-backfill").hidden = !isNew;  // 已有的组在组页头点「提取历史…」
   renderChips();
   renderDestChecks();
   syncArchivePath();
@@ -113,6 +115,7 @@ export function renderEditor() {
   missing = 0;
   if (!draft) return;
   fillPoll();
+  syncQueues();
   pill(byId("g-status"), live?.running ? "running" : "idle",
     !draft.id ? "未保存" : live?.running ? `监控中 · 每 ${fmtPoll(live.poll_sec_effective ?? live.poll_sec ?? 30)}` : "已暂停");
   const items = (state.view.monitor?.activity ?? []).filter((a) => a.group === draft.id || !a.group);
@@ -160,11 +163,27 @@ function renderDestChecks() {
       draft.destinations = box.checked ? [...draft.destinations, d.id] : draft.destinations.filter((x) => x !== d.id);
       setDirty(true);
     });
-    label.append(box, el("span", "", d.name), el("span", "quiet", destKind(d)));
+    // 类型下面写这个目的地的发件流：排队 N · 失败 N（失败 = 搁置的批次）
+    const meta = el("span", "dest-meta");
+    meta.append(el("span", "quiet", destKind(d)), el("span", "dest-queue"));
+    label.append(box, el("span", "", d.name), meta);
     const li = el("li");
+    li.dataset.dest = d.id;
     li.append(label);
     return li;
   }));
+  syncQueues();
+}
+
+// 排队数跟着轮询变（destinations.js 看着组设置时会读 /api/outbox）：就地改字，勾选框不重画
+function syncQueues() {
+  for (const li of byId("g-dests").children) {
+    const q = queueOf(li.dataset.dest);
+    const span = li.querySelector(".dest-queue");
+    const text = q ? `排队 ${q.queued} · 失败 ${q.parked.length}` : "";
+    if (span.textContent !== text) span.textContent = text;
+    span.dataset.bad = String(Boolean(q?.parked.length));
+  }
 }
 
 // 目的地列表变了（destinations.js 的回调）：勾选框跟着重画
@@ -180,7 +199,8 @@ export function destAdded(id) {
   setDirty(true);
 }
 
-async function saveGroup() {
+// backfill：新建组的「保存并提取历史」——存好不开始监控，到这个组的消息、打开提取历史（提取完再开始，then_run）
+async function saveGroup(backfill = false) {
   if (!draft) return;
   const name = form.name.value.trim();
   if (!name) {
@@ -199,11 +219,20 @@ async function saveGroup() {
     include: form.include.value, exclude: form.exclude.value, senders: form.senders.value,
     poll_sec: form.poll_sec.value ? Number(form.poll_sec.value) : null, notify: form.notify.checked,
     archive: form.archive.checked, channels: form.channels.checked};
-  byId("g-save").disabled = true;
+  byId("g-save").disabled = byId("g-save-backfill").disabled = true;
   byId("g-save-state").textContent = "保存中…";
   try {
     const r = await api("group-save", payload);
     setLocal("monitor", r.monitor);
+    if (isNew && backfill) {
+      dirty = false;
+      const gid = r.group.id;
+      // 路由换页时会关掉开着的对话框：等它换完再打开（hashchange 按登记顺序，路由在前）
+      window.addEventListener("hashchange", () => openBackfill(gid, true), {once: true});
+      location.hash = "#inbox/" + gid;
+      render();
+      return;
+    }
     if (isNew) {
       // 新建的「保存并开始」：存好就开始监控，回到这个组的消息
       dirty = false;
@@ -224,6 +253,8 @@ async function saveGroup() {
   } catch (error) {
     setDirty(true);
     toast(error.message, "error");
+  } finally {
+    byId("g-save-backfill").disabled = false;
   }
 }
 
@@ -256,6 +287,7 @@ export function init() {
     saveGroup();
   });
   byId("g-delete").addEventListener("click", deleteGroup);
+  byId("g-save-backfill").addEventListener("click", () => saveGroup(true));
   // 返回这个组的消息（新建的回「全部」）；改了没保存先问
   byId("g-back").addEventListener("click", () => {
     if (leaveOk()) location.hash = draft?.id ? "#inbox/" + draft.id : "#inbox";

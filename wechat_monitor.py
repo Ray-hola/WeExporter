@@ -2,15 +2,17 @@
 发给哪些目的地、要不要存 JSONL（见 wechat_records.Archive）、要不要自动下载视频号分享链接、
 多久查一次、新消息要不要提醒；各自开始、暂停。同一个会话可以在几个组里，各组互不影响。
 
-过了过滤的消息进收件箱（wechat_inbox）；组开了提醒，新进来的按条记成事件给菜单栏 app 弹通知。
+过了过滤的消息进收件箱（wechat_inbox），再放进组里每个目的地的发件流（wechat_outbox），都落了盘游标才前进；
+发不发得出去是发送线程（wechat_sender）的事，目的地坏了不挡监控。组开了提醒，新进来的按条记成事件给菜单栏 app 弹通知。
 全局设置（刷新间隔、保留多久、免打扰、存放位置）见 wechat_settings；没接设置、收件箱时照常监控，
 只是用默认间隔、不免打扰、不写收件箱、不清理。
 
 不改 ~/.wechat-cli 下 wechat-cli 自己的增量游标；每个组、每个会话维护自己的高水位，存在 app 状态文件里。
+取会话、取增量经来源层（wechat_sources）。
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -22,15 +24,15 @@ import stat
 from threading import Event, Lock, Thread
 import time
 
+from wechat_destinations import DestinationError
 import wechat_pipeline as pipeline
 import wechat_records
+import wechat_sources
+# 过滤、取增量搬到了来源层；原来在这里的名字照用
+from wechat_sources import TYPE_FILTERS, _advance, _floor, _hash, line_time, passes, words as _words
 from wechat_settings import DEFAULTS as SETTING_DEFAULTS, POLL_CHOICES
 
 TICK_SEC = 5  # 监控线程每隔几秒醒一次，到点的组才查（各组多久查一次见 Monitor.due）
-# 一个会话一轮最多取几条（--start-time 已经框住了范围）。上游给的是起始时间之后最新的这么多条，取满了说明更早的可能没取到
-DRAIN_LIMIT = 5000
-DRAIN_TIMEOUT = 300  # 秒：积压很久（Mac 睡了几天）时一次要取很多条、每条还要查媒体，比别的命令慢得多
-DRAIN_MIN = 50  # 超时了下一轮只取十分之一，最少这么多：积压里更早的跳过，不能每轮同样超时、永远卡在这
 MAX_ACTIVITY = 200
 CLEANUP_SEC = 24 * 3600  # 清理过期文件：线程起来时一次，之后每天一次
 NOTIFY_MAX = 3  # 一轮最多逐条提醒几条，其余合成一条「另有 N 条新消息」
@@ -38,72 +40,19 @@ NOTIFY_TEXT = 60  # 提醒里正文取前几个字
 ERROR_EVENT_GAP = 600  # 线程里同样的错，隔多少秒才再记一次事件
 DAY_FILE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl")  # 清理只认这两种名字：<日期>.jsonl 和 <日期>/
 DAY_DIR = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-# "YYYY-MM-DD HH:MM[:SS]" → epoch（本机时区）；分钟精度时补 :00
-TIME_FMT = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M")
-# 页面上的类型过滤 → 记录里的 type（见 docs/message-json.md）；「链接」另外包括正文里带链接的
-TYPE_FILTERS = {
-    "text": {"text", "quote"},
-    "link": {"link", "music", "note", "card", "miniprogram"},
-    "channels": {"channels", "channels_live"},
-    "image": {"image"}, "video": {"video"}, "file": {"file"}, "voice": {"voice"},
-    "chat_record": {"chat_record"},
-    "other": None,  # 上面都不是的：表情、位置、名片、转账、红包、系统消息……
-}
-KNOWN_TYPES = set().union(*(v for v in TYPE_FILTERS.values() if v))
-NAME_MAX, CHATS_MAX, WORDS_MAX, WORD_MAX = 30, 500, 50, 60
-
-
-def line_time(stamp: str) -> int:
-    for fmt in TIME_FMT:
-        try:
-            return int(datetime.strptime(stamp, fmt).timestamp())
-        except ValueError:
-            continue
-    return 0
-
-
-def passes(group: dict, record: dict) -> bool:
-    """这条消息过不过这个组的过滤：类型（不选 = 全要）、包含任一关键词、不含排除词、发送者在名单里。"""
-    types = group.get("types") or []
-    if types:
-        kind = record.get("type", "")
-        ok = any(kind in TYPE_FILTERS[t] if TYPE_FILTERS[t] else kind not in KNOWN_TYPES for t in types)
-        if not (ok or "link" in types and record.get("links")):
-            return False
-    text = " ".join([record.get("text") or ""] + [f"{x.get('url', '')} {x.get('title', '')}" for x in record.get("links") or []]).lower()
-    include = group.get("include") or []
-    if include and not any(w.lower() in text for w in include):
-        return False
-    if any(w.lower() in text for w in group.get("exclude") or []):
-        return False
-    senders = group.get("senders") or []
-    who = record.get("sender") or {}
-    return not senders or who.get("name") in senders or who.get("id") in senders
-
-
-def _words(value, label: str) -> list:
-    """关键词、发送者名单：列表，或用逗号、换行隔开的一段字。"""
-    if value is None or value == "":
-        return []
-    if isinstance(value, str):
-        value = re.split(r"[,，、\n]", value)
-    if not isinstance(value, list) or len(value) > WORDS_MAX or not all(isinstance(w, str) for w in value):
-        raise ValueError(f"{label}最多 {WORDS_MAX} 个。")
-    out = []
-    for w in (w.strip() for w in value):
-        if len(w) > WORD_MAX:
-            raise ValueError(f"{label}每个最多 {WORD_MAX} 个字。")
-        if w and w not in out:
-            out.append(w)
-    return out
+NAME_MAX, CHATS_MAX = 30, 500
+TIME_FMT = "%Y-%m-%d %H:%M:%S"  # 收件箱里投递结果的时间（台北）
 
 
 class Monitor:
     """一个后台线程轮询所有在监控的组。组的配置和开关存在 state 文件里，运行时可改。"""
 
-    def __init__(self, cli_bin: str, destinations, state_path: Path, archive_for=None, channels=None, inbox=None, settings=None):
+    def __init__(self, cli_bin: str, destinations, state_path: Path, archive_for=None, channels=None, inbox=None, settings=None,
+                 source=None, outbox=None):
         self.cli_bin = cli_bin
-        self.destinations = destinations
+        self.source = source or wechat_sources.default_source(cli_bin)  # 会话列表、增量从这里取
+        self.destinations = destinations  # 取目的地配置（get）
+        self.outbox = outbox  # wechat_outbox.Outbox；None 表示不往目的地发（只进收件箱、存 JSON）
         self.state_path = Path(state_path)
         self.archive_for = archive_for  # 组 → 有 add(记录列表) 的对象；None 表示不存
         self.channels = channels  # 有 add(文字) 的下载队列（wechat_yuanbao.Jobs）
@@ -119,8 +68,10 @@ class Monitor:
         self.last_run = {}  # 组 id -> 上次查的时间（epoch 秒），本次控制台进程内
         self.last_cleanup = 0.0  # 上次清理的时间（清理一开始就记）
         self.cleaning = False  # 正在清理：控制台启动时清一次、线程醒来也要清，两次不能重叠
-        self.error_seen = {}  # 出的错（文字，或 (组, 失败的目的地)）-> 上次记成事件的时间
+        self.error_seen = {}  # 出的错（文字，或调用方给的 key）-> 上次记成事件的时间
+        self.error_lock = Lock()  # 监控线程、发送线程（alert）都会记错
         self.marks = self._load_marks()  # "组id/会话" -> {"ts", "hashes", "archived", "group"}
+        self.marks_lock = Lock()  # 写 monitor-marks.json：监控线程、回填（seed_marks）、删组都会写
 
     # ---- 监控组 ----
     def groups(self) -> list:
@@ -159,7 +110,8 @@ class Monitor:
             if poll is not None and (type(poll) is not int or poll not in POLL_CHOICES):
                 raise ValueError("刷新间隔只能选 " + "、".join(map(str, POLL_CHOICES)) + " 秒，或跟随全局。")
             notify = data["notify"] is True if "notify" in data else bool(old and old.get("notify"))
-            group = {"id": gid or secrets.token_hex(4), "name": name, "chats": list(dict.fromkeys(chats)),
+            group = {"id": gid or secrets.token_hex(4), "name": name, "source_id": (old or {}).get("source_id") or self.source.source_id,
+                     "chats": list(dict.fromkeys(chats)),
                      "destinations": list(dict.fromkeys(dests)), "types": list(dict.fromkeys(types)),
                      "include": _words(data.get("include"), "包含的关键词"), "exclude": _words(data.get("exclude"), "排除的关键词"),
                      "senders": _words(data.get("senders"), "发送者"), "archive": data.get("archive") is not False,
@@ -174,6 +126,7 @@ class Monitor:
         with self.lock:
             state = self._load_state()
             state["groups"] = [g for g in state["groups"] if g["id"] != gid]
+            state.get("paused", {}).pop(gid, None)
             self._save_state(state)
             self.marks = {k: v for k, v in self.marks.items() if not k.startswith(gid + "/")}
             self._save_marks()
@@ -181,7 +134,8 @@ class Monitor:
         if self.inbox:  # 收件箱也忘掉这个组；忘不掉不影响删组
             self._inbox_call(None, None, "清掉这个组的消息", self.inbox.forget_group, gid)
 
-    def set_running(self, gid: str, on: bool) -> None:
+    def set_running(self, gid: str, on: bool, user: bool = True) -> None:
+        """开始 / 暂停一个组。用户暂停的记下时间（见 paused_at）；user=False 是提取历史自己暂停、恢复，不记。"""
         with self.lock:
             state = self._load_state()
             group = next((g for g in state["groups"] if g["id"] == gid), None)
@@ -190,9 +144,46 @@ class Monitor:
             if on and not group["chats"]:
                 raise ValueError("先给这个组加会话。")
             group["running"] = bool(on)
+            if user and not on:
+                state.setdefault("paused", {})[gid] = time.time()
             self._save_state(state)
         if on:
             self._ensure_worker()
+
+    # ---- 游标（回填用） ----
+    def seed_marks(self, gid: str, chats: list, ts: int) -> None:
+        """这几个会话还没有游标的，从 ts 开始监控：ts 和更早的归回填，之后的归监控（同新加进组的会话对齐高水位）。
+        已有游标的不动。落盘。"""
+        with self.lock:
+            for chat in chats:
+                self.marks.setdefault(f"{gid}/{chat}", {"ts": int(ts), "hashes": [], "floor": int(ts)})
+            self._save_marks()
+
+    def move_marks(self, gid: str, chats: list, ts: int) -> None:
+        """这几个会话的游标挪到 ts（{ts, hashes: [], floor: ts}：ts 和更早的归回填）：没在跑的组确认提取历史时用，
+        暂停期间的消息归回填，开始监控时不当新消息涌进来。已经在 ts 或之后的（期间被开起来、监控过了）不动；组删了不动。落盘。"""
+        with self.lock:
+            if not any(g["id"] == gid for g in self._load_state()["groups"]):
+                return
+            for chat in chats:
+                mark = self.marks.get(f"{gid}/{chat}")
+                if mark is None or mark["ts"] < ts:
+                    self.marks[f"{gid}/{chat}"] = {"ts": int(ts), "hashes": [], "floor": int(ts)}
+            self._save_marks()
+
+    def paused_at(self, gid: str) -> float | None:
+        """用户最后一次手动暂停这个组（组页「暂停」、全部暂停）的时间；没暂停过是 None。提取历史做完看它：确认之后暂停过的不开回来。"""
+        return self._load_state().get("paused", {}).get(gid)
+
+    def cursor_ts(self, gid: str, chat: str) -> int | None:
+        """回填的终点（不含）：这一秒起的消息归监控管（见 wechat_sources.new_since）；还没有游标返回 None。
+        还停在开始监控那一秒（floor）上的，floor 和更早的监控都不发，终点是 floor + 1；挪过去了就是高水位本身
+        （高水位那一秒监控还会看，已经发过的记在 hashes 里）。"""
+        mark = self.marks.get(f"{gid}/{chat}")
+        if mark is None:
+            return None
+        floor = _floor(mark)
+        return int(floor) + 1 if floor is not None else int(mark["ts"])
 
     # ---- 开关（全部组；菜单栏 app 和「重启后接着监控」用） ----
     def running(self) -> bool:
@@ -217,6 +208,7 @@ class Monitor:
                 state = self._load_state()
                 for g in state["groups"]:
                     g["running"] = False
+                    state.setdefault("paused", {})[g["id"]] = time.time()  # 用户暂停的，同 set_running
                 self._save_state(state)
 
     def resume(self) -> None:
@@ -298,7 +290,7 @@ class Monitor:
         groups = [g for g in self.groups() if g.get("running") and g["chats"] and self.due(g, now)]
         if not groups:
             return
-        sessions = {s["username"]: s for s in pipeline.list_sessions(self.cli_bin)}
+        sessions = {s["username"]: s for s in self.source.sessions()}
         for g in groups:
             for user in g["chats"]:
                 s = sessions.get(user)
@@ -324,39 +316,38 @@ class Monitor:
         self._error_once("%s · %s" % (group["name"], text), now, group_id=group["id"])
 
     def _drain(self, group: dict, session: dict, mark: dict, key: str, now: float | None = None) -> None:
+        """取一个会话的增量、处理掉。接了发件流的每次都记一条运行记录（取到几条、耗时、错误）；出错照样往外抛。"""
         now = time.time() if now is None else now
-        start = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mark["ts"]))
-        limit, began = mark.get("limit") or DRAIN_LIMIT, time.monotonic()
+        began, run = time.monotonic(), {"count": 0, "error": ""}
         try:
-            data = pipeline.run_cli(self.cli_bin, "history", session["chat"], "--start-time", start, "--limit", str(limit),
-                                    env={**os.environ, "WECHAT_PLUS_JSON": "1"}, timeout=DRAIN_TIMEOUT)
-        except pipeline.PipelineError:
-            if time.monotonic() - began >= DRAIN_TIMEOUT:  # 超时了：下一轮少取（记在高水位里，重启后也接着）
-                mark["limit"] = max(DRAIN_MIN, limit // 10)
+            self._drain_once(group, session, mark, key, now, run)
+        except Exception as e:
+            run["error"] = str(e) if isinstance(e, pipeline.PipelineError) else "内部错误：%s" % type(e).__name__
             raise
-        mark.pop("limit", None)
-        records = [r for r in data.get("messages") or [] if isinstance(r, dict)]
-        if len(records) >= limit:
-            self._log(group, session, "error", "新消息有 %d 条以上，只取了最新的 %d 条，更早的跳过了" % (limit, limit))
-        fresh, new_hashes, high, floor = [], [], mark["ts"], _floor(mark)
-        for record in records:
-            # 去重按「那一行文字 + 记录 id」：同一个人同一分钟发两条一样的（连发两张图），那一行文字一样，靠 id 分开；
-            # 升级前存下的 hashes 只有那一行文字，也认（边界上发过的不重发）。投递仍按那一行文字，结构化记录跟着走
-            parsed = {**pipeline.parse_line(record.get("_line") or ""), "record": record}
-            h, legacy = _hash(parsed["raw"] + "\n" + str(record.get("id") or "")), _hash(parsed["raw"])
-            # 时间用记录里到秒的 timestamp：那一行的时间只到分钟，拿它和到秒的高水位比，同一分钟里后到的会被当成重叠丢掉
-            stamp = record.get("timestamp")
-            ts = int(stamp) if isinstance(stamp, (int, float)) and stamp > 0 else line_time(parsed["time"]) or mark["ts"]
-            if ts < mark["ts"] or (floor is not None and ts <= floor) or h in mark["hashes"] or legacy in mark["hashes"]:
-                continue  # 边界重叠、开始监控前的、或已发过
-            record["monitor"] = {"id": group["id"], "name": group["name"]}
-            fresh.append(parsed)
-            new_hashes.append(h)
-            high = max(high, ts)
-        if not fresh:
-            _advance(mark, int(session.get("timestamp") or 0))
+        finally:
+            if self.outbox:
+                try:
+                    self.outbox.run_log("live", self.source.source_id, session["chat"], run["count"],
+                                        int((time.monotonic() - began) * 1000), run["error"][:200])
+                except (sqlite3.Error, OSError):  # 运行记录只是给界面、排查看的；发件流坏了的话入队那步已经记过错
+                    pass
+
+    def _drain_once(self, group: dict, session: dict, mark: dict, key: str, now: float, run: dict) -> None:
+        # 取增量（去重、超时少取）见 wechat_sources.WeChatSource.new_since；超时时它把少取的条数记进 mark，再抛出来。
+        # 问上游用 username：会话名可能重名、互相包含，会问错会话
+        full = lambda n: self._log(group, session, "error", "新消息有 %d 条以上，只取了最新的 %d 条，更早的跳过了" % (n, n))
+        records, nxt = self.source.new_since(session["username"], mark, int(session.get("timestamp") or 0), on_truncated=full)
+        run["count"] = len(records)
+        # 少取的条数（limit）只在这一轮整个做完、游标换成 nxt（不带 limit）时才去掉：入队失败下一轮还少取，
+        # 不然按 5000 取又超时、再降到 500，来回折腾
+        if not records:
+            self.marks[key] = nxt  # 没有新消息也把高水位挪到会话时间
             return
-        # 分组、存 JSONL、排视频号下载：每条只做一次（投递失败下轮重试时 fresh 里还有它）
+        fresh = []
+        for record in records:
+            record["monitor"] = {"id": group["id"], "name": group["name"]}
+            fresh.append({**pipeline.parse_line(record.get("_line") or ""), "record": record})
+        # 分组、存 JSONL、排视频号下载：每条只做一次（入队失败下轮重试时 fresh 里还有它）
         done = mark.setdefault("archived", [])
         todo = [m["record"] for m in fresh if m["record"].get("id") not in done]
         if todo:
@@ -367,7 +358,7 @@ class Monitor:
                 wechat_records.add_yuanbao(kept)
                 if group.get("archive") and self.archive_for and kept:
                     self.archive_for(group).add(kept)
-                # 留够这一轮的条数：投递失败下轮重试时 fresh 里的都还要认得出存过
+                # 留够这一轮的条数：入队失败下轮重试时 fresh 里的都还要认得出存过
                 mark["archived"], mark["group"] = (done + [r.get("id") for r in todo])[-max(400, len(fresh)):], last
                 if group.get("channels"):
                     self._queue_channels(group, session, kept)
@@ -375,28 +366,47 @@ class Monitor:
                 self._log(group, session, "error", "存 JSON 失败：%s" % (e.strerror or type(e).__name__))
             self._to_inbox(group, session, kept, now)  # 存 JSON 失败也要进收件箱
         wanted = [m for m in fresh if passes(group, m["record"])]
-        results = self.destinations.deliver_to(group["destinations"], session, wanted, self.cli_bin) if wanted and group["destinations"] else []
+        dests = []
+        for dest_id in group["destinations"] if self.outbox else []:  # 没接发件流：不往目的地发
+            try:
+                dests.append(self.destinations.get(dest_id))
+            except DestinationError:  # 已经删掉的目的地跳过
+                continue
         stat = self.stats.setdefault(key, {"forwarded": 0, "last": ""})
         stat["last"] = pipeline_now()
-        if results and all(r["ok"] for r in results):
+        failed = []
+        for dest in dests if wanted else []:  # 一个目的地写不进去不耽误别的；已经入过队的记录 enqueue 自己跳过，重试不会重复
+            try:
+                ids = self._enqueue(dest, group, [m["record"] for m in wanted], now)
+            except (sqlite3.Error, OSError) as e:
+                failed.append("%s：%s" % (dest.get("name", dest["id"]), getattr(e, "strerror", None) or str(e) or type(e).__name__))
+                continue
+            if ids:  # 只说这一轮真新入了队的：上一轮入过队的（入队失败重试时别的目的地）不再说一遍
+                self._log(group, session, "captured", "%d 条 → %s：已排进发件流" % (len(ids), dest.get("name", dest["id"])))
+            if ids and self.inbox:  # 只记这一轮新入队的：上一轮入过队的可能已经发走、记了结果
+                self._inbox_call(group, session, "记投递结果", self.inbox.record_delivery, ids, group["id"],
+                                 [{"id": dest["id"], "name": dest.get("name", ""), "ok": False, "detail": "已排进发件流",
+                                   "time": datetime.fromtimestamp(now, wechat_records.TAIPEI).strftime(TIME_FMT), "state": "queued"}])
+        if failed:  # 游标不动，下一轮整批重来；同一组 10 分钟内只提醒一次
+            run["error"] = "放进发件流失败：" + "；".join(failed)
+            self._log(group, session, "error", run["error"])
+            self._error_once("%s · %s" % (group["name"], run["error"]), now, key=(group["id"], "outbox"), group_id=group["id"])
+            return
+        self.marks[key] = {**nxt, **{k: mark[k] for k in ("archived", "group") if k in mark}}
+        if wanted and dests:
             stat["forwarded"] += len(wanted)
-        # 只把成功投递（或不用投递）的消息计入高水位，失败的下轮重试
-        if not results or all(r["ok"] for r in results):
-            _advance(mark, max(high, int(session.get("timestamp") or 0)))
-            mark["hashes"] = (mark["hashes"] + new_hashes)[-400:]
-        for r in results:
-            self._log(group, session, "sent" if r["ok"] else "error", "%s → %s：%s" % (len(wanted), r["name"], r["detail"]))
-        if results and self.inbox:
-            self._inbox_call(group, session, "记投递结果", self.inbox.record_delivery,
-                             [m["record"]["id"] for m in wanted if m["record"].get("id")], group["id"], results)
-        failed = [r for r in results if not r["ok"]]
-        if failed:  # 一轮只记一条；目的地一直挂着每轮都会重试，同一组同样的目的地 10 分钟内只记一次（原因每次可能不一样，不看原因）
-            self._error_once("%s · 投递失败：%s" % (group["name"], "；".join("%s：%s" % (r["name"], r["detail"]) for r in failed)), now,
-                             key=(group["id"], tuple(sorted(str(r.get("id", "")) for r in failed))), group_id=group["id"])
-        if not results:
-            skipped = len(fresh) - len(wanted)
-            self._log(group, session, "captured", "%s 条新消息" % len(fresh)
-                      + ("，%s 条被过滤" % skipped if skipped else "") + ("" if group["destinations"] else "，没有目的地"))
+        else:
+            self._captured(group, session, fresh, wanted, dests)
+
+    def _enqueue(self, dest: dict, group: dict, records: list, now: float) -> list:
+        """放进这个目的地的发件流，返回这次新入队的记录 id（链接型目的地是有文章链接、要发的那些）。"""
+        new = self.outbox.enqueue(dest, group, records, "live", self.source.source_id, now)
+        return [rid for batch_id in new for rid in self.outbox.record_ids(batch_id, dest["id"])]
+
+    def _captured(self, group: dict, session: dict, fresh: list, wanted: list, dests: list) -> None:
+        skipped = len(fresh) - len(wanted)
+        self._log(group, session, "captured", "%s 条新消息" % len(fresh)
+                  + ("，%s 条被过滤" % skipped if skipped else "") + ("" if dests else "，没有目的地"))
 
     def _queue_channels(self, group, session, records) -> None:
         urls = [x["url"] for r in records for x in r.get("links") or [] if x.get("kind") == "channels"]
@@ -441,14 +451,20 @@ class Monitor:
             now = time.time() if now is None else now
             self._inbox_call(None, None, "记事件", self.inbox.add_event, kind, text, group_id, msg_id, self._quiet(now))
 
+    def alert(self, text: str, key, group_id: str = "") -> None:
+        """给发送线程、回填用的 _error_once：同一个 key ERROR_EVENT_GAP 秒内只记一次 error 事件，免打扰时段照样标 quiet。"""
+        self._error_once(text, time.time(), key=key, group_id=group_id)
+
     def _error_once(self, text: str, now: float, key=None, group_id: str = "") -> None:
         """出的错记成 error 事件；每轮都会重来，所以同一个错 ERROR_EVENT_GAP 秒内只记一次。key 是「同一个错」的判据，不给就看文字。"""
         text = text[:200]
         key = text if key is None else key
-        self.error_seen = {k: at for k, at in self.error_seen.items() if now - at < ERROR_EVENT_GAP}
-        if key not in self.error_seen:
+        with self.error_lock:
+            self.error_seen = {k: at for k, at in self.error_seen.items() if now - at < ERROR_EVENT_GAP}
+            if key in self.error_seen:
+                return
             self.error_seen[key] = now
-            self._event("error", text, group_id, now=now)
+        self._event("error", text, group_id, now=now)
 
     # ---- 清理 ----
     def cleanup(self, now: float) -> None:
@@ -486,7 +502,7 @@ class Monitor:
             return
         try:
             root = Path(values["archive_dir"]).expanduser()
-            cutoff = datetime.fromtimestamp(now - days * 86400).date()
+            cutoff = datetime.fromtimestamp(now, wechat_records.TAIPEI).date() - timedelta(days=days)  # 台北今天往前 N 天
             for folder in dict.fromkeys(wechat_records.group_dir(g, root) for g in self.groups()):
                 if folder.is_symlink() or not folder.is_dir() or not _marked(folder):
                     continue
@@ -539,9 +555,11 @@ class Monitor:
             state = {}
         if not isinstance(state.get("groups"), list):
             state = self._migrate(state)
-        for g in state["groups"]:  # 改版前的组没有这两项
+        for g in state["groups"]:  # 改版前的组没有这几项
             g.setdefault("poll_sec", None)
             g.setdefault("notify", False)
+            if "source_id" not in g:  # 现有组都是本机微信（用到才读来源 id）
+                g["source_id"] = self.source.source_id
         return state
 
     def _migrate(self, old: dict) -> dict:
@@ -582,12 +600,14 @@ class Monitor:
 
     def _save_marks(self) -> None:
         p = self._marks_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(self.marks, f, ensure_ascii=False)
-        os.replace(tmp, p)
+        with self.marks_lock:  # 同一时刻只一个线程写临时文件；先整个序列化好（一次 dumps，别的线程这时改游标也不会写出半截）
+            data = json.dumps(self.marks, ensure_ascii=False)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.replace(tmp, p)
 
 
 def _notice(session: dict, record: dict) -> str:
@@ -595,21 +615,6 @@ def _notice(session: dict, record: dict) -> str:
     who = (record.get("sender") or {}).get("name") or ""
     body = " ".join((record.get("text") or "").split())[:NOTIFY_TEXT] or "[%s]" % (record.get("type") or "消息")
     return "%s · %s%s" % (session["chat"], who + "：" if who else "", body)
-
-
-def _floor(mark: dict):
-    """开始监控那一秒：这一秒和更早的都是历史，不当新消息发；没有（已经挪过去了）是 None。
-    旧版存的高水位没有这一项：一条都没发过（hashes 空）的，高水位就是开始那一秒。"""
-    if "floor" in mark:
-        return mark["floor"]
-    return mark["ts"] if not mark["hashes"] else None
-
-
-def _advance(mark: dict, ts: int) -> None:
-    """高水位往后挪到 ts；挪过了开始监控那一秒，floor 记成 None（不删：删了会被当成旧版的高水位）。"""
-    floor = _floor(mark)
-    mark["ts"] = max(mark["ts"], ts)
-    mark["floor"] = floor if floor is not None and floor >= mark["ts"] else None
 
 
 def _marked(folder: Path) -> bool:
@@ -630,10 +635,6 @@ def _expired_day(name: str, cutoff) -> bool:
         return False
 
 
-def _hash(raw: str) -> str:
-    import hashlib
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-
 def pipeline_now() -> str:
-    return time.strftime("%H:%M:%S")
+    """活动、开始监控、最后一次查询的时间（给人看的）：台北时间。免打扰按人所在的本机时区，不用这个。"""
+    return datetime.now(wechat_records.TAIPEI).strftime("%H:%M:%S")

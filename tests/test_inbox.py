@@ -264,4 +264,83 @@ check("库被锁住不当成坏了：不抛、不改名，recovered 里说一声
       and sorted(p.name for p in busy.parent.iterdir() if ".broken-" in p.name) == [], (opened, sorted(p.name for p in busy.parent.iterdir())))
 check("锁放开后照常读写", opened is True and box.add("g1", [R(2, 200)]) == ["g@chatroom:2"] and box.unread_total() == 2)
 
+# 投递状态 state：queued（排进发件流）/ sent / taken（被拉取口取走）/ failed；结果没带 state 的（旧投递、老行）按 ok 补
+box = Inbox(tmpdir() / "inbox.db")
+box.add("g1", [R(1, 10), R(2, 20)])
+res = lambda i, ok, t, state=None, detail="": {"id": i, "name": "目的地" + i, "ok": ok, "detail": detail, "time": t, **({"state": state} if state else {})}
+st = lambda n=1, gid="g1": sorted((d["id"], d["state"], d["ok"]) for d in next(x for x in box.list(gid, "all", None, 50)["items"]
+                                                                          if x["id"] == f"g@chatroom:{n}")["deliveries"])
+box.record_delivery(["g@chatroom:1"], "g1", [res("d1", False, "t1", "queued"), res("d2", True, "t1"), res("d3", False, "t1"), res("d4", True, "t1", "乱写")])
+check("投递带 state；没带的、写错的按 ok 补成 sent / failed", st() == [("d1", "queued", False), ("d2", "sent", True), ("d3", "failed", False), ("d4", "sent", True)], st())
+box.record_delivery(["g@chatroom:1"], "g1", [res("d1", True, "t2", "sent")])
+box.record_delivery(["g@chatroom:1"], "g1", [res("d1", False, "t3", "queued")])
+check("排队中不盖过已经有的结果（发送线程抢在入队那边记「排队中」之前记了已发）", st()[0] == ("d1", "sent", True), st())
+box.record_delivery(["g@chatroom:1"], "g1", [res("d3", False, "t2", "queued")])
+check("……旧投递记的失败（没有 state）可以被排队中盖过：现在走发件流重发了", ("d3", "queued", False) in st(), st())
+box.record_delivery(["g@chatroom:2"], "g1", [res("d5", False, "t1", "queued")])
+box.record_delivery(["g@chatroom:2"], "g1", [res("d5", True, "t2", "taken")])
+box.record_delivery(["g@chatroom:2"], "g1", [res("d6", False, "t1", "queued")])
+box.record_delivery(["g@chatroom:2"], "g1", [res("d6", False, "t2", "failed", "令牌不对")])
+box.record_delivery(["g@chatroom:2"], "g1", [res("d6", False, "t3", "queued")])
+check("排队中 → 被取走、排队中 → 搁置（失败）；失败之后的排队中也不盖", st(2) == [("d5", "taken", True), ("d6", "failed", False)], st(2))
+box.record_delivery(["g@chatroom:2"], "g1", [res("d6", False, "t4", "queued", "已排进发件流（重试）")], force=True)
+check("force：搁置的批次重试时，排队中照样盖过失败（页面又显示排队中）", st(2) == [("d5", "taken", True), ("d6", "queued", False)], st(2))
+box.record_delivery(["g@chatroom:没有"], "g1", [res("d6", False, "t4", "queued")], force=True)
+check("force 也不给已经清掉的消息记投递", box.get("g@chatroom:没有") is None and st(2)[1] == ("d6", "queued", False), st(2))
+
+# 老库（deliveries 没有 state 列）：打开时补列，老行按 ok 给 sent / failed；只读的老库照样读得出来
+legacy = old_db()
+with sqlite3.connect(legacy) as db:
+    db.execute("INSERT INTO deliveries VALUES ('g@chatroom:1', 'g1', 'd1', '前哨', 1, '已上传 1 条', 't1')")
+    db.execute("INSERT INTO deliveries VALUES ('g@chatroom:1', 'g1', 'd2', '表格', 0, '超时', 't1')")
+box = Inbox(legacy)
+cols = [r[1] for r in sqlite3.connect(legacy).execute("PRAGMA table_info(deliveries)")]
+check("老库打开时 deliveries 补上 state 列", "state" in cols and box.recovered == "", (cols, box.recovered))
+dl = box.list("g1", "all", None, 50)["items"][0]["deliveries"]
+check("老行的 state 按 ok 补成 sent / failed，别的字段照旧", sorted((d["id"], d["state"], d["ok"], d["detail"]) for d in dl)
+      == [("d1", "sent", True, "已上传 1 条"), ("d2", "failed", False, "超时")], dl)
+check("补过列的库再打开不报错", Inbox(legacy).recovered == "")
+box.record_delivery(["g@chatroom:1"], "g1", [{"id": "d3", "name": "收件", "ok": False, "detail": "已排进发件流", "time": "t2", "state": "queued"}])
+check("补列后记得下新的 state", ("d3", "queued") in [(d["id"], d["state"]) for d in box.list("g1", "all", None, 50)["items"][0]["deliveries"]])
+ro = old_db()
+with sqlite3.connect(ro) as db:
+    db.execute("INSERT INTO deliveries VALUES ('g@chatroom:1', 'g1', 'd1', '前哨', 0, '超时', 't1')")
+os.chmod(ro, 0o400)
+try:
+    box = Inbox(ro)
+    got = [(d["id"], d["state"]) for d in box.list(None, "all", None, 50)["items"][0]["deliveries"]]
+except Exception as e:
+    got = repr(e)
+os.chmod(ro, 0o600)
+check("只读的老库补不了列：投递照样读得出来，state 按 ok 补", got == [("d1", "failed")], got)
+busy = old_db()
+holder = sqlite3.connect(busy, isolation_level=None)
+holder.execute("PRAGMA journal_mode=WAL"); holder.execute("BEGIN IMMEDIATE")
+box = Inbox(busy)
+holder.close()
+try:
+    box.record_delivery(["g@chatroom:1"], "g1", [{"id": "d1", "name": "收件", "ok": False, "detail": "已排进发件流", "time": "t1", "state": "queued"}])
+    got = [(d["id"], d["state"]) for d in box.list(None, "all", None, 50)["items"][0]["deliveries"]]
+except Exception as e:
+    got = repr(e)
+check("打开时被锁住没补上列的老库：锁放开后记投递时补上", got == [("d1", "queued")], got)
+
+# add(read=True)（回填用）：只在第一次插入消息时算已读；已有的消息不动它的已读（读状态跟着消息走，别的组没读的还是没读）
+box = Inbox(tmpdir() / "inbox.db")
+box.add("A", [R(1, 10)])
+check("add(read=True)：新消息直接已读，返回值照旧", box.add("B", [R(1, 10), R(2, 20)], read=True) == ["g@chatroom:1", "g@chatroom:2"]
+      and [(x["id"], x["read"]) for x in box.list("B", "all", None, 50)["items"]] == [("g@chatroom:2", True), ("g@chatroom:1", False)],
+      box.list("B", "all", None, 50)["items"])
+check("……A 组里那条没读的还是没读", box.unread_counts() == {"all": 1, "A": 1, "B": 1}, box.unread_counts())
+box.add("C", [R(3, 30)])
+box.add("C", [R(3, 30)], read=True)
+check("……已有的消息再 read=True 也不动它", box.list("C", "unread", None, 50)["items"][0]["id"] == "g@chatroom:3", box.list("C", "all", None, 50)["items"])
+
+# members：只读地查这些 id 里哪些已经在这个组里（回填先存 JSON 再进收件箱用）
+check("members：已经在这个组里的 id", box.members("B", ["g@chatroom:1", "g@chatroom:3", "没有这条"]) == {"g@chatroom:1"}
+      and box.members("C", ["g@chatroom:3"]) == {"g@chatroom:3"} and box.members("B", []) == set(), box.members("B", ["g@chatroom:1", "g@chatroom:3"]))
+many = ["g@chatroom:%d" % i for i in range(1200)]
+box.add("D", [R(i, i) for i in range(1200)])
+check("members：一次超过 500 个也行", box.members("D", many) == set(many), len(box.members("D", many)))
+
 summary()

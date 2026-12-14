@@ -22,6 +22,9 @@ VIEWS = ("unread", "all", "starred")
 TIME_FMT = "%Y-%m-%d %H:%M:%S"  # 事件的时间，和投递结果里的时间同一种写法
 BATCH = 500  # IN (...) 一次最多放几个，别超过 SQLite 的变量个数上限
 MANUAL = "manual"  # 手动发送的投递结果记在这个组下：不属于哪个监控组，看任何组都带上
+# 投递状态：queued 排进了发件流、sent 发出、taken 被拉取口取走、failed 搁置（或旧投递失败）。
+# 旧版写的行（和没带 state 的结果）是空的，给出去时按 ok 补成 sent / failed
+STATES = ("queued", "sent", "taken", "failed")
 CORRUPT = (11, 26)  # SQLITE_CORRUPT、SQLITE_NOTADB：库本身坏了（扩展错误码取低 8 位比）
 
 SCHEMA = """
@@ -35,11 +38,18 @@ CREATE TABLE IF NOT EXISTS memberships (
 CREATE INDEX IF NOT EXISTS memberships_group ON memberships (group_id, msg_id);
 CREATE TABLE IF NOT EXISTS deliveries (
     msg_id TEXT NOT NULL, group_id TEXT NOT NULL, dest_id TEXT NOT NULL, dest_name TEXT NOT NULL,
-    ok INTEGER NOT NULL, detail TEXT NOT NULL, time TEXT NOT NULL, PRIMARY KEY (msg_id, group_id, dest_id));
+    ok INTEGER NOT NULL, detail TEXT NOT NULL, time TEXT NOT NULL, state TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (msg_id, group_id, dest_id));
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, group_id TEXT NOT NULL, msg_id TEXT NOT NULL,
     text TEXT NOT NULL, time TEXT NOT NULL, quiet INTEGER NOT NULL DEFAULT 0);
 """
+
+
+def _add_state(db) -> None:
+    """旧版建的库 deliveries 没有 state 列：补上（老行是空的）。"""
+    if "state" not in {row[1] for row in db.execute("PRAGMA table_info(deliveries)")}:
+        db.execute("ALTER TABLE deliveries ADD COLUMN state TEXT NOT NULL DEFAULT ''")
 
 
 def _chunks(items: list):
@@ -80,6 +90,7 @@ class Inbox:
             os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600))
         with self._db(write=True) as db:
             db.executescript(SCHEMA)
+            _add_state(db)
         os.chmod(self.path, 0o600)
 
     @contextmanager
@@ -99,9 +110,11 @@ class Inbox:
 
     # —— 消息 ——
 
-    def add(self, group_id: str, records: list) -> list:
+    def add(self, group_id: str, records: list, read: bool = False) -> list:
         """记录进收件箱，返回对这个组是新的消息 id（按传入顺序）：消息别的组早收过、只是第一次进这个组的也算，
-        这个组里已有的不算（重复传、重试都不会再返回）。消息已有的只补上这个组，已读、收藏不动。"""
+        这个组里已有的不算（重复传、重试都不会再返回）。消息已有的只补上这个组，已读、收藏不动。
+        read：第一次进收件箱的消息直接算已读（回填用；和插入同一个事务，不会先冒一下未读）。已有的消息不管它，
+        已读跟着消息走：别的组没读的还是没读。"""
         new = []
         with self._db(write=True) as db:
             for r in records:
@@ -113,11 +126,19 @@ class Inbox:
                     ts = int(r.get("timestamp") or 0)
                 except (TypeError, ValueError):
                     ts = 0
-                db.execute("INSERT OR IGNORE INTO messages (id, ts, chat_id, record, added) VALUES (?, ?, ?, ?, ?)",
-                           (r["id"], ts, chat_id, json.dumps(r, ensure_ascii=False), time.time()))
+                db.execute("INSERT OR IGNORE INTO messages (id, ts, chat_id, record, read, added) VALUES (?, ?, ?, ?, ?, ?)",
+                           (r["id"], ts, chat_id, json.dumps(r, ensure_ascii=False), int(bool(read)), time.time()))
                 if db.execute("INSERT OR IGNORE INTO memberships (msg_id, group_id) VALUES (?, ?)", (r["id"], group_id)).rowcount == 1:
                     new.append(r["id"])
         return new
+
+    def members(self, group_id: str, ids: list) -> set:
+        """这些 id 里已经在这个组里的（只读）。回填先存 JSON、再进收件箱：存之前用它挑出这个组还没有的。"""
+        found = set()
+        with self._db() as db:
+            for part, marks in _chunks(list(ids)):
+                found.update(r[0] for r in db.execute(f"SELECT msg_id FROM memberships WHERE group_id = ? AND msg_id IN ({marks})", [group_id, *part]))
+        return found
 
     def get(self, msg_id: str):
         """一条消息的对外记录（不带已读、收藏这些状态，可以直接拿去投递）；不在收件箱里返回 None。"""
@@ -142,15 +163,23 @@ class Inbox:
                     found.append(record)
         return found
 
-    def record_delivery(self, msg_ids: list, group_id: str, results: list) -> None:
-        """记下这些消息投给各目的地的结果（DestinationStore.deliver_to 的返回）；同一个组里同一条同一目的地只留最新。"""
+    def record_delivery(self, msg_ids: list, group_id: str, results: list, force: bool = False) -> None:
+        """记下这些消息投给各目的地的结果（{id, name, ok, detail, time, state?}）；同一个组里同一条同一目的地只留最新。
+        state 见 STATES，没带的留空（给出去时按 ok 补）。排队中（queued）不盖过已经记下的 sent / taken / failed：
+        入队之后发送线程可能抢先发完、记了结果，入队那边再记「排队中」会把它盖回去。
+        force：排队中也照盖（搁置的批次重试时，页面要重新显示排队中）。"""
         with self._db(write=True) as db:
+            _add_state(db)  # 打开时库被锁住、没补上列的，这里补
             for msg_id in msg_ids:
                 for r in results:
+                    state = r.get("state") if r.get("state") in STATES else ""
                     db.execute(
-                        "INSERT OR REPLACE INTO deliveries (msg_id, group_id, dest_id, dest_name, ok, detail, time) "
-                        "SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?)",  # 已经清掉的不再记
-                        (msg_id, group_id, r["id"], r.get("name", ""), int(bool(r.get("ok"))), r.get("detail", ""), r.get("time", ""), msg_id))
+                        "INSERT OR REPLACE INTO deliveries (msg_id, group_id, dest_id, dest_name, ok, detail, time, state) "
+                        "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?) "  # 已经清掉的不再记
+                        "AND (? <> 'queued' OR ? OR NOT EXISTS (SELECT 1 FROM deliveries WHERE msg_id = ? AND group_id = ? AND dest_id = ? "
+                        "AND state IN ('sent', 'taken', 'failed')))",
+                        (msg_id, group_id, r["id"], r.get("name", ""), int(bool(r.get("ok"))), r.get("detail", ""), r.get("time", ""), state,
+                         msg_id, state, int(bool(force)), msg_id, group_id, r["id"]))
 
     def list(self, group_id, view: str, before, limit: int) -> dict:
         """一页消息，新的在前（同一秒按 id 倒序）。group_id 为 None 是「全部」（一条只出现一次）。
@@ -183,16 +212,18 @@ class Inbox:
 
     def _items(self, db, rows: list, group_id) -> list:
         """记录 + read、starred、groups、deliveries。投递结果：看某个组给这个组的加上手动发送的；「全部」里是所有的；
-        同一目的地都只留最新一次（按写入先后）。"""
+        同一目的地都只留最新一次（按写入先后）。每个投递带 state，空的（旧版的行）按 ok 补成 sent / failed；
+        只读的旧库补不了列，也照这样补。"""
         groups, deliveries = {}, {}
         for part, marks in _chunks([r["id"] for r in rows]):
             for g in db.execute(f"SELECT msg_id, group_id FROM memberships WHERE msg_id IN ({marks}) ORDER BY rowid", part):
                 groups.setdefault(g["msg_id"], []).append(g["group_id"])
             extra, extra_args = ("", []) if group_id is None else (" AND group_id IN (?, ?)", [group_id, MANUAL])
             for d in db.execute(f"SELECT * FROM deliveries WHERE msg_id IN ({marks}){extra} ORDER BY rowid", part + extra_args):
+                state = d["state"] if "state" in d.keys() else ""
                 deliveries.setdefault(d["msg_id"], {})[d["dest_id"]] = {
                     "id": d["dest_id"], "name": d["dest_name"], "ok": bool(d["ok"]), "detail": d["detail"], "time": d["time"],
-                    "group_id": d["group_id"]}
+                    "group_id": d["group_id"], "state": state or ("sent" if d["ok"] else "failed")}
         return [{**json.loads(r["record"]), "read": bool(r["read"]), "starred": bool(r["starred"]),
                  "groups": groups.get(r["id"], []), "deliveries": list(deliveries.get(r["id"], {}).values())} for r in rows]
 

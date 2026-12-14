@@ -4,10 +4,10 @@
 
 | 出口 | 在哪 | 媒体文件 |
 |---|---|---|
-| 按天的 JSONL | `~/Downloads/微信消息/<组名>/<日期>.jsonl`（默认文件夹，可在「设置 → 通用」改），开了「存 JSON」的监控组抓到的每条新消息追加一行。这些 `.jsonl` 和同日期的 `<日期>/` 媒体文件夹会过期：早于保留期（默认 30 天）的，控制台启动时和每天清一次；想当档案留着，在「设置 → 通用 → 保留多久」选「一直留」 | 复制到 `~/Downloads/微信消息/<组名>/<日期>/`，`media.file` 是相对组文件夹的路径 |
+| 按天的 JSONL | `~/Downloads/微信消息/<组名>/<日期>.jsonl`（默认文件夹，可在「设置 → 通用」改；日期是台北时间的日子），开了「存 JSON」的监控组抓到的每条新消息追加一行。这些 `.jsonl` 和同日期的 `<日期>/` 媒体文件夹会过期：早于保留期（默认 30 天）的，控制台启动时和每天清一次；想当档案留着，在「设置 → 通用 → 保留多久」选「一直留」 | 复制到 `~/Downloads/微信消息/<组名>/<日期>/`，`media.file` 是相对组文件夹的路径 |
 | 控制台接口 | `GET http://127.0.0.1:8765/api/messages` | `media.url` 是控制台取文件的地址（`/api/media?...`） |
-| 导出 JSON | 查询历史 →「导出 JSON」，存成 `~/Downloads/<会话>-<日期>.zip` | zip 里 `messages.json` + `files/`，`media.file` 是 `files/...` |
-| webhook | 目的地选「结构化 JSON」 | 不带文件，`media` 只有类型、是否在本机 |
+| 导出 JSON | 查询历史 →「导出 JSON」，存成 `~/Downloads/<会话>-<日期>.zip`（日期是台北时间的日子） | zip 里 `messages.json` + `files/`，`media.file` 是 `files/...` |
+| webhook | 目的地选「结构化 JSON」；记录装在信封里，见 [protocol.md](protocol.md)（WeImporter 推送和拉取口给的是同一种信封） | 不带文件，`media` 只有类型、是否在本机，没有 `media.file`、`media.url` |
 
 记录由 `wechat_cli_plus.build_record` 从消息原始 XML 生成（wechat-cli 带 `WECHAT_PLUS_JSON=1` 运行），
 出口在 `wechat_records.py`。格式有不兼容的改动时 `schema` 改成 `wechat-message/2`。
@@ -40,7 +40,7 @@
 | `server_id` | 微信服务器上的消息编号（字符串，64 位）；引用消息里的 `quoted.server_id` 指向它；取不到时为空 |
 | `chat.kind` | `group` 群、`private` 私聊、`official` 公众号/服务号、`work` 企业微信、`filehelper` 文件传输助手 |
 | `sender` | 发送者：`id` 是微信号内部的 username，`name` 是备注或昵称。系统消息可能为空 |
-| `time` / `timestamp` | 本机时区的 ISO 时间 / Unix 秒 |
+| `time` / `timestamp` | `time` 是台北时间（+08:00）的 ISO 时间，给人看的；`timestamp` 是 Unix 秒，**以 `timestamp` 为准**（去重、排序、算游标只用它） |
 | `type` | 标准类型名，见下表；同名的字段放这一类的细节（Telegram Bot API 的做法） |
 | `text` | 和控制台里看到的一样的可读文字（卡片已还原，不带控制台的 ⟦⟧ 标记） |
 | `links` | 这条消息里的所有链接，见下文；没有为 `[]` |
@@ -106,7 +106,7 @@
 - 按天的 JSONL：监控跨轮次接着分（上一轮最后一条的状态记在高水位里）。
 - `/api/messages`：按会话查时往前多取 20 条再分，这页开头那组从上一页开始的也能接上；关键词搜索的结果不是连着的消息，不分组。
 - 导出 JSON：按导出范围分，范围开头那组如果更早就开始了，从范围内第一条算起。
-- webhook：和 JSONL 同一批记录，带上分组（投递失败重试的那次不带）。
+- webhook 等推送：和 JSONL 同一批记录，带上分组；信封存好后原样重发，重试的那一批和第一次一样。
 
 ## 元宝的回答 `yuanbao`
 
@@ -146,7 +146,7 @@
 |---|---|
 | `chat` | 会话名（和「查询历史」里一样）；不填就必须给 `keyword`，搜全部会话 |
 | `keyword` | 关键词 |
-| `start` / `end` | `YYYY-MM-DD`，`end` 那天整天算在内 |
+| `start` / `end` | `YYYY-MM-DD`，台北的日子：从 `start` 那天台北 0 点到 `end` 那天台北 23:59:59（控制台换成本机时间再问上游） |
 | `type` | `text`、`link`、`file`、`image`、`voice`、`video`、`sticker`、`location`、`call`、`system` |
 | `offset` | 从最新一条往前数跳过几条，默认 0 |
 | `limit` | 1–500，默认 50 |
@@ -159,9 +159,18 @@ curl -s 'http://127.0.0.1:8765/api/messages?chat=%E6%96%87%E4%BB%B6%E4%BC%A0%E8%
 
 ## webhook「结构化 JSON」
 
+记录装在**信封**里发出去，信封的字段、`batch_id` 怎么算、推和拉的状态码，见 [protocol.md](protocol.md)：
+
 ```json
-{"event": "wechat-messages", "time": "...", "schema": "wechat-message/1",
- "session": {"chat": "群名", "username": "12345678@chatroom"}, "messages": [记录…]}
+{"batch_id": "<64 位十六进制>", "seq": 1234, "schema": "wechat-message/1", "source_id": "wechat-1a2b3c4d5e6f",
+ "kind": "live", "group": {"id": "8f7a0b44", "name": "情报"}, "records": [记录…]}
 ```
 
+**正文格式变了**：以前是 `{"event": "wechat-messages", "time", "schema", "session": {"chat", "username"}, "messages": [记录…]}`，
+现在记录在 `records` 里，不再有 `event`、`time`、`session`，每条记录自带 `chat`。
+「仅文章链接」的 webhook 以前是 `{"event", "time", "session", "links": […]}`，现在是 `{"batch_id", "urls"}`（只有这两个键）。
+接收方要跟着改，对照表见 [protocol.md 第 6.1 节](protocol.md)。
+
 签名、令牌和其他 webhook 一样（`X-Wechat-Signature: sha256=<HMAC>`、`Authorization: Bearer`）。
+`kind` 是 `live`（监控）、`backfill`（提取历史）、`manual`（「发到…」）；「设置 → 目的地」里的「测试」发的测试批 `kind` 是 `test`
+（`source_id` 是 `wechat-test`，不进发件流），接收端认出来丢掉就行。

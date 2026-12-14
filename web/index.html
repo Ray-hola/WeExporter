@@ -71,7 +71,20 @@
           <span class="pill" id="inbox-status" data-mode="idle" hidden><i aria-hidden="true"></i><span></span></span>
           <span class="head-actions">
             <button class="btn small" type="button" id="inbox-run" hidden>开始</button>
+            <button class="btn small" type="button" id="inbox-backfill" hidden>提取历史…</button>
             <button class="btn small" type="button" id="inbox-settings" hidden>组设置</button>
+          </span>
+        </div>
+        <!-- 提取历史的进度（扫描中 / 等确认 / 放进发件流 / 完成），见 js/backfill.js -->
+        <div class="backfill-row" id="backfill-row" hidden>
+          <div class="bf-row-text">
+            <p id="bf-row-text"></p>
+            <progress id="bf-row-progress" aria-label="提取历史的进度" hidden></progress>
+          </div>
+          <span class="bf-row-actions">
+            <button class="btn small" type="button" id="bf-row-open">查看</button>
+            <button class="btn small" type="button" id="bf-row-cancel">取消</button>
+            <button class="btn small" type="button" id="bf-row-dismiss">知道了</button>
           </span>
         </div>
         <p class="inbox-alert" id="inbox-alert" role="alert" hidden></p>
@@ -176,6 +189,7 @@
           <div class="form-foot">
             <button class="btn ghost danger" type="button" id="g-delete">删除这个组</button>
             <span class="quiet" id="g-save-state" role="status"></span>
+            <button class="btn" type="button" id="g-save-backfill" hidden>保存并提取历史</button>
             <button class="btn primary" type="submit" id="g-save">保存</button>
           </div>
         </form>
@@ -278,7 +292,7 @@
           <li><a class="row-button" href="#settings/destinations" data-section="destinations"><span class="row-name">目的地</span><span class="row-sub">新消息发到哪儿</span></a></li>
           <li><a class="row-button" href="#settings/account" data-section="account"><span class="row-name">账号</span><span class="row-sub">元宝登录</span></a></li>
           <li><a class="row-button" href="#settings/wechat" data-section="wechat"><span class="row-name">微信数据</span><span class="row-sub">密钥、图片、权限</span></a></li>
-          <li><a class="row-button" href="#settings/api" data-section="api"><span class="row-name">数据接口</span><span class="row-sub">JSON 文件夹、本机接口</span></a></li>
+          <li><a class="row-button" href="#settings/api" data-section="api"><span class="row-name">数据接口</span><span class="row-sub">拉取口、来源、JSON 文件夹</span></a></li>
         </ul>
       </nav>
 
@@ -303,7 +317,8 @@
                 <option value="365">365 天</option>
                 <option value="0">一直留</option>
               </select>
-              <p class="quiet hint">收件箱和存下的 JSON 都按这个清（控制台启动时，和有组在监控时每天一次）。收件箱里收藏的消息会留着；存下的 JSON 只按日期清。</p>
+              <p class="quiet hint">收件箱和存下的 JSON 都按这个清（控制台启动时，和有组在监控时每天一次）。收件箱里收藏的消息会留着；存下的 JSON 只按日期清。
+                发件流里拉取口没人来取的、搁置的批次也按这个删（每小时看一次）；一直留就不删。</p>
             </div>
           </div>
           <div class="form-row" role="group" aria-labelledby="s-dirs-label">
@@ -382,6 +397,7 @@
             <h2 id="dests-title" tabindex="-1">目的地</h2>
             <button class="btn ghost" type="button" id="dest-open">添加</button>
           </div>
+          <p class="form-error dest-outbox-error" id="dest-outbox-error" role="alert" hidden></p>
           <ul class="rows dests" id="dest-list"></ul>
           <p class="empty" id="dest-empty">还没有目的地。在这里加好，再到各组的「组设置 → 发到哪儿」里勾选。</p>
         </section>
@@ -439,6 +455,39 @@
             <h2 id="data-title" tabindex="-1">数据接口</h2>
             <button class="btn ghost" type="button" id="archive-open">在访达中显示</button>
           </div>
+          <div class="form-row" role="group" aria-labelledby="s-feed-label">
+            <div class="row-label" id="s-feed-label">拉取口<small>给「拉取口（拉）」目的地用</small></div>
+            <div class="row-body">
+              <div class="login-row">
+                <label class="switch"><input type="checkbox" id="s-feed-on" role="switch"><span>开启拉取口</span></label>
+                <span class="pill" id="feed-state" role="status" data-mode="idle"><i aria-hidden="true"></i><span>没开</span></span>
+              </div>
+              <form class="folder feed-addr" id="s-feed-form" novalidate>
+                <label class="field-label" for="s-feed-addr" id="s-feed-addr-label">监听地址</label>
+                <div class="folder-edit">
+                  <input id="s-feed-addr" type="text" maxlength="21" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:8766">
+                  <button class="btn small" type="submit" id="s-feed-save" aria-describedby="s-feed-addr-label">保存</button>
+                </div>
+              </form>
+              <p class="form-error" id="s-feed-error" role="alert" hidden></p>
+              <p class="quiet hint" id="s-feed-lan" hidden></p>
+              <p class="quiet hint" id="s-feed-hint">地址写 127.0.0.1（只给这台 Mac）、0.0.0.0（所有网卡），或这台 Mac 在局域网、Tailscale（100.64–127.x.x）里的地址。
+                接收端带拉取令牌按顺序取批次、处理完再确认；没确认的下次还会给，过了「保留多久」还没取走的删掉；确认过的 7 天后删掉。</p>
+            </div>
+          </div>
+          <div class="form-row" role="group" aria-labelledby="s-curl-label">
+            <div class="row-label" id="s-curl-label">取数示例</div>
+            <div class="row-body">
+              <code class="curl" id="feed-curl"></code>
+              <button class="btn small" type="button" id="feed-copy">复制</button>
+            </div>
+          </div>
+          <div class="form-row" role="group" aria-labelledby="s-sources-label">
+            <div class="row-label" id="s-sources-label">来源</div>
+            <div class="row-body">
+              <ul class="sources" id="source-list"></ul>
+            </div>
+          </div>
           <dl class="facts">
             <dt>JSON 文件夹</dt><dd><code id="archive-dir">~/Downloads/微信消息</code>/组名/日期.jsonl，图片文件的副本放同名文件夹</dd>
             <dt>本机接口</dt><dd><code id="api-example">GET /api/messages?chat=会话名&amp;limit=50</code>，参数同查询历史</dd>
@@ -475,7 +524,7 @@
     </div>
   </dialog>
 
-  <!-- 发到…：把收件箱里的一条（连着发的一块）手动发给任一目的地，补发失败的也用它 -->
+  <!-- 发到…：把收件箱里的一条（连着发的一块）手动发给任一目的地，还在排队的当场再发；丢弃过的不会再发到那个目的地 -->
   <dialog id="send-dialog" closedby="any" aria-labelledby="send-title">
     <div class="dialog-head">
       <h1 id="send-title">发到…</h1>
@@ -500,21 +549,24 @@
       </div>
       <fieldset class="field">
         <legend class="field-label">类型</legend>
-        <div class="seg wide">
-          <label><input type="radio" name="type" value="webhook" checked><span>通用 webhook</span></label>
-          <label><input type="radio" name="type" value="qianshao"><span>前哨网关</span></label>
+        <div class="seg wide grid2">
+          <label><input type="radio" name="type" value="webhook" checked><span>Webhook（推）</span></label>
+          <label><input type="radio" name="type" value="qianshao"><span>前哨链接网关（推）</span></label>
+          <label><input type="radio" name="type" value="weimporter"><span>WeImporter（推）</span></label>
+          <label><input type="radio" name="type" value="pull"><span>拉取口（拉）</span></label>
         </div>
       </fieldset>
       <div class="field">
         <label class="field-label" for="dest-name">名称</label>
         <input id="dest-name" name="name" type="text" required maxlength="60" placeholder="例如 我的机器人" autocomplete="off" autofocus>
       </div>
-      <div class="field">
+      <div class="field" id="dest-url-field">
         <label class="field-label" for="dest-url" id="dest-url-label">webhook 地址</label>
         <input id="dest-url" name="url" type="url" required maxlength="2048" placeholder="https://your-bot.example/wechat"
           inputmode="url" autocapitalize="none" spellcheck="false">
+        <p class="quiet" id="dest-url-note" hidden>要用 https://。明文 http:// 只能用于本机（127.0.0.1、localhost）和 Tailscale（100.64.x.x）的地址：别的网络里令牌和记录会被同一网络的人看到。</p>
       </div>
-      <fieldset class="field">
+      <fieldset class="field" id="dest-content-field">
         <legend class="field-label">发送内容</legend>
         <div class="seg wide">
           <label><input type="radio" name="content" value="records" checked><span>结构化 JSON</span></label>
@@ -530,6 +582,12 @@
         <input id="dest-password" name="password" type="password" maxlength="128" placeholder="前哨管理员签发的口令" autocomplete="off">
         <p class="quiet">口令存入 macOS 钥匙串，不落盘。</p>
       </div>
+      <div class="field" id="dest-token-field" hidden>
+        <label class="field-label" for="dest-token">WeImporter 令牌</label>
+        <input id="dest-token" name="token" type="password" required maxlength="512" placeholder="WeImporter 里生成的接收令牌" autocomplete="off" spellcheck="false">
+        <p class="quiet">令牌存入 macOS 钥匙串，不落盘。发出去的是结构化记录。</p>
+      </div>
+      <p class="quiet" id="dest-pull-note" hidden>拉取口不用填地址：建好后给你一个只显示一次的拉取令牌，接收端带着它从这台 Mac 的拉取口按顺序取批次。拉取口的开关、地址和取数示例在「设置 → 数据接口」。</p>
       <p class="form-error" id="dest-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button class="btn" type="button" id="dest-cancel">取消</button>
@@ -538,15 +596,74 @@
     </form>
   </dialog>
 
+  <!-- 更新令牌：WeImporter 令牌、前哨上传口令、webhook 对方令牌（destinations.js 换标题和说明）；目的地 id 不变，发件流里的批次都还在 -->
+  <dialog id="token-dialog" closedby="any" aria-labelledby="token-title">
+    <form id="token-form" class="dest-form" novalidate>
+      <div class="dialog-head"><h1 id="token-title">更新令牌</h1></div>
+      <div class="field">
+        <label class="field-label" for="token-value" id="token-label">令牌</label>
+        <input id="token-value" type="password" maxlength="512" autocomplete="off" spellcheck="false">
+        <p class="quiet" id="token-note"></p>
+      </div>
+      <p class="form-error" id="token-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="token-cancel">取消</button>
+        <button class="btn primary" type="submit" id="token-save">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 只显示一次：webhook 的签名 secret，或拉取口的拉取令牌（destinations.js 换标题和说明） -->
   <dialog id="secret-dialog" aria-labelledby="secret-title">
     <div class="dialog-head"><h1 id="secret-title">记下签名 secret</h1></div>
-    <p>它只显示这一次。接收方用它校验请求头 <code>X-Wechat-Signature</code>（请求体的 HMAC-SHA256）。</p>
+    <p id="secret-note-webhook">它只显示这一次。接收方用它校验请求头 <code>X-Wechat-Signature</code>（请求体的 HMAC-SHA256）。</p>
+    <p id="secret-note-pull" hidden><span id="secret-pull-once">拉取令牌只显示这一次</span>。接收端每次请求带上 <code>Authorization: Bearer &lt;令牌&gt;</code>；取数示例在「设置 → 数据接口」。</p>
     <div class="secret-row">
-      <label class="sr-only" for="secret-value">签名 secret</label>
+      <label class="sr-only" for="secret-value" id="secret-label">签名 secret</label>
       <input id="secret-value" type="text" readonly spellcheck="false">
       <button class="btn" type="button" id="secret-copy">复制</button>
     </div>
     <form method="dialog" class="dialog-actions"><button class="btn primary" autofocus>我已保存</button></form>
+  </dialog>
+
+  <!-- 提取历史：选范围 → 扫描（每个会话的条数）→ 确认推送（js/backfill.js） -->
+  <dialog id="backfill-dialog" closedby="any" aria-labelledby="bf-title">
+    <form id="bf-form" class="bf-form" novalidate>
+      <div class="dialog-head">
+        <h1 id="bf-title">提取历史</h1>
+        <span class="quiet" id="bf-group"></span>
+      </div>
+      <div class="bf-step" id="bf-pick">
+        <fieldset class="field">
+          <legend class="field-label">从哪天起</legend>
+          <div class="seg wide wrap2">
+            <label><input type="radio" name="bf-range" value="7" checked><span>最近 7 天</span></label>
+            <label><input type="radio" name="bf-range" value="30"><span>最近 30 天</span></label>
+            <label><input type="radio" name="bf-range" value="all"><span>全部</span></label>
+            <label><input type="radio" name="bf-range" value="pick"><span>自选日期</span></label>
+          </div>
+        </fieldset>
+        <div class="field" id="bf-date-field" hidden>
+          <label class="field-label" for="bf-date">起始日期（台北时间 0 点起）</label>
+          <input type="date" id="bf-date">
+        </div>
+        <p class="quiet" id="bf-end"></p>
+        <p class="quiet">先按这个组的过滤条件把每个会话数一遍给你看，确认之前什么都不推。提取的消息进收件箱（直接算已读、不弹通知）、开了存 JSON 的照存，推完打一个 zip 放进「下载」。</p>
+      </div>
+      <div class="bf-step" id="bf-preview" hidden>
+        <p class="bf-summary" id="bf-summary"></p>
+        <p class="quiet" id="bf-range-note"></p>
+        <ul class="bf-chats" id="bf-chats"></ul>
+        <p class="quiet" id="bf-eta" hidden></p>
+        <p class="quiet" id="bf-dests"></p>
+      </div>
+      <p class="form-error" id="bf-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn ghost danger" type="button" id="bf-cancel-job" hidden>取消提取</button>
+        <button class="btn" type="button" id="bf-close">取消</button>
+        <button class="btn primary" type="submit" id="bf-go">开始扫描</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="media-dialog" class="media-dialog" closedby="any" aria-label="查看图片或视频">

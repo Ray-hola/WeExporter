@@ -49,6 +49,8 @@ if sub == "sessions":
     print(json.dumps(state.get("sessions", []), ensure_ascii=False))
 elif sub == "history":
     chat = pos[0]
+    if chat not in state.get("history", {}):  # 和上游一样也认 username（监控、提取历史按 username 问）
+        chat = next((name for name, h in state.get("history", {}).items() if h.get("username") == chat), chat)
     hist = state.get("history", {}).get(chat)
     if hist is None:
         sys.stderr.write("找不到聊天对象: %s\n" % chat)

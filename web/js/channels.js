@@ -1,6 +1,6 @@
 // 视频号页：贴分享链接，用元宝解析后下载（见 wechat_yuanbao）；下载记录里一起显示元宝在微信里给的总结。
 // 元宝登录在「设置 → 账号」（settings.js），这里没登录时只提示一句
-import {byId, el, toast, api, changed, webUrl, foldToggle, isLong} from "./core.js";
+import {byId, el, toast, api, changed, webUrl, foldToggle, isLong, taipei} from "./core.js";
 
 let channelsTimer = 0;
 
@@ -54,7 +54,7 @@ function channelRow(item) {
   const src = (v) => `/api/media?k=channels&p=${encodeURIComponent(item.folder)}&v=${v}`;
   const head = el("div", "meta");
   head.append(el("b", "", item.author || "视频号"));
-  if (item.create_time) head.append(new Date(item.create_time * 1000).toLocaleDateString("zh-CN"));
+  if (item.create_time) head.append(taipei(item.create_time).date);  // 发布日期按台北
   li.append(head);
   if (item.description) li.append(el("p", "body", item.description));
   if (item.video) {

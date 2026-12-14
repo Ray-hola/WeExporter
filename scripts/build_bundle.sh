@@ -15,11 +15,14 @@ mkdir -p "$B/web/js"
 # 只收这些（白名单），其余一律不进包
 for f in README.md LICENSE NOTICE .gitignore install.sh init.sh start.sh wechat-cli-upload \
          wechat_cli.py wechat_cli_plus.py wechat_media.py wechat_cli_web.py wechat_pipeline.py wechat_destinations.py wechat_monitor.py \
-         wechat_settings.py wechat_inbox.py wechat_records.py wechat_links.py wechat_yuanbao.py; do
+         wechat_settings.py wechat_inbox.py wechat_records.py wechat_links.py wechat_yuanbao.py \
+         wechat_sources.py wechat_outbox.py wechat_sender.py wechat_feed.py wechat_backfill.py; do
   cp "$SRC/$f" "$B/"
 done
 cp "$SRC"/web/index.html "$SRC"/web/app.js "$SRC"/web/style.css "$SRC"/web/icon.svg "$B/web/"
 cp "$SRC"/web/js/*.js "$B/web/js/"  # 页面按 /js/*.js 加载 ES 模块
+mkdir -p "$B/docs"
+cp "$SRC"/docs/protocol.md "$SRC"/docs/message-json.md "$B/docs/"  # README 和协议文档互相链着，一起带上
 mkdir -p "$B/scripts"
 cp "$SRC"/scripts/media_probe.py "$SRC"/scripts/export_links.py "$B/scripts/"
 cp -R "$SRC/vendor" "$B/vendor"

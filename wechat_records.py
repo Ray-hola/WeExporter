@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,28 @@ EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/we
        "audio/wav": ".wav"}
 MARKER = ".wechat-monitor"  # 组文件夹里的标记：控制台认领了这个文件夹，清理只动带标记的（见 wechat_monitor.Monitor.cleanup）
 DAY_JSONL = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl")
+# 给人看的时间和「哪一天」一律台北时间（固定 +08:00，台北 1979 年后没有夏令时；不引 zoneinfo）。
+# timestamp（Unix 秒）才是真相；只有传给上游 wechat-cli 的 --start-time/--end-time 按本机时区写
+TAIPEI = timezone(timedelta(hours=8), "Asia/Taipei")
+
+
+def taipei_iso(ts: int) -> str:
+    """Unix 秒 → 2026-12-13T21:05:00+08:00（记录的 time 字段）。"""
+    return datetime.fromtimestamp(int(ts), TAIPEI).isoformat()
+
+
+def taipei_day(ts: int) -> str:
+    """Unix 秒落在台北的哪一天：2026-12-13。"""
+    return datetime.fromtimestamp(ts, TAIPEI).strftime("%Y-%m-%d")
+
+
+def taipei_midnight(day: str) -> int:
+    """日期（2026-12-13）→ 那天台北 0 点的 Unix 秒。"""
+    return int(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=TAIPEI).timestamp())
+
+
+def taipei_now_str() -> str:
+    return datetime.now(TAIPEI).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def public(record: dict, media_url: bool = False) -> dict:
@@ -148,7 +171,7 @@ def copy_all(records: list, cli_bin: str, write):
 
 
 class Archive:
-    """监控抓到的每条新消息追加进 <目录>/<日期>.jsonl（一行一条），媒体副本放 <目录>/<日期>/。
+    """监控抓到的每条新消息追加进 <目录>/<日期>.jsonl（一行一条），媒体副本放 <目录>/<日期>/；日期是台北的日子。
     存放位置可以选到共享盘、外接盘上：新建的文件夹 700、文件 600。"""
 
     def __init__(self, root: Path = ARCHIVE_DIR, cli_bin=lambda: ""):
@@ -157,7 +180,8 @@ class Archive:
 
     @staticmethod
     def day(record: dict) -> str:
-        return time.strftime("%Y-%m-%d", time.localtime(record.get("timestamp") or time.time()))
+        """按天的文件、文件夹：这条消息落在台北的哪一天。"""
+        return taipei_day(record.get("timestamp") or time.time())
 
     def add(self, records: list) -> int:
         def write(record, name, data):
@@ -237,9 +261,9 @@ def _unique(path: Path) -> Path:
 
 
 def export_zip(title: str, records: list, out_dir: Path, cli_bin: str, note: dict | None = None) -> Path:
-    """查询历史导出 JSON：<out_dir>/<会话>-<日期>.zip，里面 messages.json 和 files/ 下的媒体副本。"""
+    """查询历史导出 JSON：<out_dir>/<会话>-<日期>.zip（台北的日期），里面 messages.json 和 files/ 下的媒体副本。"""
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = _unique(out_dir / f"{_safe(title, 40)}-{time.strftime('%Y%m%d')}.zip")
+    path = _unique(out_dir / f"{_safe(title, 40)}-{datetime.now(TAIPEI).strftime('%Y%m%d')}.zip")  # 日期按台北
     part = path.with_name(path.name + ".part")
     used = set()
     try:
@@ -257,7 +281,7 @@ def export_zip(title: str, records: list, out_dir: Path, cli_bin: str, note: dic
 
             add_yuanbao(records)
             items = [out for _, out in copy_all(records, cli_bin, write)]
-            doc = {"schema": SCHEMA, "title": title, "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            doc = {"schema": SCHEMA, "title": title, "exported_at": taipei_iso(time.time()),
                    **(note or {}), "count": len(items), "messages": items}
             z.writestr("messages.json", json.dumps(doc, ensure_ascii=False, indent=1), zipfile.ZIP_DEFLATED)
         os.replace(part, path)

@@ -5,6 +5,7 @@ import {renderPicker, openContext, init as initHistory} from "./js/history.js";
 import {loadChannels, leaveChannels, init as initChannels} from "./js/channels.js";
 import {renderDestinations, init as initDestinations} from "./js/destinations.js";
 import {routeInbox, renderInbox, init as initInbox} from "./js/inbox.js";
+import {renderBackfill, init as initBackfill} from "./js/backfill.js";
 import {closeEditor, leaveOk, isDirty, renderEditor, destsChanged, destAdded, init as initEditor} from "./js/group-editor.js";
 import {renderSettings, renderSettingsLive, runInit, isKeysBusy, init as initSettings} from "./js/settings.js";
 
@@ -116,14 +117,15 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
 }
 
 /* ---------- 启动 ---------- */
-// 每次轮询后的重绘顺序：就绪闸门、顶栏、收件箱、组设置的实时部分、目的地、设置里跟着状态变的几块
-for (const fn of [renderGate, renderRun, renderInbox, renderEditor, renderDestinations, renderSettingsLive]) onRender(fn);
+// 每次轮询后的重绘顺序：就绪闸门、顶栏、收件箱、提取历史的进度、组设置的实时部分、目的地、设置里跟着状态变的几块
+for (const fn of [renderGate, renderRun, renderInbox, renderBackfill, renderEditor, renderDestinations, renderSettingsLive]) onRender(fn);
 // 会话列表读完后：查询历史的选择列跟着重绘（组设置里的会话标签由 group-editor 自己登记）
 onSessionsLoaded(renderPicker);
 initSessions();
 initHistory();
 initChannels();
 initInbox();
+initBackfill();
 initEditor();
 initSettings();
 // 目的地列表变了，组设置里的勾选框跟着重画；在组设置里加的目的地顺手勾上

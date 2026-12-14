@@ -87,6 +87,13 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offs
 .seg input:disabled + span { opacity: .45; }
 .seg.wide { display: flex; }
 .seg.wide label { flex: 1; text-align: center; }
+/* 选项字长、或窄屏里放不下一排：两列（目的地类型一直两列；提取历史的范围窄屏时两列） */
+.seg.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; border-radius: 12px; }
+.seg.grid2 span { border-radius: 9px; }
+@media (max-width: 600px) {
+  .seg.wrap2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; border-radius: 12px; }
+  .seg.wrap2 span { border-radius: 9px; }
+}
 
 /* 状态小标：点 + 字 */
 .pill { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: .75rem; color: var(--ink-3); white-space: nowrap; }
@@ -242,6 +249,11 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offs
 .check { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: var(--control); cursor: pointer; }
 .check input { width: 17px; height: 17px; margin: 0; cursor: pointer; }
 .check > span:nth-child(2) { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 组设置「发到哪儿」：类型下面一行发件流的排队数 */
+.dest-meta { display: grid; justify-items: end; text-align: right; line-height: 1.35; }
+.dest-queue { font-size: .75rem; color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dest-queue:empty { display: none; }
+.dest-queue[data-bad="true"] { color: var(--error); }
 
 .switches { gap: 6px; }
 .switch { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px; min-height: var(--control); cursor: pointer; }
@@ -350,7 +362,20 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offs
 .messages .media-note { display: block; margin-top: 4px; color: var(--ink-3); font-size: .8rem; }
 
 /* ---------- 收件箱右栏 ---------- */
+.inbox-head { flex-wrap: wrap; }  /* 组名、状态、三个按钮放不下一排：按钮换到下一行 */
 .inbox-head h2 { margin-right: 0; }
+/* 提取历史的进度：贴到卡片边缘的一行 */
+.backfill-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0 calc(-1 * var(--pad)) 12px; padding: 10px var(--pad);
+  border-block: 1px solid var(--line); background: var(--sunken); font-size: .85rem;
+}
+.bf-row-text { display: grid; gap: 6px; flex: 1 1 18em; min-width: 0; }
+.bf-row-text p { overflow-wrap: anywhere; }
+.bf-row-text code { color: var(--ink); }
+.backfill-row[data-mode="error"] .bf-row-text p { color: var(--error); }
+.bf-row-text .warn { color: var(--error); }
+.backfill-row progress { width: 100%; height: 6px; accent-color: var(--ink); }
+.bf-row-actions { display: flex; gap: 6px; margin-left: auto; }
 .head-actions { display: flex; gap: 6px; margin-left: auto; flex: none; }
 .inbox-alert { margin-bottom: 10px; color: var(--error); font-size: .85rem; overflow-wrap: anywhere; }
 .inbox-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
@@ -431,6 +456,7 @@ a.card:hover { border-color: var(--line-strong); }
 .dlv[data-ok="true"] i { background: var(--live); }
 .dlv[data-ok="false"] { color: var(--error); }
 .dlv[data-ok="false"] i { background: var(--error); }
+.dlv[data-state="queued"] i { background: var(--ink-3); }
 
 #send-dests { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 #send-result { margin-top: 12px; color: var(--ink); }
@@ -486,7 +512,7 @@ a.card:hover { border-color: var(--line-strong); }
 
 .dests { border-top: 1px solid var(--line); }
 .dest { display: grid; gap: 3px; padding-block: 12px; }
-.dest-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dest-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
 .dest-head strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dest-kind { flex: none; font-size: .75rem; color: var(--ink-2); }
 .dest-actions { margin-left: auto; display: flex; gap: 6px; flex: none; }
@@ -497,6 +523,32 @@ a.card:hover { border-color: var(--line-strong); }
 .dest-last[data-ok="true"] i { background: var(--live); }
 .dest-last[data-ok="false"] { color: var(--error); }
 .dest-last[data-ok="false"] i { background: var(--error); }
+/* 搁置的批次：原因、第几批几条，右边重试、丢弃 */
+.dest-status { display: grid; gap: 3px; min-width: 0; }
+/* 暂停发送：到什么时候（退避、Retry-After），或要人处理（令牌、地址不对） */
+.dest-hold { font-size: .8rem; color: var(--ink-2); overflow-wrap: anywhere; }
+.dest-hold[data-tone="error"] { color: var(--error); }
+.dest-fix { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 2px; }
+.dest-outbox-error { margin: 0 0 12px; overflow-wrap: anywhere; }
+.parked { display: grid; gap: 6px; margin: 4px 0 2px; }
+.parked li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 8px 12px; border-radius: 10px; background: var(--sunken); }
+.parked-what { display: grid; flex: 1 1 14em; min-width: 0; }
+.parked-why { color: var(--error); font-size: .85rem; overflow-wrap: anywhere; }
+.parked-meta { color: var(--ink-3); font-size: .75rem; font-variant-numeric: tabular-nums; }
+.parked-actions { display: flex; gap: 6px; margin-left: auto; }
+
+/* 数据接口：拉取口地址、curl 示例、来源 */
+.feed-addr { width: min(100%, 22em); }
+.curl {
+  display: block; width: 100%; padding: 8px 12px; border-radius: 10px; background: var(--sunken); color: var(--ink);
+  white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5;
+}
+.sources { display: grid; width: 100%; }
+.sources li { display: grid; grid-template-columns: 8px minmax(0, 1fr); align-items: baseline; gap: 10px; min-height: var(--control); padding-top: 7px; font-size: .9rem; }
+.sources i { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-3); translate: 0 -1px; }
+.sources li[data-state="ready"] i { background: var(--live); }
+.sources li[data-state="error"] i, .sources li[data-state="needs_init"] i { background: var(--error); }
+.sources small { display: block; font-size: .78rem; color: var(--ink-2); overflow-wrap: anywhere; }
 
 .facts { display: grid; grid-template-columns: var(--label) minmax(0, 1fr); border-top: 1px solid var(--line); }
 .facts dt, .facts dd { padding: 10px 0; font-size: .875rem; }
@@ -541,7 +593,18 @@ dialog p { color: var(--ink-2); font-size: .9rem; }
   background: rgb(0 0 0 / .55); color: #fff; border-color: transparent;
 }
 
-.dest-form { display: grid; gap: 16px; }
+.dest-form, .bf-form { display: grid; gap: 16px; }
+/* 提取历史对话框 */
+.bf-step { display: grid; gap: 12px; }
+.bf-step input[type=date] { width: fit-content; }
+dialog p.bf-summary { color: var(--ink); font-size: 1rem; font-weight: 650; }
+.bf-chats { max-height: 36vh; overflow-y: auto; overscroll-behavior: contain; border-block: 1px solid var(--line); }
+.bf-chats li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 12px; padding: 8px 0; font-size: .9rem; }
+.bf-chats li + li { border-top: 1px solid var(--line); }
+.bf-chat { font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+.bf-count { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.bf-chats li[data-error="true"] .bf-count { color: var(--error); overflow-wrap: anywhere; }
+#bf-cancel-job { margin-right: auto; }
 .dest-form .field-label { color: var(--ink); }
 .field legend { float: left; width: 100%; padding: 0 0 6px; }
 .form-error { color: var(--error) !important; font-size: .875rem; }

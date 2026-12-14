@@ -2,7 +2,7 @@
 
 用法：python3 tests/test_console.py（用同目录的 stub-wechat-cli 假装微信数据）
 """
-import hashlib, hmac, json, os, socket, sys, tempfile, threading, time
+import hashlib, hmac, json, os, socket, sqlite3, sys, tempfile, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -11,10 +11,14 @@ STATE = str(Path(tempfile.mkdtemp()) / "stub-state.json")
 sys.path.insert(0, PROJ)
 os.environ["WECHAT_CLI_BIN"] = STUB
 os.environ["STUB_STATE"] = STATE
+# 家目录、配置目录指到临时目录：来源 id 读 ~/.wechat-cli/config.json，别碰真实数据（要在导入模块之前设）
+FAKE_HOME = Path(tempfile.mkdtemp())
+os.environ.update({"HOME": str(FAKE_HOME), "XDG_CONFIG_HOME": str(FAKE_HOME / ".config")})
 
 import wechat_pipeline as pipeline
 import wechat_destinations as dest
 import wechat_monitor as monitor
+import wechat_sources
 import wechat_cli_web as web
 import wechat_records as wr
 wr.ARCHIVE_DIR, wr.EXPORT_DIR = Path(tempfile.mkdtemp()) / "微信消息", Path(tempfile.mkdtemp())  # 不碰真的「下载」
@@ -58,6 +62,9 @@ check("parse_search_line 拆出会话", p["chat"] == "群A" and p["sender"] == "
 check("query_args 校验日期", _raises(lambda: pipeline.query_args(start="2026/12/01"), ValueError)
       and pipeline.query_args("2026-12-01", "2026-12-02", "link") == ["--start-time", "2026-12-01", "--end-time", "2026-12-02", "--type", "link"], None)
 check("query_args 拒绝未知类型", _raises(lambda: pipeline.query_args(msg_type="evil"), ValueError), None)
+check("query_args 也收控制台换好的本机时间（YYYY-MM-DD HH:MM:SS），别的写法照样拒",
+      pipeline.query_args("2026-11-30 10:00:00", "2026-12-05 09:59:59") == ["--start-time", "2026-11-30 10:00:00", "--end-time", "2026-12-05 09:59:59"]
+      and all(_raises(lambda v=v: pipeline.query_args(start=v), ValueError) for v in ("2026-12-01 10:00", "2026-12-01T10:00:00", "2026-12-01 10:00:00 ")), None)
 from datetime import datetime as _dt
 _at = int(_dt(2026, 12, 1, 9, 10, 0).timestamp())
 check("query_args at：--end-time 取到这一秒（本机时间），盖过 end，位置不变",
@@ -500,18 +507,17 @@ else:
     print("SKIP 真包集成（项目里没有 .venv，先运行 ./install.sh）")
 
 # ---------- destinations ----------
-# 避免真实 keychain / 网络
+# 避免真实 keychain / 网络：推送都经 _post 发出去，换成假的，记下发了什么；fail_post 里放一个异常就抛它
 dest.gateway.keychain_token = lambda gw, token=None: "T" * 40
 dest.gateway.upload_token = lambda gw: "T" * 40
-sent = []
-class FakeResp:
-    status = 200
-    def __enter__(self): return self
-    def __exit__(self, *a): return False
-def fake_urlopen(req, timeout=None):
-    sent.append({"url": req.full_url, "headers": {k.lower(): v for k, v in req.header_items()}, "body": req.data})
-    return FakeResp()
-dest.urlopen = fake_urlopen
+dest._weimporter_token = lambda base, token=None: "W" * 40
+posted, fail_post = [], []
+def fake_post(url, data, headers):
+    posted.append({"url": url, "headers": {k.lower(): v for k, v in headers.items()}, "body": data})
+    if fail_post:
+        raise fail_post[0]
+    return {}
+dest._post = fake_post
 gw_calls = []
 dest.gateway.request = lambda gw, token, path, body=None: (gw_calls.append((gw, path, body)) or {"batch_id": body["batch_id"], "total": len(body["urls"])})
 
@@ -531,57 +537,42 @@ check("qianshao 不收结构化 JSON", _raises(lambda: store.add({"name": "x", "
       "content": "records"}), dest.DestinationError), None)
 check("旧的「全文」格式不再收（和结构化 JSON 重复）", _raises(lambda: store.add({"name": "x", "type": "webhook",
       "url": "https://x.example/h", "content": "messages"}), dest.DestinationError), None)
+check("旧的直接投递（deliver_to）没了：监控、手动发送都走发件流", not hasattr(store, "deliver_to"), None)
 
-session = {"chat": "群A", "username": "a@chatroom"}
-one = {"schema": "wechat-message/1", "id": "a@chatroom:5", "type": "text", "text": "文章 https://mp.weixin.qq.com/s/abcDEF123",
-       "_line": "[..] 张三: 文章", "media": {"kind": "image", "available": True, "_ref": {"k": "img", "p": "secret/path"}}}
-msgs = [{"time": "2026-12-01 09:03", "sender": "张三", "text": "文章 https://mp.weixin.qq.com/s/abcDEF123", "raw": "[..] 张三: 文章 ...",
-         "record": one}]
-sent.clear(); gw_calls.clear()
-all_ids = [d["id"] for d in store.public()]
-results = store.deliver_to(all_ids + ["gone"], session, msgs, STUB)
-check("按组选的目的地各投一次，删掉的跳过", len(results) == 3 and all(x["ok"] for x in results), results)
-check("只投选中的那几个", [x["id"] for x in store.deliver_to([all_ids[1]], session, msgs, STUB)] == [all_ids[1]], None)
-hook_a = next(x for x in sent if x["url"] == "https://bot.example/hook")
-body_a = json.loads(hook_a["body"])
-check("webhook 结构化 JSON：带 schema 和记录，不带本机路径", body_a["schema"] == "wechat-message/1" and body_a["messages"][0]["id"] == "a@chatroom:5"
-      and "_line" not in body_a["messages"][0] and body_a["messages"][0]["media"] == {"kind": "image", "available": True}
-      and "secret/path" not in json.dumps(body_a) and body_a["session"]["username"] == "a@chatroom", body_a)
-check("webhook 带 bearer", hook_a["headers"].get("authorization") == "Bearer THEIR", hook_a["headers"])
-sig = "sha256=" + hmac.new(A_SECRET.encode(), hook_a["body"], hashlib.sha256).hexdigest()
-check("webhook 签名可校验", hook_a["headers"].get("x-wechat-signature") == sig, hook_a["headers"])
-hook_b = next(x for x in sent if x["url"] == "https://links.example/h")
-body_b = json.loads(hook_b["body"])
-check("webhook links 模式只发链接", body_b.get("links") == ["https://mp.weixin.qq.com/s/abcDEF123"] and "messages" not in body_b, body_b)
-check("qianshao 收到链接批次", gw_calls and gw_calls[0][2]["urls"] == ["https://mp.weixin.qq.com/s/abcDEF123"], gw_calls)
-
-# 前哨的口令在钥匙串里读不到（security 命令失败，CalledProcessError）：记成一次失败的投递，不往外抛——
+# 前哨的口令在钥匙串里读不到（security 命令失败，CalledProcessError）：「发测试」记成一次失败，不往外抛——
 # 抛出去 HTTP 连接就断了，页面什么都收不到；提示是中文，不带命令输出
+import subprocess
 real_upload_token = dest.gateway.upload_token
 def no_token(gw):
     raise subprocess.CalledProcessError(44, ["/usr/bin/security", "find-generic-password", "-w"], stderr="SECRET-keychain-output")
 dest.gateway.upload_token = no_token
 try:
     try:
-        lost = store.deliver_to([r3["id"]], session, msgs, STUB)
-        lost_test = store.test(r3["id"], STUB)
+        lost_test = store.test(r3["id"])
     except Exception as e:
-        lost = lost_test = repr(e)
+        lost_test = repr(e)
 finally:
     dest.gateway.upload_token = real_upload_token
-check("前哨口令读不到：投递记成失败（ok=False、中文提示、不带命令输出），不抛", isinstance(lost, list) and len(lost) == 1 and lost[0]["ok"] is False
-      and "口令" in lost[0]["detail"] and "SECRET" not in lost[0]["detail"] and "CalledProcessError" not in lost[0]["detail"], lost)
-check("前哨口令读不到：「发测试」也一样，最近一次投递记进目的地的状态", isinstance(lost_test, dict) and lost_test["ok"] is False and "口令" in lost_test["detail"]
+check("前哨口令读不到：「发测试」记成失败（ok=False、中文提示、不带命令输出），不抛；最近一次记进目的地的状态", isinstance(lost_test, dict)
+      and lost_test["ok"] is False and "令牌" in lost_test["detail"] and "SECRET" not in lost_test["detail"] and "CalledProcessError" not in lost_test["detail"]
       and next(d for d in store.public() if d["id"] == r3["id"])["last"]["ok"] is False, lost_test)
+posted.clear()
+tq = store.test(r3["id"])
+check("「发测试」前哨：上传一个测试链接批（前哨也走 _post：有总时限、回执最多 1 MB）", tq["ok"] is True and posted
+      and posted[-1]["url"] == "https://ingest.example.org/v1/wechat/batches" and json.loads(posted[-1]["body"])["urls"] == ["https://mp.weixin.qq.com/s/TESTtest123"], (tq, posted))
 
-sent.clear()
+posted.clear()
 store.delete(r2["id"])
 check("delete 生效", len(store.public()) == 2, store.public())
-tr = store.test(A, STUB)
-check("test webhook 成功", tr["ok"] and sent and json.loads(sent[-1]["body"])["event"] == "wechat-test", tr)
+tr = store.test(A)
+body_t = json.loads(posted[-1]["body"]) if posted else {}
+check("test webhook 成功：发一个测试信封（kind=test），带 bearer 和可校验的签名", tr["ok"] and posted and posted[-1]["url"] == "https://bot.example/hook"
+      and body_t.get("kind") == "test" and body_t.get("schema") == "wechat-message/1" and len(body_t.get("records", [])) == 1
+      and posted[-1]["headers"].get("authorization") == "Bearer THEIR"
+      and posted[-1]["headers"].get("x-wechat-signature") == "sha256=" + hmac.new(A_SECRET.encode(), posted[-1]["body"], hashlib.sha256).hexdigest(), (tr, posted))
 
 # ---------- monitor（监控组） ----------
-P = monitor.passes
+P = wechat_sources.passes
 rtext = lambda text, **kw: {"type": "text", "text": text, "links": [], "sender": {"id": "wxid_z", "name": "张三"}, **kw}
 check("过滤：不选类型全要；「链接」也包括正文带链接的；「其他」是认不出归类的",
       P({}, rtext("hi")) and P({"types": ["link"]}, rtext("看", links=[{"url": "https://x.org", "kind": "web"}]))
@@ -600,11 +591,23 @@ def tick(mon, now=None):
     mon._tick(now)
 
 class RecordingStore:
-    def __init__(self): self.calls = []; self.fail = False
+    """目的地表 + 发件流的替身。get 给目的地配置；enqueue 记下每次放进发件流的 ((目的地,), 正文)，fail 时抛 sqlite3.OperationalError
+    （发件流写不进去：游标不动，下一轮重来）；返回一个批次号，record_ids 给回这批的记录 id（监控据此在收件箱记「排队中」）。"""
+    def __init__(self): self.calls = []; self.fail = False; self.batches = {}
     def public(self): return [{"id": "d1"}, {"id": "d2"}]
-    def deliver_to(self, ids, session, messages, cli):
-        self.calls.append((tuple(ids), [x["text"] for x in messages]))
-        return [{"id": i, "name": "目的地" + i, "ok": not self.fail, "detail": "ok"} for i in ids]
+    def get(self, i):
+        if i not in ("d1", "d2"):
+            raise dest.DestinationError("没有这个目的地")
+        return {"id": i, "name": "目的地" + i, "type": "webhook", "content": "records"}
+    def enqueue(self, d, group, records, kind, source_id, now):
+        self.calls.append(((d["id"],), [r["text"] for r in records]))
+        if self.fail:
+            raise sqlite3.OperationalError("database is locked")
+        bid = "b%d" % len(self.batches)
+        self.batches[bid] = [r["id"] for r in records]
+        return [bid]
+    def record_ids(self, bid, dest_id): return self.batches[bid]
+    def run_log(self, *a, **kw): pass
 
 class FakeArchive:
     def __init__(self): self.added = []
@@ -614,7 +617,7 @@ archives = {}
 rec = RecordingStore()
 set_state({"sessions": [{"chat": "群A", "username": "a@chatroom", "is_group": True, "timestamp": 1000}],
            "history": {"群A": {"username": "a@chatroom", "messages": []}}})
-m = monitor.Monitor(STUB, rec, tmpdir() / "monitor-state.json", archive_for=lambda g: archives.setdefault(g["name"], FakeArchive()))
+m = monitor.Monitor(STUB, rec, tmpdir() / "monitor-state.json", archive_for=lambda g: archives.setdefault(g["name"], FakeArchive()), outbox=rec)
 g1 = m.save_group({"name": "情报", "chats": ["a@chatroom"], "destinations": ["d1", "gone"]})
 check("新建监控组：默认存 JSON、自动下视频号、没开；删掉的目的地不记", g1["archive"] and g1["channels"] and not g1["running"]
       and g1["destinations"] == ["d1"] and g1["types"] == [] and g1["include"] == [], g1)
@@ -728,7 +731,7 @@ put_settings()
 inbox = wechat_inbox.Inbox(env / "inbox.db")
 rec2, archives2 = RecordingStore(), {}
 mi = monitor.Monitor(STUB, rec2, env / "monitor-state.json", archive_for=lambda g: archives2.setdefault(g["name"], FakeArchive()),
-                     inbox=inbox, settings=wechat_settings.Settings(settings_file))
+                     inbox=inbox, settings=wechat_settings.Settings(settings_file), outbox=rec2)
 def park(mon):  # 手动调 _tick，不让后台线程插手
     mon.request_stop(remember=False)
     if mon.worker:
@@ -815,24 +818,24 @@ check("提醒正文是「会话 · 发送者：正文前 60 字」，带消息 i
       and five_events[3]["msg_id"] == "" and all(e["kind"] == "message" for e in five_events), five_events)
 check("只有过了过滤的才记提醒", [e["text"] for e in evs if e["group_id"] == g2["id"]] == ["群A · 张三：看 https://x.org/p"], evs)
 check("没免打扰时事件不标 quiet", evs and not any(e["quiet"] for e in evs), evs)
-check("投递结果记进收件箱", [(d["id"], d["ok"]) for d in items(g2["id"])[0]["deliveries"]] == [("d2", True)]
-      and all([(d["id"], d["ok"]) for d in x["deliveries"]] == [("d1", True)] for x in items(g3["id"])), items(g3["id"])[0]["deliveries"])
+check("放进发件流的记进收件箱：排队中", [(d["id"], d["state"]) for d in items(g2["id"])[0]["deliveries"]] == [("d2", "queued")]
+      and all([(d["id"], d["state"]) for d in x["deliveries"]] == [("d1", "queued")] for x in items(g3["id"])), items(g3["id"])[0]["deliveries"])
 check("没目的地的组不记投递", all(x["deliveries"] == [] for x in items(g4["id"])), items(g4["id"]))
 check("JSONL 照存", [i for i, _ in archives2["全收"].added] == ["b@chatroom:%d" % n for n in range(1, 6)], archives2)
 
-# 一轮里有投递失败：记一条 error 事件；下轮重试成功后投递结果改成成功
+# 一轮里发件流写不进去：记一条 error 事件、游标不动；下轮重来，放进去了收件箱记排队中
 s0 = inbox.events_after(None)["seq"]
 rec2.fail = True
 HIST["b@chatroom"].append(rec_of("b@chatroom", 6, "李四", "会失败的", 20))
 feed(HIST)
 tick(mi)
 evs = inbox.events_after(s0)["events"]
-check("投递失败：一轮只记一条 error 事件", [e["kind"] for e in evs] == ["message", "error"] and evs[1]["group_id"] == g3["id"]
+check("发件流写不进去：一轮只记一条 error 事件（带组名、目的地）", [e["kind"] for e in evs] == ["message", "error"] and evs[1]["group_id"] == g3["id"]
       and "全收" in evs[1]["text"] and "目的地d1" in evs[1]["text"], evs)
-check("失败的投递也记进收件箱", [(d["id"], d["ok"]) for d in items(g3["id"])[0]["deliveries"]] == [("d1", False)], items(g3["id"])[0]["deliveries"])
+check("发件流写不进去：这条还没有投递记录", items(g3["id"])[0]["deliveries"] == [], items(g3["id"])[0]["deliveries"])
 rec2.fail = False
 tick(mi)
-check("重试成功后投递结果改成成功，已经提醒过的不再记事件", [(d["id"], d["ok"]) for d in items(g3["id"])[0]["deliveries"]] == [("d1", True)]
+check("下轮放进去了：收件箱记排队中，已经提醒过的不再记事件", [(d["id"], d["state"]) for d in items(g3["id"])[0]["deliveries"]] == [("d1", "queued")]
       and len(inbox.events_after(s0)["events"]) == 2, (items(g3["id"])[0]["deliveries"], inbox.events_after(s0)["events"]))
 
 # 免打扰时段：照样抓、存、转发，事件标 quiet；时段外不标
@@ -998,7 +1001,7 @@ class BoomArchive:  # 意外的错（不是 OSError）
 archives3 = {}
 archive3_for = lambda g: archives3.setdefault(g["name"], {"存不下": FlakyArchive, "炸了": BoomArchive}.get(g["name"], FakeArchive)())
 rec3 = RecordingStore()
-mx = monitor.Monitor(STUB, rec3, env / "iso-state.json", archive_for=archive3_for, inbox=inbox, settings=wechat_settings.Settings(settings_file))
+mx = monitor.Monitor(STUB, rec3, env / "iso-state.json", archive_for=archive3_for, inbox=inbox, settings=wechat_settings.Settings(settings_file), outbox=rec3)
 ga = mx.save_group({"name": "先到的不提醒", "chats": ["d@chatroom"]})
 gb = mx.save_group({"name": "后到的提醒", "chats": ["d@chatroom"], "notify": True})
 gc = mx.save_group({"name": "也提醒", "chats": ["d@chatroom"], "notify": True})
@@ -1032,9 +1035,9 @@ tick(mx)
 evs = [e for e in inbox.events_after(s0)["events"] if e["group_id"] == gd["id"]]
 check("存 JSON 失败、投递失败后重试：只提醒一次，存 JSON 重试成功", [(e["kind"], e["text"]) for e in evs if e["kind"] == "message"] == [("message", "群E · 钱七：存不下也要提醒")]
       and archives3["存不下"].added == [("e@chatroom:1", "存不下")] and any(a["kind"] == "error" and "存 JSON 失败" in a["detail"] for a in mx.activity), (evs, mx.activity[-4:]))
-check("重试成功后投递结果是成功", [(d["id"], d["ok"]) for d in items(gd["id"])[0]["deliveries"]] == [("d1", True)], items(gd["id"])[0]["deliveries"])
+check("重来放进发件流后收件箱记排队中", [(d["id"], d["state"]) for d in items(gd["id"])[0]["deliveries"]] == [("d1", "queued")], items(gd["id"])[0]["deliveries"])
 
-# 目的地一直挂着：同一组、同样的目的地，10 分钟内只记一次 error 事件；换了一组目的地、或隔够 10 分钟就再记
+# 发件流一直写不进去：同一组 10 分钟内只记一次 error 事件（和哪个目的地无关），隔够 10 分钟再记
 gf = mx.save_group({"name": "目的地挂了", "chats": ["f@chatroom"], "destinations": ["d1", "d2"]})
 gg = mx.save_group({"name": "另一个挂了", "chats": ["f@chatroom"], "destinations": ["d1", "d2"]})
 for x in (gf, gg):
@@ -1050,13 +1053,14 @@ feed(H3)
 errors_of = lambda gid: [e for e in inbox.events_after(s0)["events"] if e["kind"] == "error" and e["group_id"] == gid]
 for dt in (0, 30, 60):
     tick(mx, B + dt)
-check("一直失败：10 分钟内每组只记一条 error 事件（每轮都重试，投递结果照样更新）", len(errors_of(gf["id"])) == 1 and len(errors_of(gg["id"])) == 1
+check("一直失败：10 分钟内每组只记一条 error 事件（每轮都重来）", len(errors_of(gf["id"])) == 1 and len(errors_of(gg["id"])) == 1
       and sum(1 for c in rec3.calls if c[1] == ["发不出去"]) >= 6, (inbox.events_after(s0)["events"], len(rec3.calls)))
 tick(mx, B + 601)
 check("隔够 10 分钟再记一条", len(errors_of(gf["id"])) == 2 and len(errors_of(gg["id"])) == 2, inbox.events_after(s0)["events"])
 mx.save_group({**gf, "destinations": ["d1"]})
 tick(mx, B + 631)
-check("失败的目的地换了，不算同一个错，立刻记", len(errors_of(gf["id"])) == 3 and len(errors_of(gg["id"])) == 2, [(e["group_id"], e["text"]) for e in inbox.events_after(s0)["events"] if e["kind"] == "error"])
+check("换了目的地还是同一个错（发件流写不进去和目的地无关）：10 分钟内不再记", len(errors_of(gf["id"])) == 2 and len(errors_of(gg["id"])) == 2,
+      [(e["group_id"], e["text"]) for e in inbox.events_after(s0)["events"] if e["kind"] == "error"])
 rec3.fail = False
 tick(mx, B + 700)
 
@@ -1074,13 +1078,13 @@ H3["z@chatroom"] = [rec_of("z@chatroom", 1, "李二", "存时炸", 21)]
 H3["y@chatroom"] = [rec_of("y@chatroom", 1, "周九", "照常", 22)]
 feed(H3, broken=("x@chatroom",))
 s0 = inbox.events_after(None)["seq"]
-asked_x = lambda: sum(1 for l in argv_log.read_text().splitlines() if json.loads(l)[:2] == ["history", "群X"])
+asked_x = lambda: sum(1 for l in argv_log.read_text().splitlines() if json.loads(l)[:2] == ["history", "x@chatroom"])  # 监控按 username 问上游
 mx.last_run.clear()
 mx._tick(B + 1100)
 check("一个组读历史出错：同一轮后面的组照样发、照样提醒", rec3.calls[-1] == (("d2",), ["照常"])
       and [e["text"] for e in inbox.events_after(s0)["events"] if e["group_id"] == gy["id"]] == ["群Y · 周九：照常"], (rec3.calls[-2:], inbox.events_after(s0)["events"]))
 errs = [(e["group_id"], e["text"]) for e in inbox.events_after(s0)["events"] if e["kind"] == "error"]
-check("出错的组记 error 事件（带组名），活动里也记", len(errs) == 2 and errs[0][0] == gx["id"] and errs[0][1].startswith("会出错的 · ") and "群X" in errs[0][1]
+check("出错的组记 error 事件（带组名），活动里也记", len(errs) == 2 and errs[0][0] == gx["id"] and errs[0][1].startswith("会出错的 · ") and "x@chatroom" in errs[0][1]
       and errs[1] == (gz["id"], "炸了 · 内部错误：RuntimeError") and any(a["kind"] == "error" and a["group_name"] == "会出错的" for a in mx.activity), (errs, mx.activity[-4:]))
 check("一个组抛意外的错也不拖累别的组，出错的组都记了 last_run", all(mx.last_run[x["id"]] == B + 1100 for x in (gx, gz, gy)), mx.last_run)
 n = asked_x()
@@ -1109,7 +1113,7 @@ wr.Archive(root, lambda: STUB).add([
     {**base_rec, "id": "g@chatroom:8", "type": "video", "media": {"kind": "video", "available": True, "_ref": {"k": "video", "p": "b"}}},
     {**base_rec, "id": "g@chatroom:9", "type": "image", "media": {"kind": "image", "available": False, "_ref": {"k": "img", "p": ""}}},
     {**base_rec, "id": "g@chatroom:10", "type": "text", "text": "hi"}])
-day = time.strftime("%Y-%m-%d", time.localtime(ts))
+day = wr.taipei_day(ts)  # 按天文件按台北的日子（这台机器不一定在 +08:00）
 rows = [json.loads(x) for x in (root / f"{day}.jsonl").read_text(encoding="utf-8").splitlines()]
 check("JSONL：一行一条，内部字段去掉，图片复制到当天文件夹", len(rows) == 4 and not any("_line" in r for r in rows)
       and rows[0]["media"] == {"kind": "image", "available": True, "file": f"{day}/群_A_7.jpg", "size": len(pic)}
@@ -1145,6 +1149,12 @@ cfg.with_name("settings.json").write_text(json.dumps({"archive_dir": str(ARCHIVE
 server, app = web.make_server(cfg, 0)
 Handler = server.RequestHandlerClass
 PORT = server.server_port
+check("启动：发件流在 config 同级（600），发送线程起来了，拉取口默认关着", app.outbox.path == cfg.with_name("outbox.db")
+      and oct(app.outbox.path.stat().st_mode & 0o777) == "0o600" and app.outbox_error == ""
+      and app.sender._thread is not None and app.sender._thread.is_alive() and app.feed is None, app.outbox_error)
+check("启动：监控、回填用同一个来源和同一个发件流", app.monitor.source is app.source is app.backfill.source and app.monitor.outbox is app.outbox is app.backfill.outbox
+      and app.sender.outbox is app.outbox, None)
+app.sender.stop()  # 下面要发的都手动 send_now / step，不让后台线程插进来
 
 def http(method, path, body=None, csrf=None, origin=True, host=True):
     a, b = socket.socketpair()
@@ -1179,6 +1189,8 @@ s, d = http("GET", "/api/state", host=False)
 check("错误 Host 403", s == 403, (s, d))
 s, d = http("GET", "/api/sessions")
 check("sessions 列出并标记 watched", s == 200 and len(d["sessions"]) == 2 and d["sessions"][0]["watched"] is False, d)
+check("会话列表的时间按台北（按 timestamp 换，不用上游按本机时区写的）", d["sessions"][0]["time"] == _dt.fromtimestamp(1000, wr.TAIPEI).strftime("%m-%d %H:%M")
+      and d["sessions"][1]["time"] == _dt.fromtimestamp(500, wr.TAIPEI).strftime("%m-%d %H:%M"), d["sessions"])
 argv_log = Path(STATE + ".argv")
 check("会话列表取全部（不止最近 50 个）", '"--limit", "%d"' % web.SESSION_LIST_MAX in argv_log.read_text().splitlines()[-1], argv_log.read_text())
 set_state({"sessions": [{"chat": "filehelper", "username": "filehelper", "is_group": False, "timestamp": 1}]})
@@ -1219,16 +1231,19 @@ NEW_ARCHIVE, NEW_CHANNELS = tmpdir() / "新消息", tmpdir() / "新视频号"
 s, d2 = http("POST", "/api/settings-save", {**d["settings"], "poll_sec": 60, "archive_dir": str(NEW_ARCHIVE), "channels_dir": str(NEW_CHANNELS),
                                             "quiet": {"on": True, "from": "22:00", "to": "07:00"}}, csrf=TOKEN)
 check("settings-save 保存成功并返回保存后的设置", s == 200 and d2["poll_sec"] == 60 and d2["quiet"]["on"] and d2["archive_dir"] == str(NEW_ARCHIVE), (s, d2))
+check("settings-save 回应多带一项 feed_state（拉取口实际的状态，同 /api/state.feed）：关着", d2.get("feed_state") == {"on": False, "address": "127.0.0.1:8766", "running": False, "error": ""},
+      d2.get("feed_state"))
+no_fs = lambda x: {k: v for k, v in x.items() if k != "feed_state"}  # 设置本身（回应里去掉 feed_state）
 check("settings-save 文件权限 600、位置建好", oct(cfg.with_name("settings.json").stat().st_mode & 0o777) == "0o600"
       and NEW_ARCHIVE.is_dir() and NEW_CHANNELS.is_dir(), None)
 s, d3 = http("GET", "/api/state")
-check("保存后 state、监控组文件夹、视频号下载位置都跟着换", d3["settings"] == d2 and d3["archive_dir"] == str(NEW_ARCHIVE)
+check("保存后 state、监控组文件夹、视频号下载位置都跟着换", d3["settings"] == no_fs(d2) and d3["archive_dir"] == str(NEW_ARCHIVE)
       and app.monitor.archive_for({"name": "情报", "id": "x"}).root == NEW_ARCHIVE / "情报" and app.channels.out_dir == NEW_CHANNELS,
       (d3.get("archive_dir"), app.channels.out_dir))
 s, d3 = http("POST", "/api/settings-save", {**d2, "poll_sec": 7}, csrf=TOKEN)
 check("settings-save 不合法 400，点名刷新间隔", s == 400 and "刷新间隔" in d3["error"], (s, d3))
 s, d3 = http("GET", "/api/settings")
-check("不合法的保存没改动设置", d3 == d2, d3)
+check("不合法的保存没改动设置", d3 == no_fs(d2), d3)
 s, d3 = http("POST", "/api/settings-save", {**d2, "poll_sec": 30})
 check("settings-save 无 CSRF 403", s == 403, (s, d3))
 # 保留期换了：清理时间归零，监控线程下一次醒来就按新的清，不等到一天以后；别的设置换了不动它
@@ -1298,6 +1313,9 @@ set_state({"sessions": [{"chat": "群A", "username": "a@chatroom", "is_group": T
 s, d = http("POST", "/api/history", {"chat": "群A"}, csrf=TOKEN)
 check("history 第一页是最新 50 条、正序", s == 200 and len(d["messages"]) == 50 and d["messages"][-1]["text"].startswith("第119条")
       and d["messages"][0]["text"] == "第70条" and d["has_more"] and d["title"] == "群A", d.get("messages", [])[:1])
+taipei_70 = _dt.fromtimestamp(monitor.line_time(many[70][1:17]), wr.TAIPEI).strftime("%Y-%m-%d %H:%M")
+check("查询历史的时间按台北（上游给的是本机时区）：time 和 raw 开头的 [时间] 都换了", d["messages"][0]["time"] == taipei_70
+      and d["messages"][0]["raw"].startswith("[%s] 张三: 第70条" % taipei_70), d["messages"][0])
 s, d = http("POST", "/api/history", {"chat": "群A", "offset": 100}, csrf=TOKEN)
 check("history 翻到底 has_more=False", s == 200 and len(d["messages"]) == 20 and d["messages"][0]["text"].startswith("第0条")
       and not d["has_more"], (s, len(d.get("messages", []))))
@@ -1330,6 +1348,8 @@ check("负 offset 400", s == 400, (s, d))
 s, d = http("POST", "/api/export", {"chat": "群A", "format": "txt"}, csrf=TOKEN)
 check("导出 txt 全量", s == 200 and d["count"] == 120 and d["filename"].endswith(".txt") and d["content"].count("\n[2026-12-01") == 120
       and not d["truncated"], (s, d.get("count")))
+check("导出 txt：每行时间按台北，文件名里的日期按台北", "\n[%s] 张三: 第70条" % taipei_70 in d["content"]
+      and d["filename"].endswith("-%s.txt" % _dt.now(wr.TAIPEI).strftime("%Y%m%d")), d["filename"])
 s, d = http("POST", "/api/export", {"keyword": "关键", "format": "md"}, csrf=TOKEN)
 check("导出 md 关键词结果带会话名", s == 200 and d["count"] == 4 and d["content"].startswith("# ") and "群B" in d["content"], (s, d))
 s, d = http("POST", "/api/export", {"chat": "群A", "format": "exe"}, csrf=TOKEN)
@@ -1470,47 +1490,240 @@ check("inbox-star 缺 id、on 不是布尔值 400，没令牌 403", http("POST",
       and http("POST", "/api/inbox-star", {"id": "a@chatroom:2", "on": "yes"}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-star", {"id": "a@chatroom:2", "on": True})[0] == 403, None)
 
-sent.clear()
+# 手动发送：放进这个目的地的发件流（kind=manual，组 manual），发送线程当场发（send_now），返回 {ok, detail, name}
+posted.clear(); fail_post.clear()
 s, d = http("POST", "/api/inbox-send", {"id": "a@chatroom:2", "dest": BOT}, csrf=TOKEN)
-body = json.loads(sent[-1]["body"]) if sent else {}
-check("inbox-send 成功：投给这一个目的地，返回 ok、detail、name", s == 200 and d == {"ok": True, "detail": "HTTP 200", "name": "bot"}
-      and len(sent) == 1 and sent[0]["url"] == "https://b.example/h", (s, d, sent))
-check("inbox-send 带的是这条记录和它的会话（不带控制台取文件的地址）", body.get("messages", [{}])[0].get("id") == "a@chatroom:2"
-      and body["session"] == {"chat": "群A", "username": "a@chatroom"} and body["messages"][0]["media"] == {"kind": "image", "available": True}, body)
+body = json.loads(posted[-1]["body"]) if posted else {}
+check("inbox-send 成功：当场推给这一个目的地，返回 ok、detail、name", s == 200 and d == {"ok": True, "detail": "已发出 1 条", "name": "bot"}
+      and len(posted) == 1 and posted[0]["url"] == "https://b.example/h", (s, d, posted))
+check("inbox-send 推的是信封：kind=manual、组 manual、本机来源，记录不带控制台取文件的地址", body.get("kind") == "manual"
+      and body.get("group", {}).get("id") == "manual" and body.get("source_id") == app.source.source_id == "wechat-local"
+      and [r["id"] for r in body.get("records", [])] == ["a@chatroom:2"] and body["records"][0]["media"] == {"kind": "image", "available": True}, body)
 s, d = http("GET", "/api/inbox?view=all")
 sent_to = {x["id"]: x["deliveries"] for x in d["items"]}["a@chatroom:2"]
-check("inbox-send 成功的结果记进这条的投递（「全部」里看得到）", len(sent_to) == 1 and sent_to[0]["id"] == BOT and sent_to[0]["ok"] and sent_to[0]["detail"] == "HTTP 200"
-      and sent_to[0]["name"] == "bot", sent_to)
-in_group = lambda: {x["id"]: x["deliveries"] for x in http("GET", "/api/inbox?view=all&group=" + GID)[1]["items"]}["a@chatroom:2"]
-check("inbox-send 的结果在这条所在的组视图里也看得到", [(x["id"], x["ok"], x["detail"]) for x in in_group()] == [(BOT, True, "HTTP 200")], in_group())
-real_urlopen_dest = dest.urlopen
-def down(req, timeout=None):
-    raise dest.URLError("refused")
-dest.urlopen = down
+check("inbox-send 成功的结果记进这条的投递（「全部」里看得到，已发）", len(sent_to) == 1 and sent_to[0]["id"] == BOT and sent_to[0]["ok"]
+      and sent_to[0]["state"] == "sent" and sent_to[0]["detail"] == "已发出 1 条" and sent_to[0]["name"] == "bot", sent_to)
+in_group = lambda n=2: {x["id"]: x["deliveries"] for x in http("GET", "/api/inbox?view=all&group=" + GID)[1]["items"]}["a@chatroom:%d" % n]
+check("inbox-send 的结果在这条所在的组视图里也看得到", [(x["id"], x["state"]) for x in in_group()] == [(BOT, "sent")], in_group())
 s, d = http("POST", "/api/inbox-send", {"id": "a@chatroom:2", "dest": BOT}, csrf=TOKEN)
-dest.urlopen = real_urlopen_dest
-check("inbox-send 失败是 200，ok 为 false 并带原因", s == 200 and d["ok"] is False and d["detail"] == "连接失败" and d["name"] == "bot", (s, d))
-sent_to = {x["id"]: x["deliveries"] for x in http("GET", "/api/inbox?view=all")[1]["items"]}["a@chatroom:2"]
-check("inbox-send 失败的结果也记进投递，盖掉上一次的（组视图里也是）", len(sent_to) == 1 and sent_to[0]["ok"] is False and sent_to[0]["detail"] == "连接失败"
-      and [(x["ok"], x["detail"]) for x in in_group()] == [(False, "连接失败")], (sent_to, in_group()))
+check("inbox-send 同一条再发：不重复发，200 {ok: true, detail: 已经发过了}", s == 200 and d == {"ok": True, "detail": "已经发过了", "name": "bot"}
+      and len(posted) == 1, (s, d, len(posted)))
 check("inbox-send 记在组 manual 下", [r[0] for r in sqlite3.connect(app.inbox.path).execute(
       "SELECT DISTINCT group_id FROM deliveries WHERE msg_id = 'a@chatroom:2'")] == ["manual"], None)
+# 连不上：按退避排队（不算请求出错），ok=false 带原因；再点一次当场重发，不等退避
+fail_post.append(dest.URLError("refused"))
+s, d = http("POST", "/api/inbox-send", {"id": "a@chatroom:3", "dest": BOT}, csrf=TOKEN)
+fail_post.clear()
+check("inbox-send 连不上：200，ok 为 false 并带原因（稍后自动重试）", s == 200 and d["ok"] is False and d["detail"].startswith("连接失败") and "重试" in d["detail"]
+      and d["name"] == "bot", (s, d))
+check("……收件箱里这条是排队中", [(x["id"], x["state"]) for x in in_group(3)] == [(BOT, "queued")], in_group(3))
+s, d = http("GET", "/api/outbox")
+check("/api/outbox：每个目的地一个键，排队数、搁置的、最近一次发出（台北时间）", s == 200 and set(d) == {x["id"] for x in app.destinations.public()}
+      and d[BOT]["queued"] == 1 and d[BOT]["parked"] == [] and isinstance(d[BOT]["last_sent"], str) and len(d[BOT]["last_sent"]) == 19, d)
+s, d = http("POST", "/api/inbox-send", {"id": "a@chatroom:3", "dest": BOT}, csrf=TOKEN)
+check("inbox-send 再点一次：当场重发（不等退避），发出、收件箱已发，只发这一批", s == 200 and d == {"ok": True, "detail": "已发出 1 条", "name": "bot"}
+      and len(posted) == 3 and [(x["id"], x["state"]) for x in in_group(3)] == [(BOT, "sent")]
+      and http("GET", "/api/outbox")[1][BOT]["queued"] == 0, (s, d, len(posted), in_group(3)))
+# 对方不收（令牌不对）：搁置；「设置 → 目的地」里重试（收件箱又显示排队中，发送线程发出）或丢弃
+fail_post.append(dest.HTTPError("https://b.example/h", 401, "no", {}, None))
+s4, d4 = http("POST", "/api/inbox-send", {"id": "a@chatroom:4", "dest": BOT}, csrf=TOKEN)
+s5, d5 = http("POST", "/api/inbox-send", {"id": "a@chatroom:5", "dest": BOT}, csrf=TOKEN)
+fail_post.clear()
+check("inbox-send 对方不收：200，ok=false、原因「令牌不对」，收件箱记失败", s4 == 200 and d4 == {"ok": False, "detail": "令牌不对", "name": "bot"}
+      and [(x["id"], x["state"], x["detail"]) for x in in_group(4)] == [(BOT, "failed", "令牌不对")], (s4, d4, in_group(4)))
+s, d = http("GET", "/api/outbox")
+parked = d[BOT]["parked"]
+check("/api/outbox：搁置的批次带 batch_id、条数、原因、建批时间（Unix 秒）", s == 200 and len(parked) == 2 and parked[0]["count"] == 1
+      and parked[0]["reason"] == "令牌不对" and isinstance(parked[0]["created"], (int, float)) and len(parked[0]["batch_id"]) == 64, d)
+P4, P5 = parked[0]["batch_id"], parked[1]["batch_id"]
+check("inbox-send 搁置了的再点：不重发，说清楚在哪里重试", http("POST", "/api/inbox-send", {"id": "a@chatroom:4", "dest": BOT}, csrf=TOKEN)[1]["ok"] is False
+      and len(posted) == 5, len(posted))
+bad_retry = {"没有这个目的地": {"dest": "gone", "batch": P4}, "没有这一批": {"dest": BOT, "batch": "f" * 64}, "缺 batch": {"dest": BOT},
+             "batch 不是字符串": {"dest": BOT, "batch": 5}, "dest 不是字符串": {"dest": None, "batch": P4}}
+for act in ("outbox-retry", "outbox-discard"):
+    got = {k: http("POST", "/api/" + act, v, csrf=TOKEN) for k, v in bad_retry.items()}
+    check(act + "：目的地、批次不对 400", all(x[0] == 400 and x[1].get("error") for x in got.values()), got)
+    check(act + "：没令牌 403", http("POST", "/api/" + act, {"dest": BOT, "batch": P4})[0] == 403, None)
+s, d = http("POST", "/api/outbox-retry", {"dest": BOT, "batch": P4}, csrf=TOKEN)
+check("outbox-retry：搁置的放回发件流，收件箱又显示排队中", s == 200 and d == {"ok": True} and http("GET", "/api/outbox")[1][BOT]["queued"] == 1
+      and [p["batch_id"] for p in http("GET", "/api/outbox")[1][BOT]["parked"]] == [P5]
+      and [(x["id"], x["state"]) for x in in_group(4)] == [(BOT, "queued")], (s, d, in_group(4)))
+check("outbox-retry 同一批再重试：已经不在搁置里了，400", http("POST", "/api/outbox-retry", {"dest": BOT, "batch": P4}, csrf=TOKEN)[0] == 400, None)
+app.sender.step(time.time())
+check("……发送线程下一轮发出去，收件箱已发", http("GET", "/api/outbox")[1][BOT]["queued"] == 0 and len(posted) == 6
+      and [(x["id"], x["state"]) for x in in_group(4)] == [(BOT, "sent")], (len(posted), in_group(4)))
+s, d = http("POST", "/api/outbox-discard", {"dest": BOT, "batch": P5}, csrf=TOKEN)
+check("outbox-discard：丢掉搁置的批次，不再出现；再丢一次 400", s == 200 and d == {"ok": True} and http("GET", "/api/outbox")[1][BOT]["parked"] == []
+      and app.outbox.batch(P5, BOT)["status"] == "discarded" and http("POST", "/api/outbox-discard", {"dest": BOT, "batch": P5}, csrf=TOKEN)[0] == 400, (s, d))
+check("……收件箱里这批记「已丢弃」（不再停在搁置的原因上）", [(x["id"], x["state"], x["detail"]) for x in in_group(5)] == [(BOT, "failed", "已丢弃")], in_group(5))
+check("inbox-send 丢弃了的再点：不重发", http("POST", "/api/inbox-send", {"id": "a@chatroom:5", "dest": BOT}, csrf=TOKEN)[1]["ok"] is False and len(posted) == 6, len(posted))
+s, d = http("POST", "/api/inbox-send", {"id": "a@chatroom:5", "dest": BOT}, csrf=TOKEN)
+check("inbox-send 丢弃过的：说清楚这条不会再发到这个目的地（丢弃 = 不再发到这里，Ruling 11），不提「补发」", s == 200 and d["ok"] is False
+      and "不会再发到这个目的地" in d["detail"] and "补发" not in d["detail"] and len(posted) == 6, (s, d))
 check("inbox-send 消息或目的地不存在 400，缺字段 400，没令牌 403", http("POST", "/api/inbox-send", {"id": "没有这条", "dest": BOT}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-send", {"id": "a@chatroom:2", "dest": "gone"}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-send", {"id": "a@chatroom:2"}, csrf=TOKEN)[0] == 400
-      and http("POST", "/api/inbox-send", {"id": "a@chatroom:2", "dest": BOT})[0] == 403 and len(sent) == 1, len(sent))
+      and http("POST", "/api/inbox-send", {"id": "a@chatroom:6", "dest": BOT})[0] == 403 and len(posted) == 6, len(posted))
+# 发出去 7 天后批次被清理掉了（items 里还记着入过队）：不知道当时是发出还是丢弃，照实说，不再发
+gone_batch = app.outbox.item_batch(BOT, "a@chatroom:2")[1]
+with sqlite3.connect(app.outbox.path) as con:
+    con.execute("DELETE FROM batches WHERE batch_id = ? AND dest_id = ?", (gone_batch, BOT))
+con.close()
+s, d = http("POST", "/api/inbox-send", {"id": "a@chatroom:2", "dest": BOT}, csrf=TOKEN)
+check("inbox-send 批次已经清理掉了：不重发，说「之前已经处理过（发出或丢弃）」，不说「已经发过了」", s == 200 and d["ok"] is False
+      and d["detail"].startswith("之前已经处理过（发出或丢弃") and "不会再发到这个目的地" in d["detail"] and "已经发过了" not in d["detail"] and len(posted) == 6 and app.outbox.item_batch(BOT, "a@chatroom:2") == (True, gone_batch),
+      (s, d, len(posted)))
+# 链接型目的地（只发文章链接），这条没有文章链接：登记过、不用发
+s, d = http("POST", "/api/destination-add", {"name": "链接钩子", "type": "webhook", "url": "https://lk.example/h", "content": "links"}, csrf=TOKEN)
+LK = d.get("id")
+s, d = http("POST", "/api/inbox-send", {"id": "a@chatroom:1", "dest": LK}, csrf=TOKEN)
+s2, d2 = http("POST", "/api/inbox-send", {"id": "a@chatroom:1", "dest": LK}, csrf=TOKEN)
+check("inbox-send 到链接型目的地、这条没有文章链接：200 {ok, 没有文章链接，不用发}，什么都没推；再点一次也一样", s == 200
+      and d == {"ok": True, "detail": "没有文章链接，不用发", "name": "链接钩子"} and d2 == d and len(posted) == 6
+      and app.outbox.item_batch(LK, "a@chatroom:1") == (True, None), (s, d, d2, len(posted)))
+http("POST", "/api/destination-delete", {"id": LK}, csrf=TOKEN)
 real_record = app.inbox.record_delivery
-def full_disk(*a):
+def full_disk(*a, **kw):
     raise sqlite3.OperationalError("database or disk is full")
 app.inbox.record_delivery = full_disk
 before_n = len(app.monitor.activity)
-s, d = http("POST", "/api/inbox-send", {"id": "a@chatroom:2", "dest": BOT}, csrf=TOKEN)
+s, d = http("POST", "/api/inbox-send", {"id": "a@chatroom:6", "dest": BOT}, csrf=TOKEN)
 app.inbox.record_delivery = real_record
-note = app.monitor.activity[-1] if len(app.monitor.activity) > before_n else {}
-check("inbox-send 发出去了但结果记不进收件箱：仍是 200 和真实结果，不让用户重发", s == 200 and d == {"ok": True, "detail": "HTTP 200", "name": "bot"} and len(sent) == 2, (s, d, len(sent)))
-check("……记一条活动，不带聊天内容；收件箱里的投递没变", len(app.monitor.activity) == before_n + 1 and note.get("kind") == "error" and "收件箱" in note.get("detail", "")
-      and "群A" not in json.dumps(note, ensure_ascii=False) and "正文" not in json.dumps(note, ensure_ascii=False)
-      and [(x["ok"], x["detail"]) for x in in_group()] == [(False, "连接失败")], (note, in_group()))
+notes = [a for a in app.monitor.activity[before_n:] if a["kind"] == "error"]
+check("inbox-send 发出去了但结果记不进收件箱：仍是 200 和真实结果，不让用户重发", s == 200 and d == {"ok": True, "detail": "已发出 1 条", "name": "bot"}
+      and len(posted) == 7, (s, d, len(posted)))
+check("……记一条活动，不带聊天内容；收件箱里没有这条的投递", len(notes) == 1 and "收件箱" in notes[0]["detail"]
+      and "群A" not in json.dumps(app.monitor.activity[before_n:], ensure_ascii=False) and "正文" not in json.dumps(app.monitor.activity[before_n:], ensure_ascii=False)
+      and in_group(6) == [], (app.monitor.activity[before_n:], in_group(6)))
+
+# 目的地：加 WeImporter（令牌进钥匙串）、拉取口（令牌只给这一次）；「发测试」走推送、不进发件流
+s, d = http("POST", "/api/destination-add", {"type": "weimporter", "name": "收端", "url": "https://wi.example.org/", "token": "W" * 40}, csrf=TOKEN)
+WIM = d.get("id")
+check("destination-add weimporter：只回 id，地址去掉末尾 /", s == 200 and set(d) == {"id"} and app.destinations.get(WIM)["url"] == "https://wi.example.org", (s, d))
+s, d = http("POST", "/api/destination-add", {"type": "pull", "name": "服务器来拉"}, csrf=TOKEN)
+PULL, PULL_TOKEN = d.get("id"), d.get("token")
+check("destination-add pull：回 id、一次性 token、note；destinations.json 里没有明文", s == 200 and set(d) == {"id", "token", "note"} and len(PULL_TOKEN) >= 43
+      and PULL_TOKEN not in app.destinations.path.read_text(encoding="utf-8") and "token_sha256" not in json.dumps(http("GET", "/api/destinations")[1]), (s, d))
+check("destination-add 类型不对、WeImporter 令牌太短 400", http("POST", "/api/destination-add", {"type": "ftp", "name": "x"}, csrf=TOKEN)[0] == 400
+      and http("POST", "/api/destination-add", {"type": "weimporter", "name": "x", "url": "https://w.example", "token": "short"}, csrf=TOKEN)[0] == 400, None)
+n_batches = sqlite3.connect(app.outbox.path).execute("SELECT COUNT(*) FROM batches").fetchone()[0]
+posted.clear()
+s, d = http("POST", "/api/destination-test", {"id": WIM}, csrf=TOKEN)
+check("destination-test WeImporter：推一个测试批到 /v1/records/batches，ok", s == 200 and d["ok"] is True and posted
+      and posted[-1]["url"] == "https://wi.example.org/v1/records/batches" and posted[-1]["headers"].get("authorization") == "Bearer " + "W" * 40, (s, d, posted))
+s, d = http("POST", "/api/destination-test", {"id": BOT}, csrf=TOKEN)
+check("destination-test webhook：ok，测试批是信封（kind=test）", s == 200 and d["ok"] is True and json.loads(posted[-1]["body"])["kind"] == "test", (s, d))
+fail_post.append(dest.HTTPError("https://b.example/h", 500, "boom", {}, None))
+s, d = http("POST", "/api/destination-test", {"id": BOT}, csrf=TOKEN)
+fail_post.clear()
+check("destination-test 失败：200，ok=false 带原因", s == 200 and d["ok"] is False and "500" in d["detail"], (s, d))
+n_posted = len(posted)
+s, d = http("POST", "/api/destination-test", {"id": PULL}, csrf=TOKEN)
+check("destination-test 拉取口：没有可推的地址，ok=false 说清楚，什么都没发", s == 200 and d["ok"] is False and "拉取" in d["detail"] and len(posted) == n_posted, (s, d))
+check("destination-test 不进发件流；没有这个目的地 400", sqlite3.connect(app.outbox.path).execute("SELECT COUNT(*) FROM batches").fetchone()[0] == n_batches
+      and http("POST", "/api/destination-test", {"id": "gone"}, csrf=TOKEN)[0] == 400, None)
+
+# 拉取口：手动发到拉取口 = 排进发件流等对方来取；设置里开了就起监听口，令牌取得到批次，确认后收件箱记「已被取走」
+s, d = http("POST", "/api/inbox-send", {"id": "a@chatroom:7", "dest": PULL}, csrf=TOKEN)
+check("inbox-send 到拉取口：排进发件流等对方来取，ok，收件箱排队中", s == 200 and d["ok"] is True and "取" in d["detail"] and d["name"] == "服务器来拉"
+      and [(x["id"], x["state"]) for x in in_group(7)] == [(PULL, "queued")] and http("GET", "/api/outbox")[1][PULL]["queued"] == 1, (s, d, in_group(7)))
+s, d = http("GET", "/api/state")
+check("/api/state.feed：默认关着，地址是设置里的", d.get("feed") == {"on": False, "address": "127.0.0.1:8766", "running": False, "error": ""}, d.get("feed"))
+def free_port():
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        return sk.getsockname()[1]
+FEED_PORT = free_port()
+s, d = http("POST", "/api/settings-save", {"feed": {"on": True, "host": "127.0.0.1", "port": FEED_PORT}}, csrf=TOKEN)
+st = http("GET", "/api/state")[1]
+check("settings-save 开拉取口：回完整设置带 feed；state.feed 在运行", s == 200 and d["feed"] == {"on": True, "host": "127.0.0.1", "port": FEED_PORT}
+      and http("GET", "/api/settings")[1]["feed"]["on"] is True
+      and st["feed"] == {"on": True, "address": "127.0.0.1:%d" % FEED_PORT, "running": True, "error": ""} and app.feed is not None, (s, d, st.get("feed")))
+check("settings-save 回应的 feed_state 是保存后拉取口实际的状态（在运行），页面按它说", d.get("feed_state") == st["feed"], (d.get("feed_state"), st.get("feed")))
+def feed_call(method, path, token, body=None):
+    a, b = socket.socketpair()
+    t = threading.Thread(target=app.feed.httpd.RequestHandlerClass, args=(b, ("test", 0), app.feed.httpd)); t.start()
+    data = json.dumps(body).encode() if body is not None else b""
+    a.sendall(("%s %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
+               % (method, path, token, len(data))).encode() + data)
+    t.join(); b.close()
+    raw = b""
+    while chunk := a.recv(65536):
+        raw += chunk
+    a.close()
+    return int(raw.split(b" ", 2)[1]), json.loads(raw.split(b"\r\n\r\n", 1)[1])
+s, d = feed_call("GET", "/v1/feed/next?after=0", PULL_TOKEN)
+check("拉取口：拉取令牌取得到这个目的地的批次（手动发的那条）", s == 200 and [r["id"] for b in d["batches"] for r in b["records"]] == ["a@chatroom:7"]
+      and d["batches"][0]["kind"] == "manual", (s, d))
+check("拉取口：控制台令牌、错令牌一律 401", feed_call("GET", "/v1/feed/next", TOKEN)[0] == 401 and feed_call("GET", "/v1/feed/next", PULL_TOKEN + "x")[0] == 401, None)
+s, d2 = feed_call("POST", "/v1/feed/ack", PULL_TOKEN, {"through_seq": d["next_after"]})
+check("拉取口确认后：收件箱这条记「已被取走」，排队数清零", s == 200 and d2 == {"acked": 1} and [(x["id"], x["state"]) for x in in_group(7)] == [(PULL, "taken")]
+      and http("GET", "/api/outbox")[1][PULL]["queued"] == 0 and http("GET", "/api/outbox")[1][PULL]["last_sent"], (s, d2, in_group(7)))
+check("拉取口不认控制台的接口", feed_call("GET", "/api/state", PULL_TOKEN)[0] == 404, None)
+old_feed, PORT2 = app.feed, free_port()
+s, d = http("POST", "/api/settings-save", {"feed": {"on": True, "host": "127.0.0.1", "port": PORT2}}, csrf=TOKEN)
+check("改了拉取口端口：旧的停掉、按新端口起", s == 200 and old_feed.httpd is None and app.feed is not old_feed and app.feed.httpd is not None
+      and http("GET", "/api/state")[1]["feed"]["address"] == "127.0.0.1:%d" % PORT2, http("GET", "/api/state")[1]["feed"])
+s, d = http("POST", "/api/settings-save", {"feed": {"on": True, "host": "127.0.0.1", "port": PORT}}, csrf=TOKEN)
+check("拉取口端口和控制台一样：400 点名拉取口，原来的照跑", s == 400 and "拉取口" in d["error"] and app.feed.httpd is not None
+      and http("GET", "/api/settings")[1]["feed"]["port"] == PORT2, (s, d))
+s, d = http("POST", "/api/settings-save", {"feed": {"on": True, "host": "8.8.8.8", "port": PORT2}}, csrf=TOKEN)
+check("拉取口地址不是本机 / 私有网段：400 点名拉取口", s == 400 and "拉取口" in d["error"], (s, d))
+busy_feed = socket.socket()
+busy_feed.bind(("127.0.0.1", 0)); busy_feed.listen()
+BUSY = busy_feed.getsockname()[1]
+try:
+    s, d = http("POST", "/api/settings-save", {"feed": {"on": True, "host": "127.0.0.1", "port": BUSY}}, csrf=TOKEN)
+    st = http("GET", "/api/state")[1]
+    last_note = app.monitor.activity[-1]
+    app.retry_feed()  # 每分钟一次的重试（FD5）：端口还被占着
+    app.retry_feed()
+    retried = (app.feed, app.monitor.activity[-1] is last_note, http("GET", "/api/state")[1]["feed"])
+finally:
+    busy_feed.close()
+check("拉取口端口被占：设置照样存下（200），state.feed 没在跑、error 说原因，活动里记一条", s == 200 and d["feed"]["port"] == BUSY
+      and st["feed"]["running"] is False and st["feed"]["on"] is True and "占用" in st["feed"]["error"] and app.feed is None
+      and any(a["kind"] == "error" and "拉取口" in a["detail"] for a in app.monitor.activity), st.get("feed"))
+check("……控制台照常回应", http("GET", "/api/destinations")[0] == 200 and http("GET", "/api/outbox")[0] == 200, None)
+check("……settings-save 回应的 feed_state 说没绑上和原因（页面不再说「拉取口开了」）", d.get("feed_state") == st["feed"] and d["feed_state"]["running"] is False
+      and "占用" in d["feed_state"]["error"], d.get("feed_state"))
+check("拉取口开着但没起来：每分钟再试一次绑定（FEED_RETRY_SEC = 60）；还是起不来：照样没跑、原因照旧，不再重复记活动", web.FEED_RETRY_SEC == 60
+      and retried[0] is None and retried[1] is True and retried[2]["running"] is False and "占用" in retried[2]["error"], retried)
+app.retry_feed()
+st = http("GET", "/api/state")[1]
+check("……端口空出来了：再试一次就起来了，state.feed 在运行、没有错", app.feed is not None and app.feed.port == BUSY
+      and st["feed"] == {"on": True, "address": "127.0.0.1:%d" % BUSY, "running": True, "error": ""}, st.get("feed"))
+check("……关着、或已经在跑的不动（retry_feed 只管开着但没跑的）", (app.retry_feed() or app.feed) is not None and app.feed.port == BUSY, None)
+s, d = http("POST", "/api/settings-save", {"feed": {"on": False, "host": "127.0.0.1", "port": 8766}}, csrf=TOKEN)
+check("关掉拉取口：不在跑、没有错", s == 200 and app.feed is None and http("GET", "/api/state")[1]["feed"] == {"on": False, "address": "127.0.0.1:8766", "running": False, "error": ""}, None)
+
+# 来源列表
+real_keys = pipeline.keys_present
+pipeline.keys_present = lambda: True
+try:
+    s, d = http("GET", "/api/sources")
+finally:
+    pipeline.keys_present = real_keys
+s2, d2 = http("GET", "/api/sources")  # 临时家目录里没有密钥
+check("/api/sources：裸数组，现在只有本机微信；有密钥是就绪，没有是要初始化", s == 200 and d == [{"id": "wechat-local", "name": "本机微信", "state": "ready", "detail": ""}]
+      and s2 == 200 and len(d2) == 1 and d2[0]["state"] == "needs_init" and d2[0]["detail"], (s, d, s2, d2))
+check("/api/sources、/api/outbox 别的 Host 403", http("GET", "/api/sources", host=False)[0] == 403 and http("GET", "/api/outbox", host=False)[0] == 403, None)
+
+# 删目的地：它还没发完的批次丢掉（发送线程不用一批批搁置、提醒），收件箱里这些记成失败「目的地已删除」
+s, d = http("POST", "/api/destination-add", {"name": "临时", "type": "webhook", "url": "https://tmp.example/h", "content": "records"}, csrf=TOKEN)
+TMP = d.get("id")
+fail_post.append(dest.URLError("refused"))
+http("POST", "/api/inbox-send", {"id": "a@chatroom:1", "dest": TMP}, csrf=TOKEN)
+fail_post.clear()
+tmp_batch = app.outbox.item_batch(TMP, "a@chatroom:1")[1]
+s, d = http("POST", "/api/destination-delete", {"id": TMP}, csrf=TOKEN)
+check("destination-delete：没发完的批次丢掉，收件箱记失败「目的地已删除」，发件流状态里没有它", s == 200 and tmp_batch
+      and app.outbox.batch(tmp_batch, TMP)["status"] == "discarded" and TMP not in http("GET", "/api/outbox")[1]
+      and [(x["id"], x["state"], x["detail"]) for x in in_group(1) if x["id"] == TMP] == [(TMP, "failed", "目的地已删除")], (s, d, in_group(1)))
+posted.clear()
+app.sender.step(time.time() + 3600)
+check("……发送线程之后不再发它", posted == [], posted)
+check("destination-delete 没有这个目的地 400", http("POST", "/api/destination-delete", {"id": TMP}, csrf=TOKEN)[0] == 400, None)
 
 s, d = http("GET", "/api/events")
 seq0 = d.get("seq", -1)
@@ -1536,6 +1749,192 @@ check("inbox-read 什么都没指定、ids 不是 id 列表 400，没令牌 403"
 check("inbox-read 空的 ids 不算错（页面没有可标的时照发）", http("POST", "/api/inbox-read", {"ids": []}, csrf=TOKEN)[0] == 200, None)
 for gid in (G2, G3):
     http("POST", "/api/group-delete", {"id": gid}, csrf=TOKEN)
+
+# 提取历史（回填）：backfill-start → 扫描到 ready → confirm → done；任务字典照 Backfill 的 13 个键
+app.settings.save({"retention_days": 0})  # 一直留：起点早于保留期会被夹（见 test_backfill），这里的测试数据是 2026-12 初的，别让结果跟着真实日期变
+cur = json.loads(Path(STATE).read_text())
+K_LINES = ["[2026-12-01 09:01] 张三: 历史一", "[2026-12-01 09:02] 李四: 历史二", "[2026-12-02 10:00] 张三: 历史三"]
+K_DAYS = len({wr.taipei_day(monitor.line_time(x[1:17])) for x in K_LINES})  # 回填一窗是台北的一天，每窗入队一批
+set_state({**cur, "sessions": cur["sessions"] + [{"chat": "群K", "username": "k@chatroom", "is_group": True, "timestamp": 1000}],
+           "history": {**cur["history"], "群K": {"username": "k@chatroom", "messages": K_LINES}}})
+s, d = http("POST", "/api/group-save", {"name": "回填", "chats": ["k@chatroom"], "destinations": [PULL], "archive": False}, csrf=TOKEN)
+GK = d["group"]["id"]
+check("GET /api/backfill：还没有任务是 null", http("GET", "/api/backfill?group=" + GK) == (200, {"job": None}), http("GET", "/api/backfill?group=" + GK))
+check("GET /api/backfill：没有这个组、没给组 400，别的 Host 403", http("GET", "/api/backfill?group=nope")[0] == 400 and http("GET", "/api/backfill")[0] == 400
+      and http("GET", "/api/backfill?group=" + GK, host=False)[0] == 403, None)
+bad_start = {"没有这个组": {"group": "nope", "start": "", "then_run": False}, "日期不对": {"group": GK, "start": "2026-13-01", "then_run": False},
+             "日期格式不对": {"group": GK, "start": "2026/12/01", "then_run": False}, "start 不是字符串": {"group": GK, "start": 0, "then_run": False},
+             "then_run 不是布尔值": {"group": GK, "start": "", "then_run": "yes"}, "缺组": {"start": "", "then_run": False},
+             "起点在未来": {"group": GK, "start": "2999-01-01", "then_run": False}}
+got = {k: http("POST", "/api/backfill-start", v, csrf=TOKEN) for k, v in bad_start.items()}
+check("backfill-start：组、日期、then_run 不对 400", all(x[0] == 400 and x[1].get("error") for x in got.values()), got)
+check("backfill-start / confirm / cancel 没令牌 403", http("POST", "/api/backfill-start", {"group": GK, "start": "", "then_run": False})[0] == 403
+      and http("POST", "/api/backfill-confirm", {"job": 1})[0] == 403 and http("POST", "/api/backfill-cancel", {"job": 1})[0] == 403, None)
+def poll_job(gid, want, limit=10.0):
+    end = time.time() + limit
+    while time.time() < end:
+        job = http("GET", "/api/backfill?group=" + gid)[1]["job"]
+        if job and job["state"] in want:
+            return job
+        time.sleep(0.05)
+    return http("GET", "/api/backfill?group=" + gid)[1]["job"]
+s, d = http("POST", "/api/backfill-start", {"group": GK, "start": "2026-12-01", "then_run": False}, csrf=TOKEN)
+JOB = d.get("job", {}).get("id")
+check("backfill-start：回 {job}，起点是台北那天 0 点", s == 200 and set(d) == {"job"} and d["job"]["group_id"] == GK and d["job"]["state"] in ("scanning", "ready")
+      and d["job"]["start_ts"] == wr.taipei_midnight("2026-12-01") and d["job"]["then_run"] is False, (s, d))
+check("同一个组正在提取历史：再开始 400", http("POST", "/api/backfill-start", {"group": GK, "start": "", "then_run": False}, csrf=TOKEN)[0] == 400, None)
+job = poll_job(GK, ("ready",))
+check("扫描完 ready：任务字典 13 个键，每个会话的条数、合计", job and set(job) == {"id", "group_id", "state", "start_ts", "then_run", "chats", "total", "queued",
+      "zip", "zip_error", "error", "eta_min", "clamped_from"} and job["clamped_from"] is None and job["state"] == "ready" and job["total"] == 3 and [c["count"] for c in job["chats"]] == [3]
+      and job["chats"][0]["name"] == "群K", job)
+got = {k: http("POST", "/api/backfill-confirm", v, csrf=TOKEN) for k, v in {"没有这个任务": {"job": 999999}, "job 不是整数": {"job": "1"},
+       "job 是布尔值": {"job": True}, "缺 job": {}}.items()}
+check("backfill-confirm：任务不对 400", all(x[0] == 400 for x in got.values()), got)
+got = {(a, j): http("POST", "/api/" + a, {"job": j}, csrf=TOKEN) for a in ("backfill-confirm", "backfill-cancel") for j in (10 ** 30, 2 ** 63, web.CURSOR_MAX + 1, -1)}
+check("backfill-confirm / cancel：任务号极大、超过 CURSOR_MAX、负数都是 400（不是 500）", all(x[0] == 400 and x[1].get("error") for x in got.values()),
+      {k: v for k, v in got.items() if v[0] != 400})
+s, d = http("POST", "/api/backfill-confirm", {"job": JOB}, csrf=TOKEN)
+check("backfill-confirm：回 {job}（推送中或已完成）", s == 200 and set(d) == {"job"} and d["job"]["id"] == JOB and d["job"]["state"] in ("running", "done"), (s, d))
+job = poll_job(GK, ("done", "failed"))
+check("推完 done：3 条放进发件流，zip 存好了", job and job["state"] == "done" and job["queued"] == 3 and job["zip"] and Path(job["zip"]).is_file()
+      and Path(job["zip"]).parent == wr.EXPORT_DIR, job)
+check("……进了这个组的收件箱、直接算已读；发件流里排着等拉取口来取", sorted(x["id"] for x in app.inbox.list(GK, "all", None, 50)["items"]) == ["k@chatroom:1", "k@chatroom:2", "k@chatroom:3"]
+      and app.unread()[GK] == 0, app.unread())
+check("……收件箱记排队中，/api/outbox 拉取口排队数是批数（台北的一天一批）", all([(x["id"], x["state"]) for x in i["deliveries"]] == [(PULL, "queued")] for i in app.inbox.list(GK, "all", None, 50)["items"])
+      and http("GET", "/api/outbox")[1][PULL]["queued"] == K_DAYS, (K_DAYS, http("GET", "/api/outbox")[1][PULL]))
+check("backfill-confirm 已经结束的任务 400；backfill-cancel 已经结束的原样给回", http("POST", "/api/backfill-confirm", {"job": JOB}, csrf=TOKEN)[0] == 400
+      and http("POST", "/api/backfill-cancel", {"job": JOB}, csrf=TOKEN)[1]["job"]["state"] == "done", None)
+s, d = http("POST", "/api/backfill-start", {"group": GK, "start": "", "then_run": False}, csrf=TOKEN)
+s2, d2 = http("POST", "/api/backfill-cancel", {"job": d["job"]["id"]}, csrf=TOKEN)
+check("backfill-start 空起点 = 全部（start_ts null）；backfill-cancel 回 {job}，已取消", s == 200 and d["job"]["start_ts"] is None
+      and s2 == 200 and set(d2) == {"job"} and d2["job"]["state"] == "cancelled", (d, d2))
+check("backfill-cancel：任务不对 400", http("POST", "/api/backfill-cancel", {"job": 999999}, csrf=TOKEN)[0] == 400
+      and http("POST", "/api/backfill-cancel", {"job": None}, csrf=TOKEN)[0] == 400, None)
+s, d = http("POST", "/api/backfill-start", {"group": GK, "start": "", "then_run": False}, csrf=TOKEN)
+gone_job = d["job"]["id"]
+s2, d2 = http("POST", "/api/group-delete", {"id": GK}, csrf=TOKEN)
+check("删组：有进行中的提取历史先取消", s2 == 200 and app.outbox.job(gone_job)["state"] == "cancelled" and GK not in [g["id"] for g in app.monitor.groups()],
+      app.outbox.job(gone_job))
+
+# ---------- 目的地挂起、「全部重试」「全部丢弃」、更新令牌、拉取口换令牌 ----------
+s, d = http("POST", "/api/destination-add", {"name": "挂起的", "type": "webhook", "url": "https://hold.example/h", "content": "records"}, csrf=TOKEN)
+HD = d.get("id")
+RG = {"id": "gR", "name": "R 组"}
+rrec = lambda n: mrec(n, 30000 + n, chat=("r@chatroom", "群R"))
+app.inbox.add("gR", [rrec(n) for n in range(31, 37)], read=True)
+enq = lambda *ns: [app.outbox.enqueue(app.destinations.get(HD), RG, [rrec(n)], "live", app.source.source_id, time.time())[0] for n in ns]
+in_r = lambda n: [(x["id"], x["state"], x["detail"]) for x in {m["id"]: m["deliveries"] for m in app.inbox.list("gR", "all", None, 50)["items"]}["r@chatroom:%d" % n]
+                  if x["id"] == HD]
+HB = enq(31, 32, 33)
+posted.clear()
+fail_post.append(dest.HTTPError("https://hold.example/h", 401, "no", {}, None))
+app.sender.step(time.time())
+fail_post.clear()
+st_hd = http("GET", "/api/outbox")[1].get(HD, {})
+check("/api/outbox：目的地级的错（令牌不对）挂起整个目的地——hold 带原因（含怎么办）、永久；只搁置这一批，后面两批留在队里",
+      (st_hd.get("hold") or {}).get("permanent") is True and "令牌不对" in st_hd["hold"]["reason"] and "更新令牌" in st_hd["hold"]["reason"]
+      and [p["batch_id"] for p in st_hd["parked"]] == HB[:1] and st_hd["queued"] == 2 and len(posted) == 1, st_hd)
+bad_all = {"没有这个目的地": {"dest": "gone"}, "缺 dest": {}, "dest 不是字符串": {"dest": 5}, "dest 太长": {"dest": "x" * 200}}
+for act in ("outbox-retry-all", "outbox-discard-all"):
+    got = {k: http("POST", "/api/" + act, v, csrf=TOKEN) for k, v in bad_all.items()}
+    check(act + "：目的地不对 400", all(x[0] == 400 and x[1].get("error") for x in got.values()), got)
+    check(act + "：没令牌、Origin 不对 403", http("POST", "/api/" + act, {"dest": HD})[0] == 403
+          and http("POST", "/api/" + act, {"dest": HD}, csrf=TOKEN, origin=False)[0] == 403, None)
+check("……都没动它（还挂着、还搁着）", http("GET", "/api/outbox")[1][HD] == st_hd, http("GET", "/api/outbox")[1][HD])
+s, d = http("POST", "/api/outbox-retry-all", {"dest": HD}, csrf=TOKEN)
+st_hd = http("GET", "/api/outbox")[1][HD]
+check("outbox-retry-all：搁置的全部放回发件流、解除挂起，回 {ok, batches: 放回了几批}；收件箱里放回的那批又是排队中",
+      s == 200 and d == {"ok": True, "batches": 1} and st_hd["hold"] is None and st_hd["parked"] == [] and st_hd["queued"] == 3
+      and in_r(31) == [(HD, "queued", "已排进发件流")], (s, d, st_hd, in_r(31)))
+for _ in range(3):
+    app.sender.step(time.time())
+check("……发送线程接着一批批发出去", http("GET", "/api/outbox")[1][HD]["queued"] == 0 and len(posted) == 4 and in_r(31)[0][1] == "sent", (len(posted), in_r(31)))
+s, d = http("POST", "/api/outbox-retry-all", {"dest": HD}, csrf=TOKEN)
+check("outbox-retry-all 没有搁置的：200，放回 0 批（只把排队的计时清零、解除挂起）", s == 200 and d == {"ok": True, "batches": 0}, (s, d))
+HB2 = enq(34, 35, 36)
+fail_post.append(dest.HTTPError("https://hold.example/h", 401, "no", {}, None))
+app.sender.step(time.time())
+fail_post.clear()
+n_posted = len(posted)
+s, d = http("POST", "/api/outbox-discard-all", {"dest": HD}, csrf=TOKEN)
+st_hd = http("GET", "/api/outbox")[1][HD]
+check("outbox-discard-all：排队的和搁置的全部丢弃、解除挂起，回 {ok, batches: 丢了几批}；收件箱里这些记失败「已丢弃」",
+      s == 200 and d == {"ok": True, "batches": 3} and (st_hd["queued"], st_hd["parked"], st_hd["hold"]) == (0, [], None)
+      and all(in_r(n) == [(HD, "failed", "已丢弃")] for n in (34, 35, 36)) and all(app.outbox.batch(b, HD)["status"] == "discarded" for b in HB2),
+      (s, d, st_hd, [in_r(n) for n in (34, 35, 36)]))
+s, d = http("POST", "/api/inbox-send", {"id": "r@chatroom:35", "dest": HD}, csrf=TOKEN)
+app.sender.step(time.time() + 7200)
+check("……丢弃过的再「发到…」：不发，说清楚不会再发到这个目的地；发送线程也不再发它们", s == 200 and d["ok"] is False
+      and "不会再发到这个目的地" in d["detail"] and len(posted) == n_posted, (s, d, len(posted) - n_posted))
+s, d = http("POST", "/api/outbox-discard-all", {"dest": HD}, csrf=TOKEN)
+check("outbox-discard-all 什么都没有：200，丢了 0 批", s == 200 and d == {"ok": True, "batches": 0}, (s, d))
+
+# 更新令牌：WeImporter、前哨存进钥匙串，webhook 换对方令牌；目的地 id 不变，回应里不带令牌
+kept = []
+real_wi_token, real_kc_token = dest._weimporter_token, dest.gateway.keychain_token
+dest._weimporter_token = lambda key, token=None: kept.append((key, token)) or "W" * 40
+dest.gateway.keychain_token = lambda gw, token=None: kept.append((gw, token)) or "T" * 40
+try:
+    s_q, d_q = http("POST", "/api/destination-add", {"type": "qianshao", "name": "前哨", "url": "https://ingest.example.org", "content": "links", "password": "P" * 40}, csrf=TOKEN)
+    QS = d_q.get("id")
+    kept.clear()
+    s1, d1 = http("POST", "/api/destination-update-token", {"dest": WIM, "token": " " + "N" * 40 + " "}, csrf=TOKEN)
+    s2, d2 = http("POST", "/api/destination-update-token", {"dest": QS, "token": "Q" * 40}, csrf=TOKEN)
+    s3, d3 = http("POST", "/api/destination-update-token", {"dest": HD, "token": "NEWBEARER"}, csrf=TOKEN)
+    bad_tok = {"太短": {"dest": WIM, "token": "short"}, "拉取口不能更新（用换令牌）": {"dest": PULL, "token": "N" * 40},
+               "没有这个目的地": {"dest": "gone", "token": "N" * 40}, "缺令牌": {"dest": WIM}, "令牌不是字符串": {"dest": WIM, "token": 5},
+               "缺 dest": {"token": "N" * 40}, "令牌太长": {"dest": WIM, "token": "N" * 600}}
+    n_kept = len(kept)
+    got = {k: http("POST", "/api/destination-update-token", v, csrf=TOKEN) for k, v in bad_tok.items()}
+finally:
+    dest._weimporter_token, dest.gateway.keychain_token = real_wi_token, real_kc_token
+check("destination-update-token WeImporter：存进钥匙串里这个目的地自己的一项（去掉首尾空白），回 {ok}，不回令牌", s1 == 200 and d1 == {"ok": True}
+      and kept[:1] == [("https://wi.example.org\n" + WIM, "N" * 40)], (s1, d1, kept))
+check("destination-update-token 前哨：存进前哨网关的钥匙串项", s_q == 200 and s2 == 200 and d2 == {"ok": True}
+      and kept[1:2] == [("https://ingest.example.org", "Q" * 40)], (s_q, d_q, s2, d2, kept))
+posted.clear()
+http("POST", "/api/destination-test", {"id": HD}, csrf=TOKEN)
+check("destination-update-token webhook：换对方令牌，之后推送带新的 Bearer；id 不变", s3 == 200 and d3 == {"ok": True}
+      and app.destinations.get(HD)["bearer"] == "NEWBEARER" and posted and posted[-1]["headers"].get("authorization") == "Bearer NEWBEARER", (s3, d3, posted[-1:]))
+check("destination-update-token：令牌不对、拉取口、没有这个目的地、缺字段 400，钥匙串没动", all(x[0] == 400 and x[1].get("error") for x in got.values())
+      and len(kept) == n_kept and "换一个令牌" in got["拉取口不能更新（用换令牌）"][1]["error"], got)
+check("destination-update-token / rotate-token：没令牌 403", http("POST", "/api/destination-update-token", {"dest": HD, "token": "x"})[0] == 403
+      and http("POST", "/api/destination-rotate-token", {"dest": PULL})[0] == 403, None)
+s, d = http("POST", "/api/destination-rotate-token", {"dest": PULL}, csrf=TOKEN)
+NEW_PULL = d.get("token", "")
+check("destination-rotate-token 拉取口：回一次性的新令牌和 note；新的认得、旧的立刻不认；destinations.json 里没有明文", s == 200 and set(d) == {"token", "note"}
+      and len(NEW_PULL) >= 43 and "只显示这一次" in d["note"] and (app.destinations.by_token(NEW_PULL) or {}).get("id") == PULL
+      and app.destinations.by_token(PULL_TOKEN) is None and NEW_PULL not in app.destinations.path.read_text(encoding="utf-8"), (s, d))
+got = {k: http("POST", "/api/destination-rotate-token", v, csrf=TOKEN) for k, v in {"不是拉取口": {"dest": HD}, "没有这个目的地": {"dest": "gone"}, "缺 dest": {}}.items()}
+check("destination-rotate-token：不是拉取口、没有这个目的地、缺 dest 400", all(x[0] == 400 and x[1].get("error") for x in got.values()), got)
+for gone in (QS, HD):
+    http("POST", "/api/destination-delete", {"id": gone}, csrf=TOKEN)
+
+# 发送线程的保留期接设置：拉取口没人来取的批次、搁置的批次，过了「保留多久」由发送线程每小时清掉（0 = 一直留）
+old_pull = app.outbox.enqueue(app.destinations.get(PULL), RG, [rrec(40)], "live", app.source.source_id, time.time() - 40 * 86400)[0]
+app.settings.save({"retention_days": 0})
+app.sender.maintain(time.time())
+kept_forever = app.outbox.batch(old_pull, PULL) is not None
+app.settings.save({"retention_days": 30})
+app.sender.maintain(time.time())
+check("发送线程按设置里的保留期清发件流：一直留（0）不删；30 天时删掉 40 天前没人来取的拉取口批次", kept_forever and app.outbox.batch(old_pull, PULL) is None,
+      (kept_forever, app.outbox.batch(old_pull, PULL)))
+app.settings.save({"retention_days": 0})
+
+# 存 JSONL：同一个组的监控和提取历史用同一个 Archive（同一把锁），同一天的文件不会两边同时写
+ga = {"id": "ga", "name": "存档组"}
+check("archive_for：同一个组每次给同一个 Archive，监控和提取历史共用", app.monitor.archive_for(ga) is app.monitor.archive_for(ga) is app.backfill.archive_for(ga)
+      and app.monitor.archive_for(ga).root == Path(app.settings.archive_dir()) / "存档组", app.monitor.archive_for(ga).root)
+check("……别的组是别的 Archive", app.monitor.archive_for({"id": "gb", "name": "别的组"}) is not app.monitor.archive_for(ga), None)
+
+# 组页「暂停」是用户的暂停（提取历史做完不再开回来，见 test_backfill）；「开始」不算
+s, d = http("POST", "/api/group-save", {"name": "暂停看看", "chats": ["a@chatroom"]}, csrf=TOKEN)
+GP = d["group"]["id"]
+http("POST", "/api/group-run", {"id": GP, "running": True}, csrf=TOKEN)
+before_pause = app.monitor.paused_at(GP)
+http("POST", "/api/group-run", {"id": GP, "running": False}, csrf=TOKEN)
+check("group-run 暂停算用户暂停（记下时间），开始不记", before_pause is None and isinstance(app.monitor.paused_at(GP), float), (before_pause, app.monitor.paused_at(GP)))
+http("POST", "/api/group-delete", {"id": GP}, csrf=TOKEN)
 
 # 控制台启动时清一次过期消息（线程没起来也要清）；清理出意外不让控制台起不来
 def cfg_in(folder):  # 设置里的位置指到临时目录
@@ -1594,6 +1993,69 @@ try:
 finally:
     monitor.Monitor.resume, monitor.Monitor.cleanup = real_resume, real_cleanup
 check("端口绑上之后 resume 和启动清理各跑一次", calls == {"resume": 1, "cleanup": 1}, calls)
+# 拉取口开着、但启动时地址还没起来（Tailscale、局域网晚到）：控制台每 FEED_RETRY_SEC 秒再试一次，起来了就不再试
+busy_sock = socket.socket()
+busy_sock.bind(("127.0.0.1", 0)); busy_sock.listen()
+late_dir = tmpdir()
+cfg_in(late_dir)
+late_cfg = json.loads((late_dir / "settings.json").read_text())
+(late_dir / "settings.json").write_text(json.dumps({**late_cfg, "feed": {"on": True, "host": "127.0.0.1", "port": busy_sock.getsockname()[1]}}))
+real_retry_sec, web.FEED_RETRY_SEC = web.FEED_RETRY_SEC, 0.1
+try:
+    srv7, app7 = web.make_server(late_dir / "config.json", 0)
+    srv7.server_close()
+    first = (app7.feed, app7.feed_error)
+    busy_sock.close()
+    late_up = False
+    for _ in range(60):
+        if app7.feed is not None:
+            late_up = True
+            break
+        time.sleep(0.05)
+finally:
+    web.FEED_RETRY_SEC = real_retry_sec
+    busy_sock.close()
+check("启动时拉取口起不来（端口被占）：控制台照常起来、说原因；端口空出来后，重试线程自己把它起来", first[0] is None and "占用" in first[1]
+      and late_up and app7.feed_state()["running"] is True and app7.feed_state()["error"] == "", (first, app7.feed_state()))
+app7.monitor.request_stop(remember=False)
+app7.close()
+check("……控制台退出时（close）重试线程停下、拉取口放开端口", not app7.feed_thread.is_alive() and app7.feed is None, (app7.feed_thread.is_alive(), app7.feed))
+# 发件流打不开（outbox.db 坏了）：控制台照常起来，活动里说原因；发送线程、拉取口不起；提取历史、发件流操作、手动发送回 400 说原因；
+# 监控照「发件流写不进去」处理（进收件箱、存 JSON 照做，有目的地的组游标不动，下一轮重来）
+bad_dir = tmpdir()
+cfg_bad = cfg_in(bad_dir)
+bad_dir.joinpath("outbox.db").write_bytes(b"this is not a sqlite database" * 100)
+srv6, app6 = web.make_server(cfg_bad, 0)
+check("发件流打不开：控制台照常起来，原因记在 outbox_error 和活动里，发送线程没起", "发件流" in app6.outbox_error
+      and any(a["kind"] == "error" and "发件流" in a["detail"] for a in app6.monitor.activity) and app6.sender._thread is None, (app6.outbox_error, app6.monitor.activity))
+check("……监控拿到的发件流一写就抛 sqlite3.Error（游标不动、下一轮重来）", app6.monitor.outbox is app6.outbox
+      and _raises(lambda: app6.outbox.enqueue({"id": "d"}, {"id": "g"}, [], "live", "s", 0), sqlite3.Error), None)
+app6.inbox.add("g", [mrec(1, int(time.time()))])
+D6 = app6.destinations.add({"name": "钩子", "type": "webhook", "url": "https://h.example/x", "content": "records"})["id"]
+check("……提取历史、发件流操作、手动发送都说发件流打不开（400）", all(_raises(lambda a=a, d=d: app6.action(a, d), ValueError, "发件流")
+      for a, d in [("backfill-start", {"group": "x", "start": "", "then_run": False}), ("backfill-confirm", {"job": 1}), ("backfill-cancel", {"job": 1}),
+                   ("outbox-retry", {"dest": D6, "batch": "y"}), ("outbox-discard", {"dest": D6, "batch": "y"}),
+                   ("outbox-retry-all", {"dest": D6}), ("outbox-discard-all", {"dest": D6}),
+                   ("inbox-send", {"id": "a@chatroom:1", "dest": D6})]), None)
+saved_http = Handler, server, PORT
+Handler, server, PORT = srv6.RequestHandlerClass, srv6, srv6.server_port
+try:
+    s_o, d_o = http("GET", "/api/outbox")
+    s_b, d_b = http("GET", "/api/backfill?group=x")
+    s_st, d_st = http("GET", "/api/state")
+    app6.action("settings-save", {"feed": {"on": True, "host": "127.0.0.1", "port": free_port()}})
+    s_f, d_f = http("GET", "/api/state")
+    s_g, d_g = http("POST", "/api/group-save", {"name": "照样能建", "chats": ["a@chatroom"]}, csrf=d_st.get("csrf"))
+    s_gd, _ = http("POST", "/api/group-delete", {"id": d_g.get("group", {}).get("id", "")}, csrf=d_st.get("csrf"))
+    s_dd, _ = http("POST", "/api/destination-delete", {"id": D6}, csrf=d_st.get("csrf"))
+finally:
+    Handler, server, PORT = saved_http
+    srv6.server_close()
+check("……/api/outbox、/api/backfill 回 500 说原因；/api/state 带 outbox_error", s_o == 500 and "发件流" in d_o["error"] and s_b == 500 and "发件流" in d_b["error"]
+      and s_st == 200 and d_st.get("outbox_error") == app6.outbox_error, (s_o, d_o, s_b, d_b, d_st.get("outbox_error")))
+check("……开拉取口：设置照存，拉取口不起，feed.error 说发件流打不开", d_f["feed"]["on"] is True and d_f["feed"]["running"] is False
+      and "发件流" in d_f["feed"]["error"] and app6.feed is None, d_f.get("feed"))
+check("……建组、删组、删目的地照常", s_g == 200 and s_gd == 200 and s_dd == 200, (s_g, s_gd, s_dd))
 # 启动清理做完记下清理时间：线程第一次醒来（5 秒后）不用再清一遍，两遍同时删同一批文件
 run_dir = tmpdir()
 cfg_run = cfg_in(run_dir)
@@ -1622,6 +2084,29 @@ s, d = http("POST", "/api/history", {"chat": "群H", "at": AT(10, 0)}, csrf=TOKE
 check("history at：这一分钟一条都没有，focus 是 null", s == 200 and "focus" in d and d["focus"] is None, d)
 s, d = http("POST", "/api/history", {"chat": "群H"}, csrf=TOKEN)
 check("history 不带 at 就没有 focus", s == 200 and "focus" not in d, d)
+# 起止日期是台北的日子：传给上游的 --start-time / --end-time 要换成本机时间（起 = 那天台北 0 点，止 = 那天台北 23:59:59）
+local_of = lambda ts: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+D_FROM, D_TO = local_of(wr.taipei_midnight("2026-12-01")), local_of(wr.taipei_midnight("2026-12-05") + 86399)
+def last_flags():
+    a = json.loads(Path(STATE + ".argv").read_text().splitlines()[-1])
+    return {f: a[a.index(f) + 1] for f in ("--start-time", "--end-time") if f in a}
+s, d = http("POST", "/api/history", {"chat": "群H", "start": "2026-12-01", "end": "2026-12-05"}, csrf=TOKEN)
+check("查询历史的起止日期按台北：换成本机的 --start-time / --end-time（起 = 台北 0 点，止 = 台北 23:59:59）", s == 200
+      and last_flags() == {"--start-time": D_FROM, "--end-time": D_TO}, (s, last_flags(), D_FROM, D_TO))
+s, d = http("POST", "/api/history", {"chat": "群H", "start": "2026-12-01", "end": "2026-12-05", "at": AT(9, 10, 30)}, csrf=TOKEN)
+check("……带 at：起点照样按台北换，终点是 at 那一秒", s == 200 and last_flags() == {"--start-time": D_FROM, "--end-time": local_of(AT(9, 10, 30))}, last_flags())
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&start=2026-12-01&end=2026-12-05")
+check("/api/messages 的起止日期也按台北换", s == 200 and last_flags() == {"--start-time": D_FROM, "--end-time": D_TO}, (s, last_flags()))
+s, d = http("POST", "/api/export", {"chat": "群H", "format": "md", "start": "2026-12-01", "end": "2026-12-05"}, csrf=TOKEN)
+check("导出 txt / md 的起止日期也按台北换；文件里写的还是台北的日子", s == 200 and last_flags() == {"--start-time": D_FROM, "--end-time": D_TO}
+      and "2026-12-01 至 2026-12-05" in d["content"] and D_FROM not in d["content"], (s, last_flags(), d.get("content", "")[:120]))
+s, d = http("POST", "/api/export", {"chat": "群H", "format": "json", "end": "2026-12-05"}, csrf=TOKEN)
+meta = json.loads(zipfile.ZipFile(d["saved"]).read("messages.json")) if s == 200 else {}
+check("导出 JSON 的起止日期也按台北换；zip 里记的查询条件是台北的日子", s == 200 and last_flags() == {"--end-time": D_TO}
+      and meta.get("query", {}).get("end") == "2026-12-05", (s, last_flags(), {k: v for k, v in meta.items() if k != "messages"}))
+bad_days = {"月份不对": {"start": "2026-13-01"}, "格式不对": {"end": "2026/12/05"}, "带时刻": {"start": "2026-12-01 08:00:00"}, "不是字符串": {"end": 20261205}}
+got = {k: http("POST", "/api/history", {"chat": "群H", **v}, csrf=TOKEN) for k, v in bad_days.items()}
+check("查询历史的日期不对 400（不是真日子、格式不对、带时刻、不是字符串）", all(x[0] == 400 and x[1].get("error") for x in got.values()), got)
 check("history at 不合理 400（不是整数、布尔值、负数、超出合理范围）", all(http("POST", "/api/history", {"chat": "群H", "at": v}, csrf=TOKEN)[0] == 400
       for v in ("2026-12-01", 1.5, True, -1, 10 ** 12)), None)
 
@@ -1631,7 +2116,7 @@ del web.ASSETS["/js/nope.js"]
 check("登记了但文件不在的静态资源：404 JSON，不是异常", s == 404 and d == {"error": "页面不存在。"}, (s, d))
 check("inbox.js、group-editor.js 登记了（text/javascript）", web.ASSETS.get("/js/inbox.js") == ("js/inbox.js", "text/javascript")
       and web.ASSETS.get("/js/group-editor.js") == ("js/group-editor.js", "text/javascript"), None)
-for asset in ("/", "/app.js", "/style.css", "/icon.svg", "/js/core.js", "/js/sessions.js", "/js/history.js", "/js/channels.js", "/js/destinations.js", "/js/inbox.js", "/js/group-editor.js", "/js/settings.js"):
+for asset in ("/", "/app.js", "/style.css", "/icon.svg", "/js/core.js", "/js/sessions.js", "/js/history.js", "/js/channels.js", "/js/destinations.js", "/js/inbox.js", "/js/group-editor.js", "/js/settings.js", "/js/backfill.js"):
     a, b = socket.socketpair()
     t = threading.Thread(target=Handler, args=(b, ("test", 0), server)); t.start()
     a.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" % (asset, PORT)).encode())
