@@ -1,9 +1,9 @@
 """监控引擎单测：同一分钟里先后到的消息不丢、两次查询之间来很多条不丢、清理只动控制台标记过的组文件夹、
 设置文件坏了不删文件、两次清理不重叠、改了组下一轮就对齐新会话、存 JSONL 的权限；
 接发件流：每个目的地入队一次、入队后游标才前进、发件流写不进去游标不动、目的地坏了不挡监控；组的 source_id、seed_marks、
-cursor_ts、alert。
+cursor_ts、alert；每日核查（迟到的消息补进收件箱、存档、发件流，什么时候做、做过记住，见最后一段，在美西时区跑）。
 
-用自己的假 wechat-cli（写在临时目录里）：history 认 --start-time 到秒、--limit / --offset 按上游口径（从最新一条往前数）。
+用自己的假 wechat-cli（写在临时目录里）：history 认 --start-time 到秒、--end-time（终点含这一秒）、--limit / --offset 按上游口径（从最新一条往前数）。
 只用临时目录，不碰真的「下载」；HOME、XDG_CONFIG_HOME 指临时目录（组的 source_id 默认读 ~/.wechat-cli/config.json）。
 
 用法：.venv/bin/python tests/test_monitor.py
@@ -57,8 +57,12 @@ elif args[0] == "history":
     if pos[0] not in state["history"]:  # 监控按 username 问上游，不按会话名（重名、名字互相包含时会问错会话）
         sys.stderr.write("找不到聊天对象: %s\\n" % pos[0])
         sys.exit(1)
+    if "--end-time" in opts and pos[0] in state.get("fail_end", []):  # 只让核查（带终点）读这个会话时出错，增量照常
+        sys.stderr.write("数据库读不了\\n")
+        sys.exit(1)
     start = stamp(opts["--start-time"]) if "--start-time" in opts else 0
-    rows = [r for r in state["history"][pos[0]] if r["timestamp"] >= start]
+    end = stamp(opts["--end-time"]) if "--end-time" in opts else float("inf")  # 和上游一样：终点含这一秒
+    rows = [r for r in state["history"][pos[0]] if start <= r["timestamp"] <= end]
     limit, offset = int(opts.get("--limit", "50")), int(opts.get("--offset", "0"))
     page = sorted(rows, key=lambda r: r["timestamp"], reverse=True)[offset:offset + limit]
     if len(page) > state.get("slow_over", len(page)):  # 一次给太多条就慢（积压很久、每条都要查媒体）
@@ -74,7 +78,7 @@ ARGV = Path(str(STATE) + ".argv")
 NAMES = {"a@chatroom": "群A", "b@chatroom": "群B", "c@chatroom": "群C", "d@chatroom": "群D", "e@chatroom": "群E"}
 HIST = {u: [] for u in NAMES}
 SESSION = {}  # 会话列表里的时间戳；没写就取最后一条消息的
-SLOW = {}  # {"slow_over": N}：history 一次给超过 N 条时假 wechat-cli 要 5 秒
+SLOW = {}  # {"slow_over": N}：history 一次给超过 N 条时假 wechat-cli 要 5 秒；{"fail_end": [会话]}：核查读这些会话时出错
 
 def at(h, m, s):
     return datetime(2026, 12, 13, h, m, s)
@@ -582,5 +586,188 @@ mo.settings = QuietAll()
 mo.alert("免打扰时", ("park", "q3"))
 mo.settings = None
 check("……免打扰时段照旧标 quiet", oin.events_after(s0)["events"][-1]["quiet"] is True, oin.events_after(s0)["events"][-1])
+
+# ---------- 每日核查：每个台北日子把最近 3 天里增量漏掉的补上（Mac 离线后同步回来的消息带着原来的发送时间，早于游标） ----------
+# 整段在美西跑：台北 04:00 是美西前一天的中午，按本机时区判断藏不住
+saved_tz = os.environ.get("TZ")
+os.environ["TZ"] = "America/Los_Angeles"; time.tzset()
+check("核查这段在美西时区跑", time.localtime(1797091200).tm_hour == 8 and time.localtime(1797091200).tm_mday == 12, time.localtime(1797091200))
+T = lambda text: int(datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=wr.TAIPEI).timestamp())  # 台北时间 → Unix 秒
+local = lambda ts: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))  # 传给上游的时间（本机时区）
+NAMES.update({"r@chatroom": "群R", "s@chatroom": "群S", "q@chatroom": "群Q"})
+HIST.update({u: [] for u in ("r@chatroom", "s@chatroom", "q@chatroom")})
+CH_URL = "https://channels.weixin.qq.com/finder/share?id=late"
+
+def put(chat, when, text, links=(), live=True):
+    """会话里多一条，发送时间是 when（Unix 秒）。live：会话列表的时间跟着挪（新到的）；False：迟到的，会话时间不动。"""
+    HIST[chat].append({**msg(chat, len(HIST[chat]) + 1, datetime.fromtimestamp(when), text), "links": list(links)})
+    if live:
+        SESSION[chat] = max(SESSION.get(chat, 0), when)
+    feed()
+
+class LogOutbox(Outbox):
+    """真的发件流；记下每次 enqueue：(目的地, 记录 id, kind)。"""
+    def __init__(self, path):
+        super().__init__(path)
+        self.calls = []
+    def enqueue(self, dest, group, records, kind, source_id, now):
+        self.calls.append((dest["id"], [r["id"] for r in records], kind))
+        return super().enqueue(dest, group, records, kind, source_id, now)
+
+class Jobs:
+    """视频号下载队列的替身：记下排进来的链接。"""
+    def __init__(self):
+        self.urls = []
+    def add(self, text):
+        self.urls += text.splitlines()
+        return len(text.splitlines())
+
+renv, RARCH = tmpdir(), tmpdir() / "存档"
+rbox, rin, rjobs, rdests = LogOutbox(renv / "outbox.db"), wechat_inbox.Inbox(renv / "inbox.db"), Jobs(), Dests("r1", "r2")
+rmon = lambda: monitor.Monitor(str(STUB), rdests, renv / "monitor-state.json", archive_for=lambda g: wr.Archive(wr.group_dir(g, RARCH), lambda: str(STUB)),
+                               channels=rjobs, inbox=rin, outbox=rbox, source=SRC)
+mr = rmon()
+gr = mr.save_group({"name": "情报R", "chats": ["x@chatroom", "s@chatroom", "r@chatroom"], "destinations": ["r1", "r2"], "exclude": ["广告"],
+                    "notify": True})
+mr.set_running(gr["id"], True)
+mr.request_stop(remember=False)
+if mr.worker:
+    mr.worker.join(5)
+R = lambda n, chat="r@chatroom": f"{chat}:{n}"
+in_box = lambda gid=gr["id"]: {x["id"]: x for x in rin.list(gid, "all", None, 500)["items"]}
+recon_runs = lambda: [r for r in rbox.runs(500) if r["kind"] == "reconcile"]
+argv = lambda: [a for a in map(json.loads, ARGV.read_text(encoding="utf-8").splitlines()) if a[0] == "history"]
+ended = lambda: [a for a in argv() if "--end-time" in a]  # 只有核查带终点（增量不带）
+opt = lambda a, k: a[a.index(k) + 1]
+last_rec = lambda gid=gr["id"]: json.loads((renv / "monitor-state.json").read_text(encoding="utf-8")).get("last_reconcile", {}).get(gid)
+acts = lambda mon=mr, gid=gr["id"]: [a for a in mon.activity if a["group"] == gid]
+msg_events = lambda seq: [(e["text"], e["group_id"]) for e in rin.events_after(seq)["events"] if e["kind"] == "message"]
+items = lambda dest: {r[0] for r in sqlite3.connect(rbox.path).execute("SELECT record_id FROM items WHERE dest_id = ?", (dest,))}
+def due(mon, group, when):
+    fn = getattr(mon, "_reconcile_due", None)
+    return fn(group, when) if fn else "没有 _reconcile_due"
+def reconcile(mon, group, when):
+    fn = getattr(mon, "reconcile", None)
+    return fn(group, when) if fn else "没有 reconcile"
+def jsonl_ids():
+    folder = wr.group_dir({"name": "情报R"}, RARCH)
+    return {f.stem: [json.loads(line)["id"] for line in f.read_text(encoding="utf-8").splitlines()] for f in sorted(folder.glob("*.jsonl"))}
+
+# 开始监控：r 有 12-12 的和开始那一秒的（都在最近 3 天里），s 有开始那一秒的；x 不在会话列表里，一直没有游标
+put("r@chatroom", T("2026-12-12 09:00:00"), "开始前甲")  # r:1
+put("r@chatroom", T("2026-12-13 10:00:00"), "开始前乙")  # r:2
+put("s@chatroom", T("2026-12-13 10:00:00"), "S开始前")  # s:1
+tick(mr, T("2026-12-13 10:00:30"))
+check("第一次巡查（过了台北 04:00、从没核查过）顺带核查：刚开始监控的会话没什么可补，开始前的不当漏掉的",
+      in_box() == {} and recon_runs() == [] and ended() == [] and last_rec() == T("2026-12-13 10:00:30"), (list(in_box()), recon_runs(), last_rec()))
+check("……活动：核查：没有漏掉的", [a["detail"] for a in acts()][-1:] == ["核查：没有漏掉的"], acts()[-2:])
+put("r@chatroom", T("2026-12-13 10:45:00"), "直播一")  # r:3
+put("r@chatroom", T("2026-12-13 11:00:00"), "直播二")  # r:4
+put("s@chatroom", T("2026-12-13 11:00:00"), "S直播")  # s:2
+tick(mr, T("2026-12-13 11:00:30"))
+check("增量照常收", set(in_box()) == {R(3), R(4), R(2, "s@chatroom")}, list(in_box()))
+put("r@chatroom", T("2026-12-13 10:30:00"), "迟到的", links=[{"kind": "channels", "url": CH_URL}], live=False)  # r:5
+put("r@chatroom", T("2026-12-13 10:40:00"), "广告迟到", live=False)  # r:6
+put("r@chatroom", T("2026-12-13 12:00:00"), "直播三")  # r:7
+tick(mr, T("2026-12-13 12:00:30"))
+check("迟到的（发送时间早于游标）增量不收", R(7) in in_box() and R(5) not in in_box(), list(in_box()))
+tick(mr, T("2026-12-13 23:00:00"))
+tick(mr, T("2026-12-14 03:59:59"))
+check("同一台北日子不再核查；第二天台北 04:00 之前也不核查", R(5) not in in_box() and recon_runs() == [] and ended() == [], (recon_runs(), ended()))
+
+# 台北 04:00 之后的第一次巡查：核查。s 读不出来（只核查时），x 没有游标
+SLOW["fail_end"] = ["s@chatroom"]; feed()
+s0, n_end = rin.events_after(None)["seq"], len(ended())
+rbox.calls.clear()
+tick(mr, T("2026-12-14 04:00:00"))
+box_now = in_box()
+check("台北 04:00 之后第一次巡查就核查：迟到的进收件箱、未读", R(5) in box_now and box_now[R(5)]["read"] is False, list(box_now))
+check("……开始监控前的（12-12 那条、开始那一秒那条）不当漏掉的补", R(1) not in box_now and R(2) not in box_now, list(box_now))
+check("……被组过滤掉的不补", R(6) not in box_now and all(R(6) not in ids for _, ids, _ in rbox.calls), rbox.calls)
+check("……只给漏掉的入队（收件箱里已有的不重复处理），每个目的地一次，kind=live",
+      rbox.calls == [("r1", [R(5)], "live"), ("r2", [R(5)], "live")], rbox.calls)
+check("……收件箱：每个目的地记 state=queued", R(5) in box_now and sorted((d["id"], d["state"]) for d in box_now[R(5)]["deliveries"])
+      == [("r1", "queued"), ("r2", "queued")], box_now.get(R(5)))
+days = jsonl_ids()
+check("……存 JSON：迟到的按台北的日子写进去（设备在美西），已经存过的不重复写", sorted(days.get("2026-12-13", []))
+      == sorted([R(3), R(4), R(2, "s@chatroom"), R(7), R(5)]) and list(days) == ["2026-12-13"], days)
+check("……视频号分享链接排进下载", rjobs.urls == [CH_URL], rjobs.urls)
+check("……组开了提醒：只发一条汇总事件，不逐条提醒", msg_events(s0) == [("情报R · 核查补收到 1 条漏掉的消息", gr["id"])], rin.events_after(s0)["events"])
+asked = ended()[n_end:]
+r_call = [a for a in asked if a[1] == "r@chatroom"]
+check("……范围：[开始监控那一秒之后（比 3 天前的 0 点晚）, 游标)，传给上游按本机时区", len(r_call) == 1
+      and (opt(r_call[0], "--start-time"), opt(r_call[0], "--end-time")) == (local(T("2026-12-13 10:00:01")), local(T("2026-12-13 11:59:59"))), asked)
+check("……没有游标的会话跳过：一次都没问上游", not any(a[1] == "x@chatroom" for a in argv()), [a[1] for a in argv()])
+runs = {r["chat"]: r for r in recon_runs()}
+check("……运行记录：每个会话一条 reconcile（来源、补上的条数），读不出来的带错误", set(runs) == {"群R", "群S"}
+      and (runs["群R"]["count"], runs["群R"]["error"], runs["群R"]["source_id"]) == (1, "", "wechat-test")
+      and "数据库读不了" in runs["群S"]["error"], recon_runs())
+check("……某个会话读不出来：活动里记这个会话的错，别的照做", any(a["chat"] == "群S" and a["kind"] == "error" and "核查" in a["detail"]
+      and "数据库读不了" in a["detail"] for a in acts()) and R(5) in box_now, acts()[-4:])
+check("……活动：每组一行「核查：补上 N 条漏掉的消息」", [a["detail"] for a in acts() if a["detail"].startswith("核查：补上")] == ["核查：补上 1 条漏掉的消息"],
+      [a["detail"] for a in acts()])
+check("……这次仍算做过：记下核查时间（落盘）", last_rec() == T("2026-12-14 04:00:00"), last_rec())
+n_runs = len(recon_runs())
+tick(mr, T("2026-12-14 10:00:00"))
+check("同一台北日子不做第二次", len(recon_runs()) == n_runs and len(ended()) == n_end + len(asked), (len(recon_runs()), n_runs))
+
+# 后来加的目的地：不会因为核查收到过去 3 天的旧消息，只收之后漏掉的；组没开提醒：补到了也不发事件
+SLOW.pop("fail_end"); feed()
+rdests.rows["r3"] = {"id": "r3", "name": "目的地r3", "type": "webhook", "content": "records"}
+gr = mr.save_group({**gr, "destinations": ["r1", "r2", "r3"], "notify": False})
+put("r@chatroom", T("2026-12-14 11:00:00"), "直播四")  # r:8
+tick(mr, T("2026-12-14 11:00:30"))
+put("r@chatroom", T("2026-12-14 10:00:00"), "又迟到", live=False)  # r:9
+s1 = rin.events_after(None)["seq"]
+rbox.calls.clear()
+tick(mr, T("2026-12-15 04:00:00"))
+check("后来加的目的地只收到加之后的（增量的、核查补的），不补推过去 3 天的旧消息", items("r3") == {R(8), R(9)}
+      and rbox.calls == [("r1", [R(9)], "live"), ("r2", [R(9)], "live"), ("r3", [R(9)], "live")], (items("r3"), rbox.calls))
+check("组没开提醒：补到了也不发事件", msg_events(s1) == [] and R(9) in in_box(), rin.events_after(s1)["events"])
+gr = mr.save_group({**gr, "notify": True})
+s2, n_end = rin.events_after(None)["seq"], len(ended())
+tick(mr, T("2026-12-16 04:00:00"))
+check("补到 0 条：不发事件，活动：核查：没有漏掉的", msg_events(s2) == [] and [a["detail"] for a in acts()][-1:] == ["核查：没有漏掉的"],
+      (rin.events_after(s2)["events"], acts()[-2:]))
+r_call = [a for a in ended()[n_end:] if a[1] == "r@chatroom"]
+check("……范围起点是台北「今天」往前 2 天的 0 点（开始监控更早的会话）；游标早于起点的会话（s）不问", len(r_call) == 1
+      and opt(r_call[0], "--start-time") == local(T("2026-12-14 00:00:00")) and not any(a[1] == "s@chatroom" for a in ended()[n_end:]), ended()[n_end:])
+
+# 控制台重启：上次核查的时间读回来；刚起来时离上次核查超过 24 小时的，台北 04:00 之前也做
+check("同一个进程里、台北 04:00 之前：离上次核查超过 24 小时也不做", due(mr, gr, T("2026-12-18 02:00:00")) is False, due(mr, gr, T("2026-12-18 02:00:00")))
+mb = rmon()
+check("重启后上次核查的时间读得回来：同一台北日子不再做", due(mb, gr, T("2026-12-16 10:00:00")) is False, due(mb, gr, T("2026-12-16 10:00:00")))
+check("控制台刚起来、离上次不到 24 小时：台北 04:00 之前不做", due(mb, gr, T("2026-12-17 03:00:00")) is False, due(mb, gr, T("2026-12-17 03:00:00")))
+check("控制台刚起来、离上次超过 24 小时：台北 04:00 之前也做", due(mb, gr, T("2026-12-18 02:00:00")) is True, due(mb, gr, T("2026-12-18 02:00:00")))
+tick(mb, T("2026-12-18 02:00:00"))
+check("……这一轮就核查，记下时间", last_rec() == T("2026-12-18 02:00:00") and [a["detail"] for a in acts(mb)][-1:] == ["核查：没有漏掉的"], (last_rec(), acts(mb)))
+check("……同一台北日子 04:00 之后不再做", due(mb, gr, T("2026-12-18 04:00:01")) is False, due(mb, gr, T("2026-12-18 04:00:01")))
+check("……再重启也一样", due(rmon(), gr, T("2026-12-18 10:00:00")) is False, None)
+
+# 暂停的组不做
+mr.set_running(gr["id"], False)
+paused_g = next(g for g in mr.groups() if g["id"] == gr["id"])
+check("暂停的组不核查", due(mr, paused_g, T("2026-12-19 04:00:00")) is False, due(mr, paused_g, T("2026-12-19 04:00:00")))
+tick(mr, T("2026-12-19 04:00:00"))
+check("……巡查时也不做", last_rec() == T("2026-12-18 02:00:00"), last_rec())
+
+# 升级前存的游标（挪过开始那一秒、不知道从哪一秒开始监控的）：第一次核查不补，从当时的高水位记起，之后漏掉的照补
+gq = mr.save_group({"name": "旧游标", "chats": ["q@chatroom"], "destinations": ["r1"]})
+put("q@chatroom", T("2026-12-19 09:00:00"), "升级前的", live=False)  # q:1
+mr.marks[gq["id"] + "/q@chatroom"] = {"ts": T("2026-12-19 10:00:00"), "hashes": ["h"], "floor": None}
+got = reconcile(mr, gq, T("2026-12-20 04:00:00"))
+check("升级前的游标：第一次核查不补它之前的（可能是开始监控前的历史）", got == 0 and in_box(gq["id"]) == {}, (got, list(in_box(gq["id"]))))
+mr.marks[gq["id"] + "/q@chatroom"]["ts"] = T("2026-12-20 10:00:00")  # 之后增量挪了游标
+put("q@chatroom", T("2026-12-20 09:00:00"), "之后迟到的", live=False)  # q:2
+got = reconcile(mr, gq, T("2026-12-21 04:00:00"))
+check("……之后漏掉的照补", got == 1 and set(in_box(gq["id"])) == {R(2, "q@chatroom")}, (got, list(in_box(gq["id"]))))
+mr.delete_group(gq["id"])
+check("删组连上次核查的时间一起忘掉", last_rec(gq["id"]) is None and last_rec() is not None, last_rec(gq["id"]))
+
+if saved_tz is None:
+    os.environ.pop("TZ")
+else:
+    os.environ["TZ"] = saved_tz
+time.tzset()
 
 summary()

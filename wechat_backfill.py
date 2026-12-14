@@ -32,7 +32,7 @@ import wechat_pipeline as pipeline
 import wechat_records
 from wechat_records import TAIPEI, taipei_day, taipei_midnight
 from wechat_sender import QIANSHAO_PER_MIN
-from wechat_sources import passes
+from wechat_sources import keep as _keep  # 一窗里过了组过滤的（监控的每日核查也用）
 
 SESSIONS_MAX = 5000  # 会话名从会话列表里找：组里的会话不一定在最近 50 个里
 ZIP_TITLE_MAX = 40  # export_zip 只留标题前 40 个字：组名长了先截组名，别把日期截掉
@@ -418,15 +418,6 @@ class Backfill:
             self.monitor.alert(text, ("backfill", job["id"]), group_id=job["group_id"])
         except Exception:  # 提醒是顺带的
             pass
-
-
-def _keep(group: dict, page: list, last):
-    """一窗里过了组过滤的记录，带上 group（连着发的分组，接着上一窗、过滤前分，同监控）和 monitor（哪个组）。"""
-    last = wechat_records.assign_groups(page, last)
-    kept = [r for r in page if passes(group, r)]
-    for r in kept:
-        r["monitor"] = {"id": group["id"], "name": group["name"]}
-    return last, kept
 
 
 def _check(group: dict, chat: dict, page: list) -> None:

@@ -15,7 +15,7 @@ import re
 import time
 
 import wechat_pipeline as pipeline
-from wechat_records import TAIPEI, taipei_day, taipei_midnight
+from wechat_records import TAIPEI, assign_groups, taipei_day, taipei_midnight
 
 # 监控取增量时一个会话一次最多取几条（--start-time 已经框住了范围）。上游给的是范围里最新的这么多条，取满了说明更早的可能没取到
 DRAIN_LIMIT = 5000
@@ -56,6 +56,16 @@ def passes(group: dict, record: dict) -> bool:
     senders = group.get("senders") or []
     who = record.get("sender") or {}
     return not senders or who.get("name") in senders or who.get("id") in senders
+
+
+def keep(group: dict, page: list, last):
+    """一窗里过了组过滤的记录，带上 group（连着发的分组，接着上一窗、过滤前分，同监控）和 monitor（哪个组）。
+    返回 (这一窗最后一条的分组状态, 过了过滤的)。回填、监控的每日核查一窗一窗取历史时用。"""
+    last = assign_groups(page, last)
+    kept = [r for r in page if passes(group, r)]
+    for r in kept:
+        r["monitor"] = {"id": group["id"], "name": group["name"]}
+    return last, kept
 
 
 def words(value, label: str) -> list:
@@ -263,10 +273,13 @@ def _floor(mark: dict):
 
 
 def _advance(mark: dict, ts: int) -> None:
-    """高水位往后挪到 ts；挪过了开始监控那一秒，floor 记成 None（不删：删了会被当成旧版的高水位）。"""
+    """高水位往后挪到 ts；挪过了开始监控那一秒，floor 记成 None（不删：删了会被当成旧版的高水位），
+    那一秒记进 since（每日核查只补这之后的，见 Monitor.reconcile）。"""
     floor = _floor(mark)
     mark["ts"] = max(mark["ts"], ts)
     mark["floor"] = floor if floor is not None and floor >= mark["ts"] else None
+    if floor is not None and mark["floor"] is None:
+        mark["since"] = floor
 
 
 def _hash(raw: str) -> str:

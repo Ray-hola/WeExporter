@@ -9,6 +9,9 @@
 
 不改 ~/.wechat-cli 下 wechat-cli 自己的增量游标；每个组、每个会话维护自己的高水位，存在 app 状态文件里。
 取会话、取增量经来源层（wechat_sources）。
+
+增量会漏（Mac 微信离线后同步回来的消息带着原来的发送时间、早于游标；超时、5000 条上限少取），所以每个在跑的组
+每个台北日子再核查一次（见 reconcile）：重读最近 3 个台北日子，这个组收件箱里没有的（按消息 id）照新消息处理。
 """
 from __future__ import annotations
 
@@ -29,7 +32,7 @@ import wechat_pipeline as pipeline
 import wechat_records
 import wechat_sources
 # 过滤、取增量搬到了来源层；原来在这里的名字照用
-from wechat_sources import TYPE_FILTERS, _advance, _floor, _hash, line_time, passes, words as _words
+from wechat_sources import TYPE_FILTERS, _advance, _floor, _hash, keep, line_time, passes, words as _words
 from wechat_settings import DEFAULTS as SETTING_DEFAULTS, POLL_CHOICES
 
 TICK_SEC = 5  # 监控线程每隔几秒醒一次，到点的组才查（各组多久查一次见 Monitor.due）
@@ -42,6 +45,8 @@ DAY_FILE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl")  # 清理只认这�
 DAY_DIR = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 NAME_MAX, CHATS_MAX = 30, 500
 TIME_FMT = "%Y-%m-%d %H:%M:%S"  # 收件箱里投递结果的时间（台北）
+RECONCILE_HOUR = 4  # 每日核查：台北这个钟点之后的第一次巡查顺带做
+RECONCILE_DAYS = 3  # 核查最近几个台北日子（今天算一个）
 
 
 class Monitor:
@@ -72,6 +77,7 @@ class Monitor:
         self.error_lock = Lock()  # 监控线程、发送线程（alert）都会记错
         self.marks = self._load_marks()  # "组id/会话" -> {"ts", "hashes", "archived", "group"}
         self.marks_lock = Lock()  # 写 monitor-marks.json：监控线程、回填（seed_marks）、删组都会写
+        self.booting = True  # 控制台起来后的第一轮巡查还没做：这一轮里离上次核查满 24 小时的组也核查（见 _reconcile_due）
 
     # ---- 监控组 ----
     def groups(self) -> list:
@@ -127,6 +133,7 @@ class Monitor:
             state = self._load_state()
             state["groups"] = [g for g in state["groups"] if g["id"] != gid]
             state.get("paused", {}).pop(gid, None)
+            state.get("last_reconcile", {}).pop(gid, None)
             self._save_state(state)
             self.marks = {k: v for k, v in self.marks.items() if not k.startswith(gid + "/")}
             self._save_marks()
@@ -310,6 +317,13 @@ class Monitor:
                         self._drain_failed(g, s, "内部错误：%s" % type(e).__name__, now)
             self.last_run[g["id"]] = now  # 出错的组也记，按自己的间隔再试，不是每次醒来都试
         self._save_marks()
+        for g in groups:  # 增量这一轮之后，到点的组顺带做每日核查
+            if self._reconcile_due(g, now):
+                try:
+                    self.reconcile(g, now, sessions)
+                except Exception as e:  # 线程不能因意外而死；这次已经记成做过（见 reconcile），不会每轮重来
+                    self._log(g, None, "error", "核查出错：内部错误：%s" % type(e).__name__)
+        self.booting = False
 
     def _drain_failed(self, group: dict, session: dict, text: str, now: float) -> None:
         self._log(group, session, "error", text)
@@ -322,15 +336,18 @@ class Monitor:
         try:
             self._drain_once(group, session, mark, key, now, run)
         except Exception as e:
-            run["error"] = str(e) if isinstance(e, pipeline.PipelineError) else "内部错误：%s" % type(e).__name__
+            run["error"] = _reason(e)
             raise
         finally:
-            if self.outbox:
-                try:
-                    self.outbox.run_log("live", self.source.source_id, session["chat"], run["count"],
-                                        int((time.monotonic() - began) * 1000), run["error"][:200])
-                except (sqlite3.Error, OSError):  # 运行记录只是给界面、排查看的；发件流坏了的话入队那步已经记过错
-                    pass
+            self._run_log("live", session, run["count"], began, run["error"])
+
+    def _run_log(self, kind: str, session: dict, count: int, began: float, error: str) -> None:
+        """接了发件流的记一条运行记录（来源、会话、条数、耗时、错误）。"""
+        if self.outbox:
+            try:
+                self.outbox.run_log(kind, self.source.source_id, session["chat"], count, int((time.monotonic() - began) * 1000), error[:200])
+            except (sqlite3.Error, OSError):  # 运行记录只是给界面、排查看的；发件流坏了的话入队那步已经记过错
+                pass
 
     def _drain_once(self, group: dict, session: dict, mark: dict, key: str, now: float, run: dict) -> None:
         # 取增量（去重、超时少取）见 wechat_sources.WeChatSource.new_since；超时时它把少取的条数记进 mark，再抛出来。
@@ -366,27 +383,10 @@ class Monitor:
                 self._log(group, session, "error", "存 JSON 失败：%s" % (e.strerror or type(e).__name__))
             self._to_inbox(group, session, kept, now)  # 存 JSON 失败也要进收件箱
         wanted = [m for m in fresh if passes(group, m["record"])]
-        dests = []
-        for dest_id in group["destinations"] if self.outbox else []:  # 没接发件流：不往目的地发
-            try:
-                dests.append(self.destinations.get(dest_id))
-            except DestinationError:  # 已经删掉的目的地跳过
-                continue
+        dests = self._dests(group)
         stat = self.stats.setdefault(key, {"forwarded": 0, "last": ""})
         stat["last"] = pipeline_now()
-        failed = []
-        for dest in dests if wanted else []:  # 一个目的地写不进去不耽误别的；已经入过队的记录 enqueue 自己跳过，重试不会重复
-            try:
-                ids = self._enqueue(dest, group, [m["record"] for m in wanted], now)
-            except (sqlite3.Error, OSError) as e:
-                failed.append("%s：%s" % (dest.get("name", dest["id"]), getattr(e, "strerror", None) or str(e) or type(e).__name__))
-                continue
-            if ids:  # 只说这一轮真新入了队的：上一轮入过队的（入队失败重试时别的目的地）不再说一遍
-                self._log(group, session, "captured", "%d 条 → %s：已排进发件流" % (len(ids), dest.get("name", dest["id"])))
-            if ids and self.inbox:  # 只记这一轮新入队的：上一轮入过队的可能已经发走、记了结果
-                self._inbox_call(group, session, "记投递结果", self.inbox.record_delivery, ids, group["id"],
-                                 [{"id": dest["id"], "name": dest.get("name", ""), "ok": False, "detail": "已排进发件流",
-                                   "time": datetime.fromtimestamp(now, wechat_records.TAIPEI).strftime(TIME_FMT), "state": "queued"}])
+        failed = self._push(group, session, [m["record"] for m in wanted], dests, now)
         if failed:  # 游标不动，下一轮整批重来；同一组 10 分钟内只提醒一次
             run["error"] = "放进发件流失败：" + "；".join(failed)
             self._log(group, session, "error", run["error"])
@@ -397,6 +397,34 @@ class Monitor:
             stat["forwarded"] += len(wanted)
         else:
             self._captured(group, session, fresh, wanted, dests)
+
+    def _dests(self, group: dict) -> list:
+        """组里各目的地的配置；已经删掉的跳过。没接发件流是空的：不往目的地发。"""
+        dests = []
+        for dest_id in group["destinations"] if self.outbox else []:
+            try:
+                dests.append(self.destinations.get(dest_id))
+            except DestinationError:
+                continue
+        return dests
+
+    def _push(self, group: dict, session: dict, records: list, dests: list, now: float, say: bool = True) -> list:
+        """放进每个目的地的发件流，收件箱给新入队的记「排队中」；返回写不进去的（「目的地：原因」）。
+        一个目的地写不进去不耽误别的；已经入过队的记录 enqueue 自己跳过，重试不会重复。say：活动里每个目的地记一条。"""
+        failed = []
+        for dest in dests if records else []:
+            try:
+                ids = self._enqueue(dest, group, records, now)
+            except (sqlite3.Error, OSError) as e:
+                failed.append("%s：%s" % (dest.get("name", dest["id"]), getattr(e, "strerror", None) or str(e) or type(e).__name__))
+                continue
+            if ids and say:  # 只说这一轮真新入了队的：上一轮入过队的（入队失败重试时别的目的地）不再说一遍
+                self._log(group, session, "captured", "%d 条 → %s：已排进发件流" % (len(ids), dest.get("name", dest["id"])))
+            if ids and self.inbox:  # 只记这一轮新入队的：上一轮入过队的可能已经发走、记了结果
+                self._inbox_call(group, session, "记投递结果", self.inbox.record_delivery, ids, group["id"],
+                                 [{"id": dest["id"], "name": dest.get("name", ""), "ok": False, "detail": "已排进发件流",
+                                   "time": datetime.fromtimestamp(now, wechat_records.TAIPEI).strftime(TIME_FMT), "state": "queued"}])
+        return failed
 
     def _enqueue(self, dest: dict, group: dict, records: list, now: float) -> list:
         """放进这个目的地的发件流，返回这次新入队的记录 id（链接型目的地是有文章链接、要发的那些）。"""
@@ -419,16 +447,108 @@ class Monitor:
         if added:
             self._log(group, session, "captured", "%d 条视频号分享链接排进下载" % added)
 
+    # ---- 每日核查 ----
+    def _reconcile_due(self, group: dict, now: float) -> bool:
+        """这个组该做每日核查了吗：在跑、这个台北日子还没做过，并且过了台北 04:00；控制台起来后的第一轮巡查（booting），
+        离上次核查满 24 小时（或从没做过）的 04:00 之前也做。上次核查的时间存在状态文件的 last_reconcile 里，重启不丢。"""
+        if not group.get("running"):
+            return False
+        last = self._load_state().get("last_reconcile", {}).get(group["id"])
+        today = wechat_records.taipei_day(now)
+        if last is not None and wechat_records.taipei_day(last) == today:
+            return False
+        if now >= wechat_records.taipei_midnight(today) + RECONCILE_HOUR * 3600:
+            return True
+        return self.booting and (last is None or now - last >= 86400)
+
+    def reconcile(self, group: dict, now: float, sessions: dict | None = None) -> int:
+        """每日核查：每个有游标的会话重读 [台北今天往前 2 天的 0 点, 游标)，过了组过滤、这个组收件箱里还没有的（按消息 id）
+        就是增量漏掉的，照新消息处理（见 _reconcile_chat），只是不逐条提醒：组开了提醒、补到了，发一条汇总事件。
+        起点不早于这个会话开始监控那一秒之后（开始前的归回填，不当漏掉的）；升级前存的游标不知道哪一秒开始的，
+        这次从它现在的高水位记起、不补。只看收件箱有没有：后来才加的目的地不会因此收到过去几天的旧消息。
+        某个会话读不出来、写不进去只记这个会话的错，别的照做；做完（出错也算）记下时间，下一个台北日子再做。
+        返回补上的条数。没接收件箱（比不了有没有）什么都不做。sessions：username → 会话（取会话名），不给就显示 username。"""
+        if not self.inbox:
+            return 0
+        gid, total, stamped = group["id"], 0, False
+        day = datetime.fromtimestamp(now, wechat_records.TAIPEI).date() - timedelta(days=RECONCILE_DAYS - 1)
+        start = wechat_records.taipei_midnight(day.isoformat())
+        dests = self._dests(group)
+        try:
+            for user in group["chats"]:
+                mark = self.marks.get(f"{gid}/{user}")
+                if mark is None:  # 还没有游标：还没开始监控
+                    continue
+                since = _floor(mark) if _floor(mark) is not None else mark.get("since")
+                if since is None:
+                    since = mark["since"] = int(mark["ts"])
+                    stamped = True
+                lo, hi = max(start, int(since) + 1), self.cursor_ts(gid, user)
+                if lo < hi:
+                    total += self._reconcile_chat(group, (sessions or {}).get(user) or {"chat": user, "username": user}, lo, hi, dests, now)
+        finally:
+            if stamped:
+                self._save_marks()
+            self._reconciled(gid, now)
+        self._log(group, None, "captured", "核查：补上 %d 条漏掉的消息" % total if total else "核查：没有漏掉的")
+        if total and group.get("notify"):
+            self._event("message", "%s · 核查补收到 %d 条漏掉的消息" % (group["name"], total), gid, now=now)
+        return total
+
+    def _reconcile_chat(self, group: dict, session: dict, lo: int, hi: int, dests: list, now: float) -> int:
+        """一个会话 [lo, hi) 里漏掉的，台北的一天一窗，同增量：存 JSON（组开了）→ 排视频号下载（组开了）→ 进收件箱（未读）→
+        放进每个目的地的发件流（kind = live），收件箱记排队中。先存再进收件箱：存的时候退出了，下次核查这些还不在收件箱里，
+        照样再存、不丢。存 JSON 写不进去同增量：记一条，照样进收件箱、入队。记一条运行记录（补上的条数）。返回补上的条数。"""
+        began, count, errors = time.monotonic(), 0, []
+
+        def full(a, b):
+            when = datetime.fromtimestamp(a, wechat_records.TAIPEI).strftime("%Y-%m-%d %H:%M")
+            self._log(group, session, "error", "核查：%s 起这段消息太多，只取到最新的一部分" % when)
+        try:  # 问上游用 username：会话名可能重名、互相包含，会问错会话
+            last = None
+            for page in self.source.history(session["username"], lo, hi, on_truncated=full):
+                last, kept = keep(group, page, last)
+                have = self.inbox.members(group["id"], [r["id"] for r in kept])
+                missed = [r for r in kept if r["id"] not in have]
+                if not missed:
+                    continue
+                wechat_records.add_yuanbao(missed)
+                if group.get("archive") and self.archive_for:
+                    try:
+                        self.archive_for(group).add(missed)
+                    except OSError as e:
+                        self._log(group, session, "error", "存 JSON 失败：%s" % (e.strerror or type(e).__name__))
+                if group.get("channels"):
+                    self._queue_channels(group, session, missed)
+                self._to_inbox(group, session, missed, now, notify=False)
+                count += len(missed)
+                # 入队失败不重来：这些已经进了收件箱，下次核查不再当漏掉的（要补发就对这几天「提取历史」）
+                errors += ["放进发件流失败：" + x for x in self._push(group, session, missed, dests, now, say=False)]
+        except Exception as e:  # 这个会话读不出来、写不进去：记下，别的会话照做
+            errors.append(_reason(e))
+        if errors:
+            self._drain_failed(group, session, "核查：" + "；".join(dict.fromkeys(errors)), now)
+        self._run_log("reconcile", session, count, began, "；".join(dict.fromkeys(errors)))
+        return count
+
+    def _reconciled(self, gid: str, now: float) -> None:
+        """记下这个组这次核查的时间（落盘）。核查中组被删了不记，状态文件读不出来也不写（别拿只有这一项的新文件盖掉它）。"""
+        with self.lock:
+            state = self._load_state()
+            if any(g["id"] == gid for g in state["groups"]):
+                state.setdefault("last_reconcile", {})[gid] = now
+                self._save_state(state)
+
     # ---- 收件箱、事件 ----
-    def _to_inbox(self, group: dict, session: dict, kept: list, now: float) -> None:
-        """过了过滤的新消息进收件箱；组开了提醒，对这个组是新的按条记成事件（别的组早收过也算；重试时已经进过这个组的不算），
-        一轮最多 NOTIFY_MAX 条，其余合成一条。"""
+    def _to_inbox(self, group: dict, session: dict, kept: list, now: float, notify: bool = True) -> None:
+        """过了过滤的新消息进收件箱（未读）；组开了提醒，对这个组是新的按条记成事件（别的组早收过也算；重试时已经进过这个组的不算），
+        一轮最多 NOTIFY_MAX 条，其余合成一条。notify=False：不逐条提醒（每日核查自己发一条汇总）。"""
         if not self.inbox or not kept:
             return
         added = set(self._inbox_call(group, session, "写入", self.inbox.add, group["id"],
                                      [wechat_records.public(r, media_url=True) for r in kept]) or [])
         new = [r for r in kept if r.get("id") in added]
-        if not group.get("notify"):
+        if not group.get("notify") or not notify:
             return
         for r in new[:NOTIFY_MAX]:
             self._event("message", _notice(session, r), group["id"], r["id"], now)
@@ -608,6 +728,11 @@ class Monitor:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(data)
             os.replace(tmp, p)
+
+
+def _reason(e: Exception) -> str:
+    """活动、运行记录里的出错原因：上游的原话；别的只说类型（不带记录内容）。"""
+    return str(e) if isinstance(e, pipeline.PipelineError) else "内部错误：%s" % type(e).__name__
 
 
 def _notice(session: dict, record: dict) -> str:
