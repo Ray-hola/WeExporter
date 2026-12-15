@@ -233,6 +233,7 @@ check("weimporter：POST 到 <地址>/v1/records/batches，JSON，正文是原�
       and got["headers"]["content-type"] == "application/json" and json.loads(got["body"]) == RECORDS, got["path"])
 check("weimporter：Bearer 是钥匙串里的令牌", got["headers"]["authorization"] == "Bearer " + WI_TOKEN, got["headers"])
 check("weimporter：不签名（不带 X-Wechat-Signature）", "x-wechat-signature" not in got["headers"], got["headers"])
+check("weimporter：带 User-Agent（避免 Cloudflare 1010 拦截默认 Python-urllib）", got["headers"].get("user-agent") == "WeExporter", got["headers"])
 check("weimporter：返回对方的回执", rc == {"batch_id": RECORDS["batch_id"], "total": 2, "imported": 2, "status": "accepted"}, rc)
 base_dest = store.get(store.add({"name": "带前缀", "type": "weimporter", "url": ORIGIN + "/api/", "token": WI_TOKEN})["id"])
 reply(200)

@@ -435,7 +435,7 @@ def _post(url: str, data: bytes, headers: dict) -> dict:
     """POST JSON，不跟随重定向（跟随会把 POST 悄悄改成 GET，批次没送到却显示成功）；返回 JSON 回执，不是 JSON 对象、超过 1 MB 都返回 {}。
     整个请求（连上、发出、读响应头和回执）最多 PUSH_SEC 秒：socket 的超时只管单次读，对方每次滴几个字节就能一直拖着；
     到点把连接 shutdown，卡在读上的立刻返回，按「对方回得太慢」稍后重试。"""
-    req = Request(url, data=data, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json", **headers})
+    req = Request(url, data=data, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "WeExporter", **headers})
     socks, fired = [], Event()
 
     def cut():

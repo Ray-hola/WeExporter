@@ -310,6 +310,7 @@ def deliver(hook, body):
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
+        "User-Agent": "WeExporter",
         "X-Wechat-Event-Id": str(body.get("id", 0)),
         "X-Wechat-Signature": "sha256=" + hmac.new(hook["secret"].encode(), data, hashlib.sha256).hexdigest(),
     }

@@ -61,7 +61,7 @@ def gateway_origin(value: str) -> str:
     return f"{url.scheme}://{url.netloc}"
 
 def request(gateway, token, path, body=None):
-    headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json", "User-Agent": "WeExporter"}
     data = None
     if body is not None:
         data = json.dumps(body, separators=(",", ":")).encode()
