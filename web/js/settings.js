@@ -1,7 +1,6 @@
 // 设置页：左栏六个栏目（通用 · 提醒 · 目的地 · 账号 · 微信数据 · 数据接口），右栏是选中的那一栏。地址 #settings/<栏目>。
-// 目的地那一栏的列表和对话框在 destinations.js；「提取密钥」引导页也用（app.js 的 #init-run）
-import {byId, el, toast, api, changed, state, groups, setupFlags, appBridge, pill, POLL_CHOICES, fmtPoll, render, setLocal} from "./core.js";
-import {forgetSessions} from "./sessions.js";
+// 目的地那一栏的列表和对话框在 destinations.js；提取密钥、重新签名这些在设置向导里（js/setup.js，#setup）
+import {byId, el, toast, api, changed, state, groups, setupFlags, appBridge, pill, fillUpdate, POLL_CHOICES, fmtPoll, render, setLocal} from "./core.js";
 
 export const SECTIONS = ["general", "alerts", "destinations", "account", "wechat", "api"];
 const FOLDERS = ["archive_dir", "channels_dir"];  // 存放位置：消息 JSON、视频号下载
@@ -12,7 +11,7 @@ let current = null;  // 最近一次读到、存好的设置；存不进去时�
 let edits = 0;       // 存设置时前后各加一：读设置的请求在路上时存过，读回来的可能是旧的，不用
 const filled = {};   // 存放位置输入框上次填进去的值：和它不一样就是正在改，别盖掉
 let notifyRows = new Map();  // 组 id → 这一行的开关和小字，就地改，焦点不丢
-let keysBusy = false;
+let keysBusy = false;  // 取图片密钥时（会弹系统密码框）不让重复点
 
 /* ---------- 路由（app.js 调） ---------- */
 // moveFocus：在设置页里换栏目，焦点到这一栏的标题
@@ -35,6 +34,7 @@ export function renderSettings(section, moveFocus = false) {
 export function renderSettingsLive() {
   if (!current && state.view.settings) fill(state.view.settings, true);
   renderEnv();
+  fillUpdate(byId("s-update"), state.view.app);
   renderNotify();
   if (state.view.archive_dir) byId("archive-dir").textContent = state.view.archive_dir;
   const origin = location.protocol.startsWith("http") ? location.origin : "http://127.0.0.1:8765";
@@ -316,11 +316,11 @@ async function loadAccount() {
   }
 }
 
-/* ---------- 微信数据：各项是否就绪、提取密钥、图片密钥 ---------- */
+/* ---------- 微信数据：各项是否就绪、图片密钥（提取密钥在设置向导里） ---------- */
 const ENV_TIPS = {
   installed: ["已安装", "在项目目录运行 ./install.sh"],
   wechat: ["正在运行", "没在运行：提取密钥时才需要"],
-  keys: ["已提取", "点下面「重新提取密钥」"],
+  keys: ["已提取", "到「设置向导」里提取"],
   cards: ["链接、文件、合并转发等卡片还原成完整内容", "当前 wechat-cli 不支持；运行 ./install.sh 后重启控制台"],
   images: ["收件箱、查询历史里能看图片", "点下面「获取图片密钥」；视频不需要"],
   voice: ["收件箱、查询历史里能播语音", "运行 ./install.sh 装语音解码库，再重启控制台"],
@@ -333,34 +333,8 @@ function renderEnv() {
     li.dataset.ok = state.connected ? String(ok) : "";
     li.querySelector("small").textContent = ENV_TIPS[li.dataset.key][ok ? 0 : 1];
   }
-  byId("reinit").disabled = keysBusy || !flags.wechat;
-  byId("reinit").title = flags.wechat ? "" : "微信要在运行";
   byId("image-key").hidden = !flags.cards || flags.images;
   byId("image-key").disabled = keysBusy || !flags.wechat;
-}
-
-export const isKeysBusy = () => keysBusy;
-
-// 提取密钥：引导页（#init-run）和这里的「重新提取密钥」共用
-export async function runInit() {
-  if (keysBusy) return;
-  keysBusy = true;
-  byId("setup-error").hidden = true;
-  render();
-  toast("请在弹出的系统对话框里输入本机密码…");
-  try {
-    await api("init", {});
-    toast("密钥已提取，可以开始了。");
-    forgetSessions();
-  } catch (error) {
-    // 引导页上常驻显示，设置页「重新提取」时用提示条
-    byId("setup-error").textContent = error.message;
-    byId("setup-error").hidden = false;
-    if (byId("setup").hidden) toast(error.message, "error");
-  } finally {
-    keysBusy = false;
-    render();
-  }
 }
 
 async function getImageKey() {
@@ -449,7 +423,6 @@ export function init() {
   window.addEventListener("focus", reloadIfShown);
   document.addEventListener("visibilitychange", reloadIfShown);
 
-  byId("reinit").addEventListener("click", runInit);
   byId("image-key").addEventListener("click", getImageKey);
   byId("archive-open").addEventListener("click", () => api("archive-reveal", {}).catch((e) => toast(e.message, "error")));
 

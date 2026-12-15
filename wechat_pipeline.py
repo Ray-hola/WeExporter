@@ -5,13 +5,16 @@
 from __future__ import annotations
 
 import html
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 import wechat_media
@@ -32,14 +35,25 @@ SEARCH_MAX = 500  # wechat-cli search 单次最多返回 500 条
 AT_RANGE = (946684800, 4102444800)  # 定位到某一秒：2000-01-01 到 2100-01-01 之间才算合理
 URL = re.compile(r"https?://[^\s<>\"'，。；：！？、（）【】「」《》]+")
 ARTICLE_HOST = "mp.weixin.qq.com"
+OSASCRIPT = "/usr/bin/osascript"  # 弹系统密码框用；测试换成假的
+SUDO = "/usr/bin/sudo"  # root 用它以当前用户身份预检、跑 tee 写日志（见 privileged_script）；测试换成直通的假的
+PRIV_TMP_DIR = "/private/var/tmp"  # root 独占、带 sticky 位的临时目录；单测可改指临时目录
+OSA_CANCELED = re.compile(r"(?<![\w-])-128(?!\d)")  # AppleScript 用户取消错误码 (-128)，避免误匹配路径或参数里的 -128
 
 
 class PipelineError(Exception):
     """wechat-cli 调用或环境检查失败，message 面向用户。"""
 
 
+def bundled() -> bool:
+    """发行版（下载的 app）：Swift 起控制台时设 WEEXPORTER_APP=<.app 的路径>，wechat-cli 装在包内 Python 里。"""
+    return bool(os.environ.get("WEEXPORTER_APP"))
+
+
 def wechat_cli_bin(configured: str = "") -> str:
-    """定位 wechat-cli 可执行文件：配置优先，其次同级 .venv，再 PATH。"""
+    """定位 wechat-cli：发行版就是包内 Python（见 cli_argv）；开发版配置优先，其次同级 .venv，再 PATH。"""
+    if bundled():
+        return sys.executable
     if configured:
         return os.path.expanduser(configured)
     venv = HERE / ".venv" / "bin" / "wechat-cli"
@@ -53,7 +67,10 @@ def wechat_cli_bin(configured: str = "") -> str:
 
 def cli_argv(wechat_cli: str) -> list:
     """怎么调用 wechat-cli。装在虚拟环境里的 Python 版走 wechat_cli_plus（还原卡片消息）；
-    npm 编译版之类没法替换内部函数，只能直接调用，卡片保持上游的简略格式。"""
+    npm 编译版之类没法替换内部函数，只能直接调用，卡片保持上游的简略格式。
+    发行版一律 <包内 python> wechat_cli_plus.py，不用 pip 生成的 wechat-cli 入口脚本（里面写死了构建机上的路径）。"""
+    if bundled():
+        return [sys.executable, str(PLUS)]
     exe = Path(wechat_cli)
     python = exe.with_name("python")
     if PLUS.is_file() and python.is_file() and (exe.parent.parent / "pyvenv.cfg").is_file():
@@ -87,7 +104,9 @@ def setup_status(wechat_cli: str) -> dict:
 
 
 def voice_ready(wechat_cli: str) -> bool:
-    """语音解码库 silk-python 装在 wechat-cli 的虚拟环境里没有（看目录，不起进程）。"""
+    """语音解码库 silk-python 装了没有（不起进程）：发行版看包内 Python 找不找得到 pysilk，开发版看 wechat-cli 的虚拟环境目录。"""
+    if bundled():
+        return importlib.util.find_spec("pysilk") is not None
     venv = Path(wechat_cli).parent.parent
     return any(venv.glob("lib/python3*/site-packages/pysilk"))
 
@@ -108,41 +127,108 @@ def voice_wav(wechat_cli: str, server_id: str, timeout: int = 120) -> bytes:
     return proc.stdout
 
 
-def init_command(wechat_cli: str) -> str:
-    """构造一条 shell：sudo 跑 wechat-cli init，再把 ~/.wechat-cli 交还当前用户。
+def init_argv(wechat_cli: str) -> list:
+    """提取数据库密钥的命令：发行版 <包内 python> -I -m wechat_cli.main init --force，开发版 <wechat-cli> init --force。
 
-    单独函数便于单测，也供「终端命令」回退展示（不含密码）。
-    """
+    -I：这条以 root 跑，别让 PYTHONPATH（任何用户进程都能用 launchctl setenv 设）和当前目录混进来；site-packages 照旧在，
+    -m 照样找得到 wechat_cli。"""
+    if bundled():
+        return [sys.executable, "-I", "-m", "wechat_cli.main", "init", "--force"]
+    return [wechat_cli, "init", "--force"]
+
+
+def init_command(wechat_cli: str) -> str:
+    """构造一条 shell：以 root 跑 init_argv，核对无符号链接与跨用户硬链接后再把 ~/.wechat-cli 交还当前用户。单独函数便于单测。"""
     user = _shell_quote(_current_user())
     state = _shell_quote(str(STATE_DIR))
-    cli = _shell_quote(wechat_cli)
-    return (f"{cli} init --force && "
-            f"chown -R {user} {state} && chmod 700 {state} && chmod 600 {state}/*.json")
+    uid = int(os.getuid())
+    return (f"{shlex.join(init_argv(wechat_cli))} && "
+            f"[ -d {state} ] && [ ! -L {state} ] && "
+            f"[ -z \"$(/usr/bin/find -P {state} ! -type d -links +1 ! -uid {uid} -print -quit)\" ] && "
+            f"/usr/sbin/chown -RP {user} {state} && /bin/chmod -h 700 {state} && /bin/chmod -h 600 {state}/*.json")
 
 
-def run_init_privileged(wechat_cli: str, timeout: int = 180) -> dict:
-    """弹 macOS 管理员密码框运行初始化。密码由系统对话框收集，本进程看不到。"""
+def privileged_script(command: str, log: Path, prompt: str) -> str:
+    """给 osascript -e 的 AppleScript：弹系统密码框（写明 prompt），以 root 跑 command，结果是「exit=<command 的退出码>」。
+
+    osascript … with administrator privileges 只设 euid=0、留 ruid 为调用者（Apple TN2065），会导致 /usr/bin/sudo 认成非 root
+    在无 TTY 下索要密码退出 1；故先经 Python -I 在 euid==0 时调 os.setuid(0) 把 ruid 一并升为 0，再 exec /bin/sh -c 跑内层脚本。
+    root 自己不碰 log 这个路径（log 在用户主目录下，密码框开着时可能被换成符号链接，root 打开它就会把输出写到别处），
+    日志一律由以当前用户身份跑的 tee 打开。步骤：
+      1. 先用 tee 预检一次（读 /dev/null、不写内容）——日志建不了/打不开就在跑 command 之前退出、给 exit=1；
+      2. command 的输出先进 root 在 /private/var/tmp 下 mktemp 出来的临时文件（root 独占粘滞目录，不受调用方 TMPDIR 影响），退出码当场存进 c；
+      3. 之后才 tee 把临时文件追加进日志（-a 接在调用方先写的开头后面）。
+    这样 tee 这一步再失败，command 的真实退出码也照样经 fd 3 到 stdout——全程没有管道，不会被 SIGPIPE 打断，
+    也不会被 tee/sudo 的退出状态盖掉。command 拿不到 fd 3（3>&-），它自己输出的「exit=」只进临时文件/日志，冒充不了。
+    command 由调用方拼好（路径用 _shell_quote），这里不拼用户输入。POSIX sh（/bin/sh 不一定是 bash，没有 PIPESTATUS）。
+    整段 shell 永远以 0 退出（最后一句是 echo）：osascript 的 do shell script 只在 shell 退 0 时才把 stdout 当结果带回来，
+    退出码一律靠 stdout 上的「exit=N」传，不靠 shell 的退出状态。预检/建临时文件失败就给 exit=1，且在此之前 command 不跑。
+    """
+    tee = f"{_shell_quote(SUDO)} -u '#{os.getuid()}' /usr/bin/tee -a {_shell_quote(str(log))}"
+    mktemp_tpl = _shell_quote(PRIV_TMP_DIR.rstrip("/") + "/weexporter.XXXXXXXXXX")
+    inner = (
+        "exec 3>&1; "
+        f"if {tee} </dev/null >/dev/null 2>&1; then "
+        f"if t=$(/usr/bin/mktemp {mktemp_tpl}) && [ -n \"$t\" ]; then "
+        f"( {command} ) >\"$t\" 2>&1 3>&-; c=$?; "
+        f"{tee} >/dev/null <\"$t\"; /bin/rm -f \"$t\"; echo exit=$c >&3; "
+        "else echo exit=1 >&3; fi; "
+        "else echo exit=1 >&3; fi"
+    )
+    boot = 'import os, sys; os.geteuid() == 0 and os.setuid(0); os.execv("/bin/sh", ["/bin/sh", "-c", sys.argv[1]])'
+    shell = f"exec {_shell_quote(sys.executable)} -I -c {_shell_quote(boot)} {_shell_quote(inner)}"
+    return f"do shell script {_osa_quote(shell)} with administrator privileges with prompt {_osa_quote(prompt)}"
+
+
+def run_privileged(command: str, log: Path, prompt: str, timeout: int = 600) -> int:
+    """弹系统密码框以 root 跑 command（见 privileged_script），返回它的退出码。密码由系统对话框收集，本进程看不到。"""
+    try:
+        proc = subprocess.run([OSASCRIPT, "-e", privileged_script(command, log, prompt)],
+                              capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise PipelineError("超时")
+    except OSError as e:
+        raise PipelineError("没能弹出系统密码框：%s" % e)
+    if OSA_CANCELED.search(proc.stderr):  # 用户在密码框点了取消
+        raise PipelineError("已取消")
+    code = re.fullmatch(r"exit=(\d+)", proc.stdout.strip())  # stdout 只该有这一行（见 privileged_script）
+    if not code:
+        last = proc.stderr.strip().splitlines()
+        raise PipelineError("没能弹出系统密码框：" + (last[-1][:200] if last else "osascript 退出码 %d" % proc.returncode))
+    return int(code.group(1))
+
+
+def run_init_privileged(wechat_cli: str, log: Path | None = None, timeout: int = 180) -> int:
+    """弹系统密码框提取数据库密钥（init_command），返回提取到的密钥个数（KEYS_FILE 的条目数，读不到算 0）。
+
+    输出写进 log；log 为 None 时写进临时文件、跑完删掉。init 退出码非 0 抛 PipelineError，带退出码和日志最后一行
+    （认是什么错归 wechat_diagnose）——不然上次留下的 KEYS_FILE 会被当成这次提到的。
+    """
     if not Path(wechat_cli).is_file():
         raise PipelineError("还没有安装 wechat-cli，请先运行 ./install.sh")
     if not wechat_running():
         raise PipelineError("请先打开并登录微信，再提取密钥")
-    script = (
-        'do shell script ' + _osa_quote(init_command(wechat_cli)) +
-        ' with administrator privileges with prompt "wechat-cli 需要提取微信数据库密钥（会对微信重新签名）"'
-    )
+    temp = log is None
+    if temp:
+        fd, name = tempfile.mkstemp(suffix=".log")
+        os.close(fd)
+        log = Path(name)
     try:
-        result = subprocess.run(["/usr/bin/osascript", "-e", script],
-                                capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise PipelineError("初始化超时，请重试")
-    if result.returncode != 0:
-        err = (result.stderr or "").strip()
-        if "-128" in err:  # 用户在密码框点了取消
-            raise PipelineError("已取消初始化")
-        raise PipelineError("初始化失败：" + (_init_hint(err) or "请在终端运行 ./init.sh 查看详情"))
-    if not keys_present():
-        raise PipelineError("初始化已运行，但没有生成密钥。若刚重签过微信，请完全退出并重新登录微信后再试一次")
-    return {"state": "ready"}
+        code = run_privileged(init_command(wechat_cli), log, "微信监控转发要提取微信数据库密钥", timeout)
+        if code != 0:
+            try:
+                last = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            except OSError:
+                last = []
+            raise PipelineError("提取密钥失败（退出码 %d）%s" % (code, "：" + last[-1][:200] if last else ""))
+    finally:
+        if temp:
+            log.unlink(missing_ok=True)
+    try:
+        keys = json.loads(KEYS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    return len(keys) if isinstance(keys, dict) else 0
 
 
 def obtain_image_key(timeout: int = 300) -> dict:
@@ -161,7 +247,7 @@ def obtain_image_key(timeout: int = 300) -> dict:
                                     timeout=timeout)
         except subprocess.TimeoutExpired:
             raise PipelineError("扫描微信内存超时，请重试")
-        if "-128" in result.stderr:
+        if OSA_CANCELED.search(result.stderr):
             raise PipelineError("已取消")
         if "task_for_pid" in result.stderr:
             raise PipelineError("没有权限读取微信内存：微信可能更新过，需要重新签名。点「重新提取密钥」，"
@@ -172,13 +258,6 @@ def obtain_image_key(timeout: int = 300) -> dict:
         return {"source": wechat_media.obtain_key(msg, scan)}
     except wechat_media.MediaError as e:
         raise PipelineError(str(e))
-
-
-def _init_hint(err: str) -> str:
-    low = err.lower()
-    if "task_for_pid" in low or "重新签名" in err or "get-task-allow" in low:
-        return "需要对微信重新签名；请完全退出并重新登录微信后再点一次"
-    return err.splitlines()[-1][:200] if err else ""
 
 
 def run_cli(wechat_cli: str, *args: str, timeout: int = 60, env: dict | None = None) -> dict:

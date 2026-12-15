@@ -1,0 +1,6 @@
+# 发行版钉死的 Python 安装包（build_release.sh 读）。
+# python_team、python_sha256 先空着：第一次下载、pkgutil --check-signature 核对是 Apple 签发给 Python Software Foundation 的
+# Developer ID Installer 后，脚本会打印这两行，确认无误再填进来。
+python_url=https://www.python.org/ftp/python/3.15.3/python-3.15.3-macos11.pkg
+python_team=BMM5U3QVKW
+python_sha256=b3a4851cd0153c630116a22fd61ecf1821778960b518ac1a3c88e3e309c03b39

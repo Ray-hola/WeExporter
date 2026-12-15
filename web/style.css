@@ -57,6 +57,7 @@ code, pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .
   border: 1px solid var(--line-strong); background: var(--surface);
   font-size: .875rem; font-weight: 600; white-space: nowrap;
 }
+a.btn { color: inherit; text-decoration: none; }
 .btn:hover:not(:disabled) { border-color: var(--ink); }
 .btn:disabled { opacity: .4; cursor: not-allowed; }
 .btn.primary { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
@@ -139,26 +140,68 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offs
   background: color-mix(in srgb, var(--error) 6%, var(--surface));
 }
 
-/* ---------- 初始化引导 ---------- */
-.setup { max-width: 640px; margin: 6vh auto 0; }
+/* ---------- 设置向导 ---------- */
+/* 七步一列：序号圈 + 标题 / 状态 / 说明 / 原因 / 按钮 / 详情。圈和标题的颜色跟着 data-state：
+   通过（data-ok=true）实心 ✓；失败（data-ok=false）红；需要你操作、进行中用墨色；未确认虚线；不需要淡下去 */
+.setup { max-width: 720px; margin: 4vh auto 0; }
 .eyebrow { color: var(--ink-2); font-size: .8rem; letter-spacing: .08em; }
-.setup-title { margin: 8px 0 36px; font-size: clamp(2rem, 5vw, 3.2rem); font-weight: 650; letter-spacing: -.035em; line-height: 1.08; }
+.setup-title { margin: 8px 0 12px; font-size: clamp(2rem, 5vw, 3.2rem); font-weight: 650; letter-spacing: -.035em; line-height: 1.08; }
+.setup-lead { color: var(--ink-2); font-size: .9rem; margin-bottom: 24px; }
+.setup-moved { padding: 28px 0; font-size: clamp(1.25rem, 3vw, 1.6rem); font-weight: 650; letter-spacing: -.02em; line-height: 1.4; text-wrap: balance; }
+.setup-moved p { margin: 0; }
+.update-line { margin-bottom: 16px; padding: 9px 14px; border-radius: 10px; background: var(--sunken); font-size: .875rem; }
+.update-line a { color: var(--ink); font-weight: 600; text-underline-offset: 3px; }
+#set-general > .update-line { margin: 0 0 8px; }
+#setup-loading, #setup-error { margin-bottom: 16px; }
 .steps { display: grid; border-top: 1px solid var(--line); counter-reset: step; }
-.steps li { display: grid; grid-template-columns: 28px 1fr; gap: 14px; padding: 20px 0; border-bottom: 1px solid var(--line); counter-increment: step; }
+.steps li { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 14px; padding: 18px 0; border-bottom: 1px solid var(--line); counter-increment: step; }
 .steps i {
-  width: 24px; height: 24px; border-radius: 50%; border: 1.5px solid var(--line-strong);
+  position: relative; width: 24px; height: 24px; border-radius: 50%; border: 1.5px solid var(--line-strong);
   display: grid; place-items: center; font-style: normal; font-size: .75rem; font-weight: 600; color: var(--ink-2);
 }
 .steps i::before { content: counter(step); }
 .steps li[data-ok="true"] i { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
 .steps li[data-ok="true"] i::before { content: "✓"; }
 .steps li[data-ok="true"] strong { color: var(--ink-2); font-weight: 500; text-decoration: line-through; text-decoration-color: var(--ink-3); }
-.steps strong { font-weight: 600; }
-.steps p { color: var(--ink-2); font-size: .9rem; margin-top: 2px; }
-.steps .btn { margin-top: 14px; }
-.fallback { margin-top: 22px; }
-.fallback summary { cursor: pointer; color: var(--ink-2); font-size: .875rem; }
-.fallback pre { margin: 10px 0 0; padding: 12px 14px; border-radius: 10px; background: var(--sunken); }
+.steps li[data-state="todo"] i, .steps li[data-state="running"] i { border-color: var(--ink); color: var(--ink); }
+.steps li[data-state="failed"] i { border-color: var(--error); color: var(--error); }
+.steps li[data-state="failed"] i::before { content: "!"; }
+.steps li[data-state="unknown"] i { border-style: dashed; border-color: var(--ink-3); }
+.steps li[data-state="skip"] i { opacity: .55; }
+.steps li[data-state="skip"] i::before { content: "–"; }
+.steps li[data-state="skip"] strong { color: var(--ink-2); font-weight: 500; }
+/* 进行中：圈外一道转着的弧（不要动画时是一圈实线） */
+.steps li[data-state="running"] i::after {
+  content: ""; position: absolute; inset: -1.5px; border-radius: 50%; border: 1.5px solid transparent;
+  border-top-color: var(--ink); animation: spin 1s linear infinite;
+}
+@keyframes spin { to { rotate: 360deg; } }
+@media (prefers-reduced-motion: reduce) { .steps li[data-state="running"] i::after { animation: none; border-color: var(--ink); } }
+.step-body { min-width: 0; }
+.step-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 12px; }
+.step-head strong { font-weight: 600; }
+.step-state { margin-left: auto; font-size: .75rem; color: var(--ink-3); white-space: nowrap; }
+.steps li[data-state="ok"] .step-state { color: var(--live); }
+.steps li[data-state="todo"] .step-state, .steps li[data-state="running"] .step-state { color: var(--ink); font-weight: 600; }
+.steps li[data-state="failed"] .step-state { color: var(--error); font-weight: 600; }
+.step-summary { margin-top: 2px; color: var(--ink-2); font-size: .9rem; overflow-wrap: anywhere; }
+.step-site { display: inline-block; margin-top: 2px; color: var(--ink-2); font-size: .85rem; text-underline-offset: 3px; }
+.step-site:hover { color: var(--ink); }
+.step-why { display: grid; gap: 2px; margin-top: 10px; padding: 10px 12px; border-radius: 10px; font-size: .875rem; overflow-wrap: anywhere;
+  border: 1px solid color-mix(in srgb, var(--error) 30%, var(--line)); background: color-mix(in srgb, var(--error) 6%, var(--surface)); }
+.step-cause { color: var(--error); font-weight: 600; }
+.step-next { color: var(--ink-2); }
+.step-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 12px; }
+.step-hint { color: var(--ink-3); font-size: .8rem; }
+.step-extra { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 10px; font-size: .8rem; }
+.step-log {
+  margin: 10px 0 0; padding: 10px 12px; max-height: 280px; overflow: auto; border-radius: 10px; background: var(--sunken); color: var(--ink);
+  font-size: .78rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.setup-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; margin-top: 24px; }
+.report-box { display: grid; gap: 6px; margin-top: 14px; }
+.report-box textarea { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .78rem; }
+#wechat-update p + p { margin-top: 8px; }
 
 /* ---------- 页面网格、卡片 ---------- */
 .split, .column { display: grid; gap: 20px; align-items: start; }
@@ -608,7 +651,6 @@ dialog p.bf-summary { color: var(--ink); font-size: 1rem; font-weight: 650; }
 .dest-form .field-label { color: var(--ink); }
 .field legend { float: left; width: 100%; padding: 0 0 6px; }
 .form-error { color: var(--error) !important; font-size: .875rem; }
-.steps .form-error { margin-top: 10px; }
 .secret-row { display: flex; gap: 8px; margin-top: 14px; }
 .secret-row input { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .85rem; }
 

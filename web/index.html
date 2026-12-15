@@ -26,33 +26,31 @@
     <p class="notice" id="service-notice" role="alert" hidden></p>
     <noscript><p class="notice">启用 JavaScript 后可使用本机控制台。</p></noscript>
 
-    <!-- 未就绪时只显示这一块 -->
+    <!-- 设置向导：服务说 done 为 false，或地址是 #setup 时只显示这一块（js/setup.js） -->
     <section class="setup" id="setup" aria-labelledby="setup-title" hidden>
-      <p class="eyebrow">开始之前</p>
-      <h2 class="setup-title" id="setup-title">先让本机读到微信数据</h2>
-      <ol class="steps" id="setup-steps">
-        <li data-key="installed">
-          <i aria-hidden="true"></i>
-          <div><strong>安装 wechat-cli</strong><p>在项目目录运行 <code>./install.sh</code>。</p></div>
-        </li>
-        <li data-key="wechat">
-          <i aria-hidden="true"></i>
-          <div><strong>打开并登录微信</strong><p>提取密钥要读微信进程的内存，微信必须在运行。</p></div>
-        </li>
-        <li data-key="keys">
-          <i aria-hidden="true"></i>
-          <div>
-            <strong>提取数据库密钥</strong>
-            <p>会弹出系统密码框，并对微信重新签名（保留原有权限）。若提示需要重签，完全退出并重新登录微信后再点一次。</p>
-            <button class="btn primary" type="button" id="init-run">提取密钥</button>
-            <p class="form-error" id="setup-error" role="alert" hidden></p>
-          </div>
-        </li>
-      </ol>
-      <details class="fallback">
-        <summary>或在终端里手动初始化</summary>
-        <pre><code>./init.sh</code></pre>
-      </details>
+      <!-- 在「下载」里直接双击打开的（macOS 放在临时只读位置运行）：整页只说这一句 -->
+      <div class="setup-moved" id="setup-translocated" hidden>
+        <p>先把「微信监控转发」拖进「应用程序」文件夹，再从那里打开</p>
+      </div>
+      <div id="setup-main">
+        <p class="eyebrow">设置向导</p>
+        <h2 class="setup-title" id="setup-title">先让本机读到微信数据</h2>
+        <p class="setup-lead" id="setup-lead">一步一步来：打开页面就把每一步查一遍，只有你点按钮才会改动东西。</p>
+        <p class="update-line" id="setup-update" hidden></p>
+        <p class="form-error" id="setup-error" role="alert" hidden></p>
+        <p class="quiet" id="setup-loading">正在检查…</p>
+        <ol class="steps" id="setup-steps"></ol>
+        <div class="setup-foot">
+          <a class="btn primary" id="setup-start" href="#inbox" hidden>开始使用</a>
+          <button class="btn" type="button" id="setup-report">复制诊断报告</button>
+        </div>
+        <!-- 剪贴板写不进去时：报告放在这里选中，按 ⌘C 复制 -->
+        <div class="report-box" id="setup-report-box" hidden>
+          <label class="sr-only" for="setup-report-text">诊断报告</label>
+          <textarea id="setup-report-text" rows="8" readonly spellcheck="false"></textarea>
+          <p class="quiet">按 ⌘C 复制</p>
+        </div>
+      </div>
     </section>
 
     <!-- 就绪后的工作台：四个页面都是「左栏 + 右栏」同一套网格，卡片边缘对齐 -->
@@ -300,6 +298,7 @@
         <!-- 通用 -->
         <section class="pane" id="set-general" data-section-pane="general" aria-labelledby="set-general-title" hidden>
           <div class="pane-head"><h2 id="set-general-title" tabindex="-1">通用</h2></div>
+          <p class="update-line" id="s-update" hidden></p>
           <div class="form-row">
             <label class="row-label" for="s-poll">刷新间隔</label>
             <div class="row-body">
@@ -439,13 +438,13 @@
           </ul>
           <div class="pane-foot">
             <button class="btn small" type="button" id="image-key" hidden>获取图片密钥</button>
-            <button class="btn small" type="button" id="reinit">重新提取密钥</button>
+            <a class="btn small" id="open-wizard" href="#setup">打开设置向导</a>
           </div>
           <dl class="facts notes">
             <dt>提取密钥</dt>
-            <dd>会弹出系统密码框，并对微信重新签名（保留原有权限）。微信自动更新后可能要重新提取。获取图片密钥提示「没有权限读取微信内存」时，先重新提取密钥，完全退出并重开微信，再获取。</dd>
+            <dd>到「设置向导」里一步步来：给权限、重新签名微信、提取密钥，哪一步不行都会写清原因。微信自动更新后可能要重新提取。获取图片密钥提示「没有权限读取微信内存」时，先在向导里重新提取密钥，完全退出并重开微信，再获取。</dd>
             <dt>磁盘权限</dt>
-            <dd>微信的数据在受保护的目录里。读不到（报 PermissionError）时，到「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里加入「微信监控转发」（在终端里用 <code>./start.sh</code> 起的，加入那个终端）。用 <code>app/build.sh</code> 重编 app 后，要在列表里删掉旧的再加一次。</dd>
+            <dd>微信的数据在受保护的目录里。读不到（报 PermissionError）时，向导的第 1 步会打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，把「微信监控转发」加进去（在终端里用 <code>./start.sh</code> 起的，加入那个终端）。用 <code>app/build.sh</code> 重编 app 后，要在列表里删掉旧的再加一次。</dd>
           </dl>
         </section>
 
@@ -611,6 +610,17 @@
         <button class="btn primary" type="submit" id="token-save">保存</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- 一键更新、一键安装微信：会退出微信、下载几百 MB，确认了才开始（js/setup.js 写标题和大小） -->
+  <dialog id="wechat-update" closedby="any" aria-labelledby="wechat-update-title">
+    <div class="dialog-head"><h1 id="wechat-update-title">更新微信</h1></div>
+    <p id="wechat-update-text"></p>
+    <p>下载完先核对腾讯的签名，再替换「应用程序」里的微信，替换时要输入本机密码。</p>
+    <div class="dialog-actions">
+      <button class="btn" type="button" id="wechat-update-cancel">取消</button>
+      <button class="btn primary" type="button" id="wechat-update-go">继续</button>
+    </div>
   </dialog>
 
   <!-- 只显示一次：webhook 的签名 secret，或拉取口的拉取令牌（destinations.js 换标题和说明） -->

@@ -35,3 +35,5 @@ session-files/
 .local/
 /wechat-cli-local-web.zip
 app/build/
+dist/
+/build/

@@ -1,5 +1,5 @@
 // 页面入口：导入各模块、路由、顶栏状态、启动轮询。
-import {byId, state, ready, groups, setupFlags, recentError, onRender, startPolling} from "./js/core.js";
+import {byId, state, ready, groups, recentError, onRender, startPolling} from "./js/core.js";
 import {ensureSessions, onSessionsLoaded, init as initSessions} from "./js/sessions.js";
 import {renderPicker, openContext, init as initHistory} from "./js/history.js";
 import {loadChannels, leaveChannels, init as initChannels} from "./js/channels.js";
@@ -7,20 +7,27 @@ import {renderDestinations, init as initDestinations} from "./js/destinations.js
 import {routeInbox, renderInbox, init as initInbox} from "./js/inbox.js";
 import {renderBackfill, init as initBackfill} from "./js/backfill.js";
 import {closeEditor, leaveOk, isDirty, renderEditor, destsChanged, destAdded, init as initEditor} from "./js/group-editor.js";
-import {renderSettings, renderSettingsLive, runInit, isKeysBusy, init as initSettings} from "./js/settings.js";
+import {renderSettings, renderSettingsLive, init as initSettings} from "./js/settings.js";
+import {renderSetup, init as initSetup} from "./js/setup.js";
 
+// 门槛：显示向导还是控制台。setup.done 是三态（null | false | true）：done == null（后端首次检查还没跑完，或 /api/state 出错兜底）时
+// 默认先显示控制台、不锁死这次载入的决定；等第一次拿到真正的布尔值（typeof done === "boolean"）才定一次并锁住（done === false 进向导，
+// done === true 进控制台；地址是 #setup 也进向导）。锁住之后 done 再变不会把人从一个视图搬到另一个：
+// 向导里 done 变 true，向导留着、出现「开始使用」，点了去 #inbox；控制台里 done 变 false，只有顶栏变红写「设置需要处理」（见 renderRun）。
+// 换地址才换视图：去 #setup 一定是向导，去别的地址一定是控制台（route 里改）。向导自己的内容在 js/setup.js
+let gate = "console";    // 当前视图："wizard" | "console"
+let gateLocked = false;  // 第一次拿到布尔值 setup.done 时锁一次
 function renderGate() {
-  const showSetup = state.connected && !ready();
-  byId("setup").hidden = !showSetup;
-  byId("console").hidden = !state.connected || !ready();
-  byId("views").hidden = !state.connected || !ready();
-  if (ready()) ensureSessions();
-  if (!showSetup) return;
-  const flags = setupFlags();
-  for (const li of byId("setup-steps").children) li.dataset.ok = String(flags[li.dataset.key]);
-  const btn = byId("init-run");
-  btn.disabled = isKeysBusy() || !flags.installed || !flags.wechat;
-  btn.textContent = isKeysBusy() ? "等待系统密码框…" : "提取密钥";
+  const done = state.view.setup?.done;
+  if (!gateLocked && state.connected && typeof done === "boolean") {
+    gateLocked = true;
+    gate = !done || location.hash.split("?")[0] === "#setup" ? "wizard" : "console";
+  }
+  const wizard = state.connected && gate === "wizard";
+  byId("setup").hidden = !wizard;
+  byId("console").hidden = !state.connected || wizard;
+  byId("views").hidden = !state.connected || (wizard && done === false);  // 向导里 done 不为 false 时（#setup 打开着）导航还在：想回控制台点它也行
+  if (!byId("console").hidden && ready()) ensureSessions();
 }
 
 // 顶栏：几个组在监控、上次检查。出错时（服务报错、没就绪、刚出的错）变红写原因，点它去相关的地方：
@@ -35,7 +42,8 @@ function renderRun() {
   let [mode, text, to] = ["idle", all.length ? "没有组在监控" : "还没有监控组", "#inbox"];
   if (!state.connected) [mode, text, to] = ["error", "未连接本机服务", null];
   else if (state.view.error) [mode, text, to] = ["error", state.view.error, "#settings/wechat"];
-  else if (!ready()) [mode, text, to] = ["error", "微信数据还没就绪", "#settings/wechat"];
+  else if (state.view.setup?.done === false) [mode, text, to] = ["error", "设置需要处理", "#setup"];
+  else if (!ready()) [mode, text, to] = ["error", "微信数据还没就绪", "#setup"];
   else if (err) [mode, text, to] = ["error", [err.group_name, err.detail].filter(Boolean).join(" · "), err.group ? `#inbox/${err.group}` : "#settings/wechat"];
   else if (live) [mode, text] = ["running", `${live} / ${all.length} 个组在监控` + (lastCheck ? ` · 上次检查 ${lastCheck.slice(0, 5)}` : "")];
   // 只在变了时写：它是读屏的播报区，每次轮询重写会重念
@@ -45,11 +53,8 @@ function renderRun() {
   if (box.lastElementChild.textContent !== text) box.lastElementChild.textContent = text;
 }
 
-// 引导页的「提取密钥」（设置 → 微信数据的「重新提取密钥」同一个，见 settings.js）
-byId("init-run").addEventListener("click", runInit);
-
 /* ---------- 四个页面：收件箱 / 查询历史 / 视频号 / 设置 ---------- */
-// 地址：#inbox（默认）、#inbox/<组id>、#inbox/<组id>/settings、#inbox/msg/<消息id>、#history?chat=…&at=…、#channels、#settings/<栏目>
+// 地址：#inbox（默认）、#inbox/<组id>、#inbox/<组id>/settings、#inbox/msg/<消息id>、#history?chat=…&at=…、#channels、#settings/<栏目>、#setup（设置向导，不是四个页面之一）
 const PAGES = ["inbox", "history", "channels", "settings"];
 let shown = null;  // 当前显示的地址；返回、前进键离开改了没保存的组设置、又选了不走时改回它
 let shownPage = "";
@@ -64,7 +69,10 @@ function route() {
   for (const dialog of document.querySelectorAll("dialog[open]:not(#secret-dialog)")) dialog.close();
   const [path, query = ""] = location.hash.slice(1).split("?");
   const [head, ...rest] = path.split("/");
-  const page = PAGES.includes(head) ? head : "inbox";
+  // 换地址才换视图：#setup 是向导，别的地址（包括从向导里点走）是控制台；第一次拿到布尔值 setup.done 时由 renderGate 定一次
+  if (head === "setup") gate = "wizard";
+  else if (gate === "wizard") gate = "console";
+  const page = head === "setup" || PAGES.includes(head) ? head : "inbox";
   const samePage = page === shownPage;  // 同一页里换了组、栏目
   if (page !== head) history.replaceState(null, "", "#inbox");  // 空的、旧的（#monitor）、不认识的
   for (const id of PAGES) {
@@ -89,11 +97,14 @@ function route() {
   back.setAttribute("href", lastInbox);
   // 窄窗口里左栏在上面：同一页里换了组、栏目，把右边滚到眼前
   const view = byId(page + "-view");
-  if (samePage && getComputedStyle(view).gridTemplateColumns.split(" ").length < 2) {
+  if (view && samePage && getComputedStyle(view).gridTemplateColumns.split(" ").length < 2) {
     [...view.children].slice(1).find((n) => !n.hidden)?.scrollIntoView({block: "start"});
   }
   shown = location.hash;
   shownPage = page;
+  // 向导和控制台的切换（「开始使用」、设置里的「打开设置向导」）不等下一次轮询
+  renderGate();
+  renderSetup();
 }
 window.addEventListener("hashchange", route);
 window.addEventListener("beforeunload", (event) => { if (isDirty()) event.preventDefault(); });
@@ -101,6 +112,17 @@ window.addEventListener("beforeunload", (event) => { if (isDirty()) event.preven
 document.addEventListener("click", (event) => {
   const a = event.target.closest?.('a[href^="#"]');
   if (a && a.getAttribute("href") !== location.hash && !leaveOk()) event.preventDefault();
+});
+// 从向导里点走（「开始使用」、顶栏导航、顶栏状态）：链接的地址和现在的地址一样时（向导盖在 #inbox 上、点「收件箱」或顶栏状态；done 变 true 后点「开始使用」）
+// 不会有 hashchange，route 不跑，向导就关不掉：这里自己切到控制台（目标还是 #setup 的留着）。地址不一样的，route 里换视图
+document.addEventListener("click", (event) => {
+  const a = event.target.closest?.('a[href^="#"]');
+  if (event.defaultPrevented || gate !== "wizard" || !a || !(a.id === "setup-start" || a.id === "run-state" || a.closest("#views"))) return;
+  if (a.getAttribute("href") === location.hash && a.getAttribute("href") !== "#setup") {
+    gate = "console";
+    renderGate();
+    renderSetup();
+  }
 });
 
 /* ---------- 对话框点空白处关闭（Safari 还不支持 closedby） ---------- */
@@ -117,8 +139,8 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
 }
 
 /* ---------- 启动 ---------- */
-// 每次轮询后的重绘顺序：就绪闸门、顶栏、收件箱、提取历史的进度、组设置的实时部分、目的地、设置里跟着状态变的几块
-for (const fn of [renderGate, renderRun, renderInbox, renderBackfill, renderEditor, renderDestinations, renderSettingsLive]) onRender(fn);
+// 每次轮询后的重绘顺序：向导闸门、向导、顶栏、收件箱、提取历史的进度、组设置的实时部分、目的地、设置里跟着状态变的几块
+for (const fn of [renderGate, renderSetup, renderRun, renderInbox, renderBackfill, renderEditor, renderDestinations, renderSettingsLive]) onRender(fn);
 // 会话列表读完后：查询历史的选择列跟着重绘（组设置里的会话标签由 group-editor 自己登记）
 onSessionsLoaded(renderPicker);
 initSessions();
@@ -128,6 +150,7 @@ initInbox();
 initBackfill();
 initEditor();
 initSettings();
+initSetup();
 // 目的地列表变了，组设置里的勾选框跟着重画；在组设置里加的目的地顺手勾上
 initDestinations({listChanged: destsChanged, added: destAdded});
 route();

@@ -30,6 +30,7 @@ from wechat_monitor import Monitor
 from wechat_outbox import ACTIVE_JOBS, Outbox
 from wechat_sender import Sender
 from wechat_settings import Settings
+from wechat_setup import Setup, SetupBusy, app_version
 
 ASSETS = {
     "/": ("index.html", "text/html"),
@@ -44,9 +45,10 @@ ASSETS = {
     "/js/group-editor.js": ("js/group-editor.js", "text/javascript"),
     "/js/backfill.js": ("js/backfill.js", "text/javascript"),
     "/js/settings.js": ("js/settings.js", "text/javascript"),
+    "/js/setup.js": ("js/setup.js", "text/javascript"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
-POST_ACTIONS = {"init", "image-key", "history", "export", "export-links", "monitor-start", "monitor-stop",
+POST_ACTIONS = {"setup-run", "image-key", "history", "export", "export-links", "monitor-start", "monitor-stop",
                 "group-save", "group-delete", "group-run", "archive-reveal", "settings-save",
                 "channels-add", "channels-reveal", "yuanbao-cookie",
                 "destination-add", "destination-delete", "destination-test",
@@ -197,6 +199,8 @@ class App:
         self.feed_thread = None  # 拉取口开着但没起来时，每 FEED_RETRY_SEC 秒再试一次
         self.closing = Event()  # 控制台退出（close）
         self.links_before = config_path.with_name("links-before")  # 进群前的链接，见 wechat_links
+        self.setup = Setup(config_path.parent, cli_bin)  # 设置向导，见 wechat_setup
+        self.setup.start()  # 后台每 5 分钟现查一次：/api/state 里的 setup.done、attention 只读它的缓存，靠这个跟得上
 
     def start(self) -> None:
         """端口绑上之后才做的事：接着上次在监控的组，再清一次过期消息。别的控制台占着端口时，这个控制台不该动监控和清理。"""
@@ -219,10 +223,39 @@ class App:
             self.monitor._log(None, None, "error", "清理旧消息失败：%s" % type(e).__name__)
 
     def state(self) -> dict:
-        return {"setup": pipeline.setup_status(cli_bin()), "monitor": self.monitor.status(),
+        return {"setup": {**pipeline.setup_status(cli_bin()), **self.setup.summary()}, "monitor": self.monitor.status(),
                 "destinations": self.destinations.public(), "archive_dir": str(self.settings.archive_dir()),
                 "settings": self.settings.get(), "unread": self.unread_total(), "feed": self.feed_state(),
-                "outbox_error": self.outbox_error}
+                "outbox_error": self.outbox_error, "app": self.app_info()}
+
+    def app_info(self, *, cached_only: bool = True) -> dict:
+        """{"version": 这个 app 的版本, "latest": 有新版本时它的版本号, "url": 它的发行页}；没有新版本、查不到时 latest、url 是 null。
+        /api/state 默认只读缓存（cached_only=True，不拦在联网请求上）；/api/setup 传 cached_only=False 允许现查。"""
+        try:
+            update = self.setup.app_update(cached_only=cached_only) or {}
+        except OSError:
+            update = {}
+        return {"version": app_version(), "latest": update.get("latest"), "url": update.get("url")}
+
+    def setup_page(self) -> dict:
+        """/api/setup：设置向导整页要的数据。先 steps() 现查一遍：done、attention 用的是这一遍的结果。"""
+        steps = self.setup.steps()
+        return {"steps": steps, "run": self.setup.current(), **self.setup.summary(), "app": self.app_info(cached_only=False),
+                "wechat": self.setup.wechat_info()}
+
+    def setup_run(self, data: dict) -> dict:
+        """/api/setup-run {"step", "action"}：open 是即时动作（打开系统设置那一页 / 微信）回 {}，别的起一次后台运行回 {"run_id"}。
+        已经有一步在跑抛 SetupBusy（409）；不认得的操作抛 ValueError（400）；打不开系统设置、微信也是 400，带上「打开…失败」的原因。"""
+        step, action = data.get("step"), data.get("action")
+        if not isinstance(step, str) or not isinstance(action, str):
+            raise ValueError("请求格式不正确。")
+        if action == "open":
+            try:
+                self.setup.open(step)
+            except OSError as e:  # 原因是 wechat_wxapp 写好的「打开微信失败（…）」，别被笼统的「操作失败」盖住
+                raise ValueError(str(e)) from None
+            return {}
+        return {"run_id": self.setup.run(step, action)}
 
     # ---- 拉取口 ----
     def apply_feed(self) -> None:
@@ -552,8 +585,8 @@ class App:
         } for r in rows if not folder_entry(r["username"])]}
 
     def action(self, name: str, data: dict) -> dict:
-        if name == "init":
-            return pipeline.run_init_privileged(cli_bin())
+        if name == "setup-run":
+            return self.setup_run(data)
         if name == "image-key":
             return pipeline.obtain_image_key()
         if name == "group-save":
@@ -784,10 +817,16 @@ def make_server(config_path: Path, port: int):
                 try:
                     self.reply(200, {**app.state(), "csrf": csrf})
                 except pipeline.PipelineError as e:
-                    self.reply(200, {"setup": {"state": "error"}, "monitor": self.monitor_safe(),
+                    self.reply(200, {"setup": {"state": "error", **app.setup.summary()}, "monitor": self.monitor_safe(),
                                      "destinations": app.destinations.public(), "settings": app.settings.get(),
                                      "unread": app.unread_total(), "feed": app.feed_state(), "outbox_error": app.outbox_error,
-                                     "error": str(e), "csrf": csrf})
+                                     "app": app.app_info(), "error": str(e), "csrf": csrf})
+            elif self.path == "/api/setup":
+                self.reply(200, app.setup_page())
+            elif self.path == "/api/setup-log" or self.path.startswith("/api/setup-log?"):
+                self.setup_log()
+            elif self.path == "/api/setup-report":
+                self.reply(200, {"text": app.setup.report()})
             elif self.path == "/api/sessions":
                 try:
                     self.reply(200, app.sessions())
@@ -828,6 +867,14 @@ def make_server(config_path: Path, port: int):
                 self.send(200, raw, media)
             else:
                 self.reply(404, {"error": "页面不存在。"})
+
+        def setup_log(self):
+            """/api/setup-log?run=<run_id>：这次运行的日志全文（主目录换成了 ~）。没有这次运行（含 ../ 之类不是运行号的）404。"""
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            text = app.setup.log_text(q.get("run"))
+            if text is None:
+                return self.reply(404, {"error": "没有这次运行的记录"})
+            self.reply(200, {"text": text})
 
         def outbox_read(self, read):
             """读发件流的 GET：参数不对 400；发件流读不出来（打不开、被锁住）500 带原因。"""
@@ -884,6 +931,8 @@ def make_server(config_path: Path, port: int):
                 self.reply(200, app.action(action, data))
             except pipeline.PipelineError as e:
                 self.reply(502, {"error": str(e)})
+            except SetupBusy as e:  # 是 ValueError：要在下面那条之前接
+                self.reply(409, {"error": str(e)})
             except (ValueError, DestinationError, OSError, wechat_yuanbao.YuanbaoError) as e:
                 self.reply(400, {"error": error_message(e)})
             except sqlite3.Error:

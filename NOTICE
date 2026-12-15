@@ -4,3 +4,10 @@
 vendor/wechat-cli-0.2.4 是 wechat-cli 0.2.4 的原样源码（npm 包 @canghe_ai/wechat-cli），
 取自 https://github.com/huohuoer/wechat-cli 提交 a3789232d4f79bf0b30634d9dadbce71e4acd601，
 许可证为 Apache-2.0，见 vendor/wechat-cli-0.2.4/LICENSE。来源和检查记录见 vendor/README.md。
+
+vendor/weflow-dbkey 里的 macos_dbkey_scan.py、_cli.py、macos_find_blob.c、macos_find_blob_multi.c
+是 weflow-cli 的原样源码，取自 https://github.com/zhuobichen/weflow-cli 提交
+ef57d7684ef42a80b5ed0f58e51003ff2ed242ec（仓库 scripts/ 目录），许可证为 MIT，见
+vendor/weflow-dbkey/LICENSE。来源、提交和 SHA256 校验记录见 vendor/weflow-dbkey/README.md。
+同目录的 convert_keys.py 不是 weflow 的文件，是本项目把 weflow 扫描结果转成 all_keys.json 的脚本，
+版权归本项目作者，按 Apache-2.0 发布。

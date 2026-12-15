@@ -1,0 +1,23 @@
+# 发行版的依赖，版本和哈希钉死（build_release.sh 用 pip download --require-hashes，arm64、x86_64 各下一份）。
+# 哈希取自 PyPI 的 JSON 接口 https://pypi.org/pypi/<名>/<版本>/json，只收 cp315 能用的 macOS 轮子：
+# click、pycparser 是纯 Python；pycryptodome、silk-python 用 universal2（两种架构同一份）；zstandard、cffi 是 arm64、x86_64 分开的两份。
+# click-8.5.1-py3-none-any.whl
+click==8.5.1 \
+    --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37
+# pycryptodome-3.24.1-cp37-abi3-macosx_10_9_universal2.whl
+pycryptodome==3.24.1 \
+    --hash=sha256:558b9233ff2afb42f92115ae9b4414d08c0e567790619e878cf72947d7c38a11
+# zstandard-0.26.0-cp315-cp315-macosx_11_0_arm64.whl、zstandard-0.26.0-cp315-cp315-macosx_10_15_x86_64.whl
+zstandard==0.26.0 \
+    --hash=sha256:8aa531705ac0bb8936762cec617d1e5b1783760c3f7474a6ebcd76c3e39a0136 \
+    --hash=sha256:8146d16fd611a2abb2345fab943e45cfdadb19fb82775584b04a0289664fb1a7
+# cffi-2.1.1-cp315-cp315-macosx_11_0_arm64.whl、cffi-2.1.1-cp315-cp315-macosx_10_15_x86_64.whl
+cffi==2.1.1 \
+    --hash=sha256:2ae64be792b8966f2c69538199728b290e34726562896df1e5dc8ffd8d8188e8 \
+    --hash=sha256:fb92203a88b3d3053034db775110081c49d28be6551923805e039924093761e4
+# pycparser-3.12-py3-none-any.whl
+pycparser==3.12 \
+    --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+# silk_python-0.2.9-cp315-cp315-macosx_10_15_universal2.whl
+silk-python==0.2.9 \
+    --hash=sha256:09bf486252ca11eca8323ba8d0e8a56984a1d7bb4d4f35d583772fd61c0598b4

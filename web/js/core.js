@@ -95,8 +95,26 @@ export const fmtNum = (n) => Number(n ?? 0).toLocaleString("zh-CN");
 // 聊天里来的链接只认 http(s)：别的（file://、自定义协议、javascript:）在菜单栏 app 里会直接交给系统打开，一律不做成链接
 export const webUrl = (url) => (typeof url === "string" && /^https?:\/\//i.test(url) ? url : "");
 
-// 菜单栏 app 的窗口里有 wechatMonitor 这个通道（弹元宝登录窗口、选文件夹）；普通浏览器里没有
+// 菜单栏 app 的窗口里有 wechatMonitor 这个通道（弹元宝登录窗口、选文件夹、退出微信）；普通浏览器里没有
 export const appBridge = () => window.webkit?.messageHandlers?.wechatMonitor;
+
+// app 新版本：一行「有新版本 x.y.z」。链接只认 Release 页（服务端也只放这个前缀的），别的网址只显示文字，不做成链接。
+// 每次重绘都会调：内容没变就不动 DOM，免得点到一半的链接被换掉
+export const RELEASES = "https://github.com/Ray-hola/WeExporter/releases/";
+export function fillUpdate(box, app) {
+  const latest = typeof app?.latest === "string" ? app.latest : "";
+  const url = typeof app?.url === "string" && app.url.startsWith(RELEASES) ? app.url : "";
+  box.hidden = !latest;
+  const key = latest + "\n" + url;
+  if (!latest || box.dataset.key === key) return;
+  box.dataset.key = key;
+  if (!url) return box.replaceChildren(`有新版本 ${latest}`);
+  const link = el("a", "", `有新版本 ${latest}`);
+  link.href = url;
+  link.target = "_blank";
+  link.rel = "noopener";
+  box.replaceChildren(link);
+}
 
 // 长文字收起来：长消息默认超过 280 字或 6 行；元宝总结用 90 字、3 行
 export const isLong = (text, chars = 280, lines = 6) => text.length > chars || text.split("\n").length > lines;

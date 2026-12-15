@@ -14,6 +14,7 @@ os.environ["STUB_STATE"] = STATE
 # 家目录、配置目录指到临时目录：来源 id 读 ~/.wechat-cli/config.json，别碰真实数据（要在导入模块之前设）
 FAKE_HOME = Path(tempfile.mkdtemp())
 os.environ.update({"HOME": str(FAKE_HOME), "XDG_CONFIG_HOME": str(FAKE_HOME / ".config")})
+os.environ.pop("WEEXPORTER_APP", None)  # 发行版靠它认出自己（pipeline.bundled、设置向导的 translocated）：从 app 里跑测试也按开发版算
 
 import wechat_pipeline as pipeline
 import wechat_destinations as dest
@@ -1142,6 +1143,97 @@ check("媒体并发去取（8 条各 0.3 秒，一共不到 1 秒），按原顺
       and [o["media"]["file"] for o in outs] == [f"群_A_{i}.jpg" for i in range(8)], (spent, [o["media"].get("file") for o in outs]))
 wr.media_content = saved_mc
 
+# ---------- 设置向导：控制台里的 Setup 换成假微信（不碰真的微信、~/.wechat-cli、osascript，不联网） ----------
+import wechat_setup, wechat_wxapp
+
+SETUP_FORBIDDEN = []  # 假的管理员脚本、提取密钥一旦被调到就记在这里：这些测试一次都不该走到
+
+
+def setup_forbidden(*args, **kwargs):
+    SETUP_FORBIDDEN.append(args)
+    raise AssertionError("设置向导的测试不该走到管理员脚本")
+
+
+class SetupWx:
+    """wechat_wxapp 的替身（同名函数，和 tests/test_setup.py 里的 FakeWx 一样）：微信装好了、也重签了、在运行、有写入。"""
+
+    def __init__(self):
+        self.calls, self.open_error = [], None
+        self.latest = {"version": "4.2.1", "url": "https://dldir1v6.qq.com/weixin/Universal/Mac/WeChatMac_4.2.1.dmg", "size": 3}
+
+    def files_dir(self):
+        d = FAKE_HOME / "xwechat_files"
+        d.mkdir(exist_ok=True)
+        return d
+
+    def installed(self, app=None):
+        return {"version": "4.2.1", "bundle_id": wechat_wxapp.BUNDLE_ID}
+
+    def signature(self, app=None, run=None):
+        return {"team": None, "adhoc": True, "task_allow": True}
+
+    def older(self, installed, latest):
+        return wechat_wxapp.older(installed, latest)
+
+    def official_latest(self, fetch=None):
+        return dict(self.latest)
+
+    def running_pid(self, run=None):
+        return 4242
+
+    def started_at(self, pid, run=None, now=None):
+        return 100.0
+
+    def current_account(self):
+        return FAKE_HOME / "xwechat_files" / "wxid_abc"
+
+    def written_since(self, account, ts):
+        return True
+
+    def open_wechat(self, run=None):
+        self.calls.append("open_wechat")
+        if self.open_error:
+            raise self.open_error
+
+    def open_pane(self, which, run=None):
+        self.calls.append("open_pane:" + which)
+
+
+class SetupSessions:
+    """假的 pipeline.list_sessions。hold 是个 Event 时，下一次调用停在那儿等它放行（只拦一次），entered 记「已经停在里面了」。"""
+
+    def __init__(self):
+        self.hold, self.entered, self.calls = None, threading.Event(), []
+
+    def __call__(self, wechat_cli, limit=50):
+        self.calls.append((wechat_cli, limit))
+        hold, self.hold = self.hold, None
+        if hold is not None:
+            self.entered.set()
+            hold.wait(5)
+        return [{"username": "wxid_abc"}]
+
+
+def setup_release(reply):
+    """假的 app 新版本查询：fetch(url) -> dict。"""
+    return lambda url: dict(reply)
+
+
+class FakeSetup(wechat_setup.Setup):
+    """App 里 Setup(folder, cli_bin) 的替身：还是这个类，wx / sessions / fetch 换成假的；start() 只记次数，不起刷新线程。"""
+    RELEASE = {"tag_name": "v1.1.0", "html_url": "https://github.com/Ray-hola/WeExporter/releases/tag/v1.1.0"}
+
+    def __init__(self, folder, cli_bin):
+        self.fake_wx, self.fake_sessions, self.started = SetupWx(), SetupSessions(), 0
+        super().__init__(folder, cli_bin, wx=self.fake_wx, privileged=setup_forbidden, init=setup_forbidden,
+                         sessions=self.fake_sessions, fetch=setup_release(self.RELEASE))
+
+    def start(self, every=300):
+        self.started += 1
+
+
+web.Setup = FakeSetup  # 要在第一次 make_server 之前换：App 建 Setup 时就用这个
+
 # ---------- HTTP handler (socketpair) ----------
 cfg = tmpdir() / "config.json"
 ARCHIVE_T, CHANNELS_T = tmpdir() / "微信消息", tmpdir() / "视频号"  # 设置里的存放位置指到临时目录，不碰真的「下载」
@@ -1185,8 +1277,149 @@ set_state({"sessions": [{"chat": "群A", "username": "a@chatroom", "is_group": T
 s, d = http("GET", "/api/state")
 TOKEN = d["csrf"]
 check("state 返回 setup+monitor+csrf", s == 200 and "setup" in d and "monitor" in d and TOKEN, d)
+check("首轮现查前 /api/state：setup.done 是 None（未知）、app 只看缓存不联网",
+      d["setup"].get("done") is None and d["setup"].get("attention") is False
+      and d.get("app") == {"version": "1.0.0", "latest": None, "url": None}, (d.get("setup"), d.get("app")))
 s, d = http("GET", "/api/state", host=False)
 check("错误 Host 403", s == 403, (s, d))
+
+# ---------- 设置向导：/api/setup*、/api/state 里的 setup 和 app ----------
+SETUP_KEYS = {"key", "title", "state", "summary", "cause", "next", "action", "action_label", "blocked_by", "run_id"}
+SETUP_RUN_KEYS = {"run_id", "step", "action", "state", "started", "ended", "code", "progress", "cause", "next", "tail"}
+NEWER = {"version": "1.0.0", "latest": "1.1.0", "url": "https://github.com/Ray-hola/WeExporter/releases/tag/v1.1.0"}
+
+
+def setup_wait(timeout=5):
+    """等后台那次运行跑完。"""
+    end = time.monotonic() + timeout
+    while app.setup.current() is not None and time.monotonic() < end:
+        time.sleep(0.01)
+    return app.setup.current() is None
+
+
+check("App.setup 是 Setup(config 同级目录, cli_bin)，起来时 start() 只调了一次（刷新线程）",
+      isinstance(app.setup, wechat_setup.Setup) and app.setup.folder == cfg.parent and app.setup.cli_bin is web.cli_bin
+      and app.setup.started == 1, (app.setup.folder, app.setup.started))
+s, d = http("GET", "/api/setup")
+sv_steps = d.get("steps") or []
+check("GET /api/setup 200：七步、按顺序、每步的键齐全", s == 200 and [x["key"] for x in sv_steps] == list(wechat_setup.STEPS)
+      and all(set(x) == SETUP_KEYS for x in sv_steps), (s, d))
+check("GET /api/setup：run 没有在跑的是 null，done、attention、translocated 是布尔", s == 200 and d["run"] is None
+      and all(isinstance(d[k], bool) for k in ("done", "attention", "translocated")) and d["translocated"] is False, d)
+check("GET /api/setup：app 带版本号、有新版本时带 latest 和链接；wechat 是微信的版本、官网版本、签名",
+      d.get("app") == NEWER and d.get("wechat") == {"version": "4.2.1", "official": {"version": "4.2.1", "size": 3}, "signature": "adhoc+task_allow"},
+      (d.get("app"), d.get("wechat")))
+check("GET /api/setup：顶层只有约定的几个键", set(d) == {"steps", "run", "done", "attention", "translocated", "app", "wechat"}, sorted(d))
+check("GET /api/setup、/api/setup-report 别的 Host 403", http("GET", "/api/setup", host=False)[0] == 403
+      and http("GET", "/api/setup-report", host=False)[0] == 403
+      and http("GET", "/api/setup-log?run=x", host=False)[0] == 403, None)
+
+# 在 /api/state 里：setup.state 照旧，多 done、attention（和 translocated）；顶层多 app
+s, d = http("GET", "/api/state")
+check("/api/state：setup.state 照旧，多了 done、attention（布尔）", s == 200 and {"state", "wechat_running", "wechat_cli", "cards"} <= set(d["setup"])
+      and isinstance(d["setup"]["done"], bool) and isinstance(d["setup"]["attention"], bool) and d["setup"]["translocated"] is False, d.get("setup"))
+check("/api/state：顶层 app 带 version、latest、url", d.get("app") == NEWER, d.get("app"))
+real_update = app.setup.app_update
+app.setup.app_update = lambda cached_only=False: None  # 没有新版本
+s, d = http("GET", "/api/state")
+app.setup.app_update = real_update
+check("/api/state：没有新版本时 app 是 {version, latest: null, url: null}", s == 200 and d.get("app") == {"version": "1.0.0", "latest": None, "url": None}, d.get("app"))
+def update_unwritable(cached_only=False):
+    raise OSError("状态文件写不进去")
+app.setup.app_update = update_unwritable  # 查到了新版本但存不进状态文件
+s, d = http("GET", "/api/state")
+s2, d2 = http("GET", "/api/setup")
+app.setup.app_update = real_update
+check("app 新版本存不进状态文件（OSError）：/api/state、/api/setup 照常返回，只是没有 latest", s == 200 and d.get("app") == {"version": "1.0.0", "latest": None, "url": None}
+      and s2 == 200 and d2["app"]["latest"] is None and len(d2["steps"]) == 7, (s, d.get("app"), s2))
+os.environ["WEEXPORTER_APP"] = "/private/var/folders/x/AppTranslocation/y/d/WeExporter.app"  # 从「下载」里直接打开的 app（被 macOS 挪到随机位置）
+s, d = http("GET", "/api/state")
+s2, d2 = http("GET", "/api/setup")
+os.environ.pop("WEEXPORTER_APP")
+check("app 被 macOS 挪了位置（AppTranslocation）：state.setup 和 /api/setup 都说 translocated", s == 200 and d["setup"]["translocated"] is True
+      and s2 == 200 and d2["translocated"] is True, (d.get("setup"), d2.get("translocated")))
+
+# 不带令牌、操作不对、参数不对
+s, d = http("POST", "/api/setup-run", {"step": "read", "action": "check"})
+check("setup-run 没有令牌 403", s == 403, (s, d))
+s, d = http("POST", "/api/setup-run", {"step": "nope", "action": "x"}, csrf=TOKEN)
+check("setup-run 没有这一步 400，带原因", s == 400 and d.get("error") == "没有这个操作", (s, d))
+check("setup-run 步骤和动作对不上、参数不是字符串 400", all(http("POST", "/api/setup-run", body, csrf=TOKEN)[0] == 400 for body in (
+    {"step": "read", "action": "extract"}, {"step": "disk", "action": "check"}, {"step": 1, "action": "check"}, {"step": "read"},
+    {"action": "check"}, {"step": ["read"], "action": ["check"]}, {"step": "read", "action": None})), None)
+check("没有任何一次运行被误起", app.setup.current() is None and not app.setup._state["runs"], app.setup._state["runs"])
+
+# 即时动作：open
+s, d = http("POST", "/api/setup-run", {"step": "disk", "action": "open"}, csrf=TOKEN)
+s2, d2 = http("POST", "/api/setup-run", {"step": "appmgmt", "action": "open"}, csrf=TOKEN)
+s3, d3 = http("POST", "/api/setup-run", {"step": "login", "action": "open"}, csrf=TOKEN)
+check("setup-run open：打开系统设置那一页、打开微信，回 {}，不记运行", (s, d, s2, d2, s3, d3) == (200, {}, 200, {}, 200, {}) and
+      app.setup.fake_wx.calls == ["open_pane:disk", "open_pane:appmgmt", "open_wechat"] and not app.setup._state["runs"],
+      (s, d, s2, d2, s3, d3, app.setup.fake_wx.calls))
+check("setup-run open 只认 disk、appmgmt、login，别的一步 400", all(http("POST", "/api/setup-run", {"step": k, "action": "open"}, csrf=TOKEN)[0] == 400
+      for k in ("wechat", "sign", "keys", "read", "nope")), None)
+app.setup.fake_wx.open_error = OSError("打开微信失败（The application cannot be found）")
+s, d = http("POST", "/api/setup-run", {"step": "login", "action": "open"}, csrf=TOKEN)
+app.setup.fake_wx.open_error = None
+check("setup-run open 打不开：400，带上「打开微信失败…」的原因（不是笼统的「操作失败」）", s == 400 and d == {"error": "打开微信失败（The application cannot be found）"}, (s, d))
+
+# 运行：一次一个
+sv_gate = threading.Event()
+app.setup.fake_sessions.hold = sv_gate
+app.setup.fake_sessions.entered.clear()
+s, d = http("POST", "/api/setup-run", {"step": "read", "action": "check"}, csrf=TOKEN)
+SV_RUN = d.get("run_id")
+check("setup-run read/check 200 带 run_id（后台去跑，不等跑完）", s == 200 and set(d) == {"run_id"} and isinstance(SV_RUN, str)
+      and app.setup.fake_sessions.entered.wait(5), (s, d))
+s, d = http("POST", "/api/setup-run", {"step": "read", "action": "check"}, csrf=TOKEN)
+check("上一步还在跑：再发一次 409，带「已经有一步在运行」", s == 409 and d == {"error": wechat_setup.BUSY}, (s, d))
+s, d = http("POST", "/api/setup-run", {"step": "nope", "action": "x"}, csrf=TOKEN)
+check("上一步还在跑时，不认得的请求还是 400（409 只给合法的请求）", s == 400, (s, d))
+s, d = http("GET", "/api/setup")
+sv_run = d.get("run") or {}
+check("运行中的 /api/setup：run 是那次运行（running），读到消息那步也是 running 并带 run_id", s == 200 and set(sv_run) == SETUP_RUN_KEYS
+      and sv_run["run_id"] == SV_RUN and sv_run["state"] == "running" and {x["key"]: x for x in d["steps"]}["read"]["state"] == "running"
+      and {x["key"]: x for x in d["steps"]}["read"]["run_id"] == SV_RUN, d.get("run"))
+sv_gate.set()
+check("放行后这次运行跑完", setup_wait())
+s, d = http("GET", "/api/setup")
+sv_read = {x["key"]: x for x in d["steps"]}["read"]
+check("跑完后 /api/setup：run 回到 null；读到消息那步不再是 running，run_id 还指着这次", s == 200 and d["run"] is None
+      and sv_read["state"] != "running" and sv_read["run_id"] == SV_RUN, (d.get("run"), sv_read))
+
+# 日志
+s, d = http("GET", "/api/setup-log?run=" + SV_RUN)
+check("setup-log 200 带 text：开头、读到会话列表、结尾的退出码", s == 200 and set(d) == {"text"} and d["text"].startswith("开始 ")
+      and "步骤 读到消息 · 再读一次" in d["text"] and "读到会话列表" in d["text"] and "退出码 0" in d["text"], (s, d))
+SV_NO_RUN = {"error": "没有这次运行的记录"}
+sv_got = {q: http("GET", "/api/setup-log" + q) for q in ("?run=../../etc/passwd", "?run=..%2F..%2Fetc%2Fpasswd", "?run=20990101-000000-read",
+                                                       "?run=", "", "?other=" + SV_RUN, "?run=" + SV_RUN + "/../" + SV_RUN)}
+check("setup-log 没有这次运行 / 路径穿越 / 没给 run：404 {error: 没有这次运行的记录}", all(v == (404, SV_NO_RUN) for v in sv_got.values()), sv_got)
+
+# 诊断报告：整份去敏，假 HOME 的路径一个都不能有
+sv_cli = FAKE_HOME / ".venv" / "bin" / "wechat-cli"
+os.environ["WECHAT_CLI_BIN"] = str(sv_cli)  # 日志里「命令 …」会带上这个路径：报告和日志都得把主目录换成 ~
+s, d = http("POST", "/api/setup-run", {"step": "read", "action": "check"}, csrf=TOKEN)
+SV_RUN2 = d.get("run_id")
+setup_wait()
+os.environ["WECHAT_CLI_BIN"] = STUB
+sv_log = app.setup._log_path(SV_RUN2).read_text(encoding="utf-8") if SV_RUN2 else ""
+check("（前提）这次运行的日志文件里真的写了假 HOME 的路径", str(FAKE_HOME) in sv_log, sv_log)
+s, d = http("GET", "/api/setup-report")
+sv_text = d.get("text", "")
+check("setup-report 200 带 text：有报告内容，没有假 HOME 的路径（原样的、realpath 的都不能有），主目录换成了 ~",
+      s == 200 and set(d) == {"text"} and sv_text.startswith("微信监控转发 诊断报告") and "【日志】" in sv_text
+      and str(FAKE_HOME) not in sv_text and os.path.realpath(FAKE_HOME) not in sv_text and "~/.venv/bin/wechat-cli" in sv_text, (s, sv_text[:300]))
+s, d = http("GET", "/api/setup-log?run=" + SV_RUN2)
+check("setup-log 里的主目录也换成了 ~", s == 200 and str(FAKE_HOME) not in d["text"] and "~/.venv/bin/wechat-cli" in d["text"], d)
+
+# init 不再有：提取密钥走 setup-run
+s, d = http("POST", "/api/init", {}, csrf=TOKEN)
+check("POST /api/init 404（提取密钥改走 setup-run）", s == 404 and d == {"error": "操作不存在。"}, (s, d))
+check("POST_ACTIONS：去掉 init，加了 setup-run；ASSETS 登记了 /js/setup.js", "init" not in web.POST_ACTIONS and "setup-run" in web.POST_ACTIONS
+      and web.ASSETS.get("/js/setup.js") == ("js/setup.js", "text/javascript"), None)
+check("设置向导的这些请求没有走到管理员脚本、没有联网（假的 privileged / init 一次都没被调）", SETUP_FORBIDDEN == [], SETUP_FORBIDDEN)
+
 s, d = http("GET", "/api/sessions")
 check("sessions 列出并标记 watched", s == 200 and len(d["sessions"]) == 2 and d["sessions"][0]["watched"] is False, d)
 check("会话列表的时间按台北（按 timestamp 换，不用上游按本机时区写的）", d["sessions"][0]["time"] == _dt.fromtimestamp(1000, wr.TAIPEI).strftime("%m-%d %H:%M")
@@ -1472,9 +1705,20 @@ def no_wechat(cli):
     raise pipeline.PipelineError("读取微信数据失败")
 pipeline.setup_status = no_wechat  # 走 PipelineError 的回退分支
 s, d = http("GET", "/api/state")
+saved_checked = app.setup._checked
+app.setup._checked = None
+try:
+    s_u, d_u = http("GET", "/api/state")
+finally:
+    app.setup._checked = saved_checked
 pipeline.setup_status = real_setup
 app.inbox.unread_total = real_unread
 check("/api/state 回退分支（微信读不了）里收件箱出错也只是 0", s == 200 and d.get("unread") == 0 and "读取微信数据失败" in d.get("error", ""), (s, d))
+check("/api/state 回退分支（微信读不了）也带 done（未现查前 None、现查后布尔）、attention 和 app：页面靠 setup.done 决定要不要进向导",
+      s == 200 and d["setup"]["state"] == "error"
+      and isinstance(d["setup"].get("done"), bool) and isinstance(d["setup"].get("attention"), bool) and d.get("app") == NEWER
+      and s_u == 200 and d_u["setup"]["state"] == "error" and d_u["setup"].get("done") is None and d_u["setup"].get("attention") is False,
+      (s, d.get("setup"), d.get("app"), d_u.get("setup")))
 s, d = http("GET", "/api/state")
 check("收件箱恢复后未读数照旧", d.get("unread") == 8, d.get("unread"))
 
@@ -2116,7 +2360,7 @@ del web.ASSETS["/js/nope.js"]
 check("登记了但文件不在的静态资源：404 JSON，不是异常", s == 404 and d == {"error": "页面不存在。"}, (s, d))
 check("inbox.js、group-editor.js 登记了（text/javascript）", web.ASSETS.get("/js/inbox.js") == ("js/inbox.js", "text/javascript")
       and web.ASSETS.get("/js/group-editor.js") == ("js/group-editor.js", "text/javascript"), None)
-for asset in ("/", "/app.js", "/style.css", "/icon.svg", "/js/core.js", "/js/sessions.js", "/js/history.js", "/js/channels.js", "/js/destinations.js", "/js/inbox.js", "/js/group-editor.js", "/js/settings.js", "/js/backfill.js"):
+for asset in ("/", "/app.js", "/style.css", "/icon.svg", "/js/core.js", "/js/sessions.js", "/js/history.js", "/js/channels.js", "/js/destinations.js", "/js/inbox.js", "/js/group-editor.js", "/js/settings.js", "/js/backfill.js", "/js/setup.js"):
     a, b = socket.socketpair()
     t = threading.Thread(target=Handler, args=(b, ("test", 0), server)); t.start()
     a.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" % (asset, PORT)).encode())

@@ -10,6 +10,8 @@ let port = Int(ProcessInfo.processInfo.environment["WECHAT_MONITOR_PORT"] ?? "")
 let base = URL(string: "http://127.0.0.1:\(port)")!
 let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/微信监控转发.log")
 let fullDiskSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+let releasesPrefix = "https://github.com/Ray-hola/WeExporter/releases/"  // 新版本的链接只认这个开头
+let weChatBundleID = "com.tencent.xinWeChat"
 
 /// app 自己和它起的控制台进程写同一个日志，都用 O_APPEND，互不覆盖
 func appendHandle() -> FileHandle? {
@@ -44,27 +46,61 @@ func rotateLog() {
     try? FileManager.default.moveItem(at: logURL, to: old)
 }
 
+/// 发行版（下载的 app）：Python 和项目文件都在 app 自己的 Resources 里；开发版没有这个目录，靠 Info.plist 的 WCProjectDir
+func releaseProject() -> URL? {
+    guard let dir = Bundle.main.resourceURL?.appendingPathComponent("project", isDirectory: true),
+          FileManager.default.fileExists(atPath: dir.appendingPathComponent("wechat-cli-upload").path) else { return nil }
+    return dir
+}
+
 /// 这个 app 起的控制台进程。终端里已经开着控制台的话就直接连那个，不另起。
 final class Server {
     let project: URL
+    let release: Bool  // 发行版：project 是 Resources/project，Python 在 Resources/python
     private(set) var process: Process?
     var onExit: ((Int32) -> Void)?
 
-    init(project: URL) { self.project = project }
+    init(project: URL, release: Bool = false) {
+        self.project = project
+        self.release = release
+    }
 
     var owned: Bool { process?.isRunning ?? false }
 
     func start() throws {
-        let venv = project.appendingPathComponent(".venv/bin/python").path
-        let fallback = Bundle.main.object(forInfoDictionaryKey: "WCPython") as? String ?? "/usr/bin/python3"
-        let python = FileManager.default.isExecutableFile(atPath: venv) ? venv : fallback
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: python)
-        p.arguments = [project.appendingPathComponent("wechat-cli-upload").path, "web", "--port", String(port)]
-        p.currentDirectoryURL = project
         var env = ProcessInfo.processInfo.environment
+        let python: String
+        var extra = ["/opt/homebrew/bin", "/usr/local/bin"]
+        if release {
+            // 控制台的配置和数据放在 Application Support（权限 700，只有自己能读），app 包里只读不写
+            let bin = project.deletingLastPathComponent().appendingPathComponent("python/bin", isDirectory: true)
+            let data = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WeExporter", isDirectory: true)
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            guard try FileManager.default.attributesOfItem(atPath: data.path)[.type] as? FileAttributeType != .typeSymbolicLink else {
+                throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError,
+                              userInfo: [NSLocalizedDescriptionKey: "\(data.path) 不能是符号链接"])
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: data.path)
+            python = bin.appendingPathComponent("python3").path
+            p.arguments = [project.appendingPathComponent("wechat-cli-upload").path, "--config", data.appendingPathComponent("config.json").path,
+                           "web", "--port", String(port)]
+            for key in ["PYTHONHOME", "PYTHONPATH", "__PYVENV_LAUNCHER__"] { env.removeValue(forKey: key) }
+            env["WEEXPORTER_APP"] = Bundle.main.bundlePath  // 控制台靠它认出自己是发行版
+            env["PYTHONDONTWRITEBYTECODE"] = "1"  // 别往签过名的 app 包里写 .pyc
+            env["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"  // python.org 的 Python 不读系统钥匙串，不指过去所有 HTTPS 都验不过证书
+            extra.insert(bin.path, at: 0)
+        } else {
+            env.removeValue(forKey: "WEEXPORTER_APP")
+            let venv = project.appendingPathComponent(".venv/bin/python").path
+            let fallback = Bundle.main.object(forInfoDictionaryKey: "WCPython") as? String ?? "/usr/bin/python3"
+            python = FileManager.default.isExecutableFile(atPath: venv) ? venv : fallback
+            p.arguments = [project.appendingPathComponent("wechat-cli-upload").path, "web", "--port", String(port)]
+            extra.insert(URL(fileURLWithPath: fallback).deletingLastPathComponent().path, at: 0)
+        }
+        p.executableURL = URL(fileURLWithPath: python)
+        p.currentDirectoryURL = project
         // 从 Finder 打开的 app 只有系统默认的 PATH，补上 Homebrew 和 python 所在目录
-        let extra = [URL(fileURLWithPath: fallback).deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin"]
         env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
@@ -109,6 +145,10 @@ struct Status {
     var notifyErrors = true
     var launchAtLogin: Bool?  // 控制台没给（旧版）就是 nil，不去动开机启动
     var groupNames: [String: String] = [:]  // 组 id → 组名，通知标题用
+    var setupDone: Bool? = true  // 设置向导走完没有；首次检查未完（null）是 nil，控制台没给（旧版）就当走完
+    var attention = false  // 设置里有要处理的地方
+    var latest = ""  // 有新版本时的版本号，和下面只认官方发行页的链接一起有才算
+    var updateURL: URL?
 
     init(_ phase: Phase = .starting, error: String = "") {
         self.phase = phase
@@ -123,7 +163,16 @@ struct Status {
         watched = (monitor["watched"] as? [Any])?.count ?? 0
         let stats = monitor["stats"] as? [String: Any] ?? [:]
         forwarded = stats.values.reduce(0) { $0 + ((($1 as? [String: Any])?["forwarded"] as? Int) ?? 0) }
-        initialized = ((obj["setup"] as? [String: Any])?["state"] as? String) == "ready"
+        let setup = obj["setup"] as? [String: Any] ?? [:]
+        initialized = (setup["state"] as? String) == "ready"
+        setupDone = setup.keys.contains("done") ? (setup["done"] as? Bool) : true
+        attention = setup["attention"] as? Bool ?? false
+        let app = obj["app"] as? [String: Any] ?? [:]
+        if let version = app["latest"] as? String, !version.isEmpty,
+           let link = app["url"] as? String, link.hasPrefix(releasesPrefix), let url = URL(string: link) {
+            latest = version
+            updateURL = url
+        }
         error = obj["error"] as? String ?? ""
         csrf = obj["csrf"] as? String ?? ""
         unread = obj["unread"] as? Int ?? 0
@@ -214,6 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var adoptingLogin = false
     var adoptRetryAt = Date.distantPast
     var picking = false  // 选文件夹的面板开着
+    var setupSeen = false  // 第一次读到状态时看过设置向导走完没有了
     var lastLine = ""
     var timer: Timer?
     var statusItem: NSStatusItem!
@@ -224,6 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     lazy var startItem = item("启动控制台", #selector(startServer))
     lazy var diskItem = item("授予完全磁盘访问权限…", #selector(openFullDisk))
     lazy var recheckItem = item("重新检查", #selector(recheck))
+    lazy var updateItem = item("", #selector(openUpdate))
     lazy var loginItem = item("登录时自动打开", #selector(toggleLogin))
     lazy var logItem = item("查看日志", #selector(openLog))
     lazy var console: ConsoleWindow = {
@@ -232,6 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             switch body["action"] as? String {
             case "yuanbao-login": self?.openYuanbaoLogin()
             case "pick-folder": self?.pickFolder(key: body["key"] as? String ?? "")
+            case "quit-wechat": self?.quitWeChat()
             default: break
             }
         }
@@ -261,7 +313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         lineItem.isEnabled = false
         let quit = NSMenuItem(title: "退出微信监控转发", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
-        for i in [lineItem, .separator(), openItem, toggleItem, startItem, diskItem, recheckItem, .separator(),
+        for i in [lineItem, .separator(), openItem, toggleItem, startItem, diskItem, recheckItem, updateItem, .separator(),
                   loginItem, logItem, .separator(), quit] {
             menu.addItem(i)
         }
@@ -269,11 +321,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.menu = menu
         statusItem.button?.imagePosition = .imageLeading
-        if let dir = Bundle.main.object(forInfoDictionaryKey: "WCProjectDir") as? String,
-           FileManager.default.fileExists(atPath: dir + "/wechat-cli-upload") {
+        if let project = releaseProject() {
+            server = Server(project: project, release: true)
+        } else if let dir = Bundle.main.object(forInfoDictionaryKey: "WCProjectDir") as? String,
+                  FileManager.default.fileExists(atPath: dir + "/wechat-cli-upload") {
             server = Server(project: URL(fileURLWithPath: dir, isDirectory: true))
-            server?.onExit = { [weak self] code in self?.serverExited(code) }
         }
+        server?.onExit = { [weak self] code in self?.serverExited(code) }
         render()
         poll()
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.poll() }
@@ -331,13 +385,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             syncLogin()
             pollEvents()
             if !probed { probeSessions() }
+            let jumpSetup = !setupSeen && fresh.setupDone == false
             if was != .ready {
-                console.reloadIfWaiting()
+                if !jumpSetup { console.reloadIfWaiting() }
                 // 自测：对没在跑的监控发一次「停止」，看控制台认不认 app 带的 Origin 和令牌
                 if ProcessInfo.processInfo.environment["WECHAT_MONITOR_SELFTEST"] != nil {
                     if !fresh.running { post("monitor-stop") { _ in } }
                     openYuanbaoLogin()
                 }
+            }
+            // 还没走完设置向导：窗口打开就在向导页（页面自己也会拦；只在第一次拿到布尔值时带，之后不拦着用户去别处）
+            if !setupSeen, let setupDone = fresh.setupDone {
+                setupSeen = true
+                if !setupDone { console.jump(to: "#setup") }
             }
         } else if answered {
             status = Status(.down, error: "\(port) 端口被别的程序占用")
@@ -537,6 +597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func render() {
         let problem = [status.error, readError, status.monitorError].first { !$0.isEmpty } ?? ""
         let needsDisk = problem.contains("磁盘访问") || problem.contains("PermissionError")
+        let attention = status.phase == .ready && status.attention
         var line = "", symbol = "exclamationmark.bubble"
         switch status.phase {
         case .starting:
@@ -544,7 +605,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         case .down:
             line = problem.isEmpty ? "控制台没在运行" : problem
         case .ready:
-            if needsDisk {
+            if attention {
+                line = "设置需要处理"
+            } else if needsDisk {
                 line = "读不到微信数据：要给这个 app 完全磁盘访问权限"
             } else if !problem.isEmpty {
                 line = (problem == status.monitorError ? "监控出错：" : "") + String(problem.prefix(60))
@@ -560,14 +623,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: line)
         image?.isTemplate = true
         statusItem.button?.image = image
-        // 图标旁的数字只表示未读数：badge 关了或没有未读就什么都不显示
-        statusItem.button?.title = status.phase == .ready && status.badge && status.unread > 0 ? " \(status.unread)" : ""
+        // 图标旁的数字是未读数：badge 关了或没有未读就什么都不显示；设置需要处理时不管 badge 开没开都显示「!」
+        statusItem.button?.title = attention ? " !" : status.phase == .ready && status.badge && status.unread > 0 ? " \(status.unread)" : ""
         statusItem.button?.toolTip = "微信监控转发：" + line
         toggleItem.title = status.running ? "停止监控" : "开始监控"
         toggleItem.isHidden = status.phase != .ready || !status.initialized
         startItem.isHidden = status.phase != .down || server == nil
         diskItem.isHidden = !needsDisk
         recheckItem.isHidden = status.phase != .ready || problem.isEmpty
+        updateItem.title = "有新版本 \(String(status.latest.prefix(20)))…"
+        updateItem.isHidden = status.phase != .ready || status.updateURL == nil
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         if line != lastLine {
             note("状态：" + line)
@@ -579,11 +644,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     // MARK: 菜单动作
 
-    @objc func openConsole() { console.show() }
+    /// 设置需要处理时直接带到向导页
+    @objc func openConsole() { console.open(hash: status.attention ? "#setup" : nil) }
+
+    @objc func openUpdate() {
+        guard let url = status.updateURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    /// 页面「退出微信」：按正常退出来（terminate，不是强杀），微信有没存的东西会自己问
+    func quitWeChat() {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: weChatBundleID)
+        note("退出微信：\(running.count) 个进程")
+        for app in running { app.terminate() }
+    }
 
     @objc func reloadConsole() {
-        console.load()
-        console.show()
+        console.show(reload: true)
     }
 
     @objc func startServer() {
@@ -824,11 +901,10 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
         web.navigationDelegate = self
         web.uiDelegate = self
         bridge.handle = { [weak self] body in self?.onMessage?(body) }
-        load()
     }
 
-    func show() {
-        if !showingConsole { load() }
+    func show(reload: Bool = false) {
+        if reload || !showingConsole { load() }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -839,6 +915,11 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
     func open(hash: String?) {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        jump(to: hash)
+    }
+
+    /// 只让页面跳到 hash，不动窗口：窗口现在没开也行，下次打开就在那里
+    func jump(to hash: String?) {
         guard let hash, hash.hasPrefix("#") else {
             if !showingConsole { load() }
             return
@@ -884,6 +965,11 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let err = error as NSError
+        if (err.domain == NSURLErrorDomain && err.code == NSURLErrorCancelled)
+            || (err.domain == "WebKitErrorDomain" && err.code == 102) {
+            return
+        }
         showingConsole = false
         placeholder()
     }
