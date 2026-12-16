@@ -144,7 +144,7 @@ echo "== 项目文件"
 "$ROOT/scripts/build_bundle.sh" --stage "$W/stage"
 P="$APP/Contents/Resources/project"
 mkdir -p "$P"
-cp "$W"/stage/*.py "$W/stage/wechat-cli-upload" "$W/stage/VERSION" "$W/stage/LICENSE" "$W/stage/NOTICE" "$P/"
+cp "$W"/stage/*.py "$W/stage/we-exporter" "$W/stage/VERSION" "$W/stage/LICENSE" "$W/stage/NOTICE" "$P/"
 cp -R "$W/stage/web" "$P/web"
 mkdir -p "$P/vendor"
 cp -R "$W/stage/vendor/weflow-dbkey" "$P/vendor/weflow-dbkey"
@@ -167,7 +167,7 @@ SELF_HOME="$W/selfcheck-home"
 mkdir -p "$SELF_HOME"
 selfcheck() {
   arch "-$1" env -i HOME="$SELF_HOME" "$PYBIN" -I -B -c \
-    'import platform, sys, wechat_cli, Crypto, zstandard, pysilk; assert platform.machine() == sys.argv[2], platform.machine(); assert sys.prefix.startswith(sys.argv[1]), sys.prefix; sys.path.insert(0, sys.argv[3]); import wechat_keys, wechat_setup, wechat_cli_web; assert (wechat_keys.SCANNER_DIR / "macos_dbkey_scan.py").is_file(); assert (wechat_keys.SCANNER_DIR / "convert_keys.py").is_file()' \
+    'import platform, sys, wechat_cli, Crypto, zstandard, pysilk; assert platform.machine() == sys.argv[2], platform.machine(); assert sys.prefix.startswith(sys.argv[1]), sys.prefix; sys.path.insert(0, sys.argv[3]); import wechat_keys, wechat_setup, weexporter_web; assert (wechat_keys.SCANNER_DIR / "macos_dbkey_scan.py").is_file(); assert (wechat_keys.SCANNER_DIR / "convert_keys.py").is_file()' \
     "$APP" "$1" "$P"
   arch "-$1" env -i HOME="$SELF_HOME" "$PYBIN" -I -B -m wechat_cli.main --help > /dev/null
   # python.org 的 Python 不读钥匙串，app 起控制台时设 SSL_CERT_FILE=/etc/ssl/cert.pem；这里确认读得到证书（不联网）

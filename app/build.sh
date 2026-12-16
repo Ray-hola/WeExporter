@@ -33,7 +33,7 @@ import pathlib, plistlib, sys
 out, proj, python = sys.argv[1:]
 with (pathlib.Path(out) / "Contents/Info.plist").open("wb") as f:
     plistlib.dump(dict(
-        CFBundleName="微信监控转发", CFBundleDisplayName="微信监控转发", CFBundleIdentifier="local.wechat-cli.monitor",
+        CFBundleName="微信监控转发", CFBundleDisplayName="微信监控转发", CFBundleIdentifier="io.github.ray-hola.weexporter.dev",
         CFBundleExecutable="WechatMonitor", CFBundlePackageType="APPL", CFBundleIconFile="AppIcon",
         CFBundleShortVersionString="1.0", CFBundleVersion="1", CFBundleDevelopmentRegion="zh_CN",
         LSMinimumSystemVersion="13.0", NSHighResolutionCapable=True, NSPrincipalClass="NSApplication",
@@ -43,7 +43,11 @@ PY
 codesign --force --sign - "$OUT"
 
 # 先退出正在跑的旧版（它开的控制台会一起停），再装新的
-if pgrep -xq WechatMonitor; then osascript -e "tell application id \"local.wechat-cli.monitor\" to quit" >/dev/null 2>&1 || true; fi
+if pgrep -xq WechatMonitor; then
+  for id in io.github.ray-hola.weexporter.dev local.wechat-cli.monitor; do  # 旧 id 是改名前编的那版
+    osascript -e "if application id \"$id\" is running then tell application id \"$id\" to quit" >/dev/null 2>&1 || true
+  done
+fi
 mkdir -p "$HOME/Applications"
 rm -rf "$HOME/Applications/$NAME.app"
 ditto "$OUT" "$HOME/Applications/$NAME.app"

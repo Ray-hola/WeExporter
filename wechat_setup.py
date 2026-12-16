@@ -1,6 +1,6 @@
 """设置向导的核心：七步怎么判、动作怎么跑（一次一步，后台线程）、每次运行的日志、一个小状态文件。
 
-控制台（wechat_cli_web）在 /api/setup* 上用 Setup；页面（web/js/setup.js）照 steps() 每项的字段画：
+控制台（weexporter_web）在 /api/setup* 上用 Setup；页面（web/js/setup.js）照 steps() 每项的字段画：
 key、title、state、summary、cause、next、action（空 = 没有按钮）、action_label、blocked_by、run_id。
 
 - steps() 每次现查（几个很快的子进程：codesign、pgrep、ps）。腾讯官网版本、app 新版本按天缓存在状态文件里；

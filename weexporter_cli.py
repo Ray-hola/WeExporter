@@ -291,11 +291,18 @@ def configure_client(config_path: Path, gateway: str, notebook: Path, password: 
 
 
 def default_config() -> Path:
-    """设置文件的默认位置；控制台的目的地、监控状态、进群前链接都放在它旁边。"""
+    """设置文件的默认位置；控制台的目的地、监控状态、进群前链接都放在它旁边。
+
+    改名前的旧目录 wechat-cli-upload 继续用，不搬数据：设了 XDG 时旧目录在就用（控制台不写 config.json，只看目录），
+    没设 XDG 时照旧只认旧目录里的 config.json。"""
     xdg = os.getenv("XDG_CONFIG_HOME")
-    default_home = Path(xdg or Path.home() / ".config") / "wechat-cli-upload" / "config.json"
-    local_config = Path(__file__).resolve().parent / ".local" / "config.json"
-    return default_home if xdg or default_home.is_file() else local_config
+    base = Path(xdg or Path.home() / ".config")
+    new, old = base / "we-exporter" / "config.json", base / "wechat-cli-upload" / "config.json"
+    if new.is_file():
+        return new
+    if old.is_file() or (xdg and old.parent.is_dir()):
+        return old
+    return new if xdg else Path(__file__).resolve().parent / ".local" / "config.json"
 
 
 def main():
@@ -321,7 +328,7 @@ def main():
     config_path = args.config.expanduser()
     try:
         if args.command == "web":
-            from wechat_cli_web import serve
+            from weexporter_web import serve
 
             try:
                 serve(config_path, args.port)
@@ -334,7 +341,7 @@ def main():
         if args.command == "configure":
             password = "" if os.environ.get(TOKEN_ENV) else getpass("前哨上传口令：").strip()
             configure_client(config_path, args.gateway, args.links, password)
-            print("配置已保存。运行 wechat-cli-upload upload 开始上传。")
+            print("配置已保存。运行 we-exporter upload 开始上传。")
             return
 
         gateway, notebook, state_path = connection_settings(config_path)

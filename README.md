@@ -4,7 +4,7 @@
 
 | | 仓库 | 管什么 |
 |---|---|---|
-| **发端 WeExporter** | 就是本项目：GitHub `Ray-hola/WeExporter`（原 `Ray-hola/wechat-cli`，旧地址自动跳转）；本地文件夹仍叫 `wechat-cli` | 读本机微信，按监控组的条件取历史、取增量，过滤后放进发件流，推给接收端，或开一个拉取口让接收端来取；也能翻查、搜索、导出历史聊天记录 |
+| **发端 WeExporter** | 就是本项目：GitHub `Ray-hola/WeExporter`（原 `Ray-hola/wechat-cli`，旧地址自动跳转） | 读本机微信，按监控组的条件取历史、取增量，过滤后放进发件流，推给接收端，或开一个拉取口让接收端来取；也能翻查、搜索、导出历史聊天记录 |
 | **收端 WeImporter（前哨版，qianshao edition）** | 另一个仓库 [Ray-hola/WeImporter-qianshao](https://github.com/Ray-hola/WeImporter-qianshao)（第二期，现在只有说明和协议副本）；现在只有专为前哨做的这一版，以后做成通用接收端时再改名 | 只管接收发端发来的数据：在前哨的固定网址等推送，或去够得着的发端拉取；去重落库，交给前哨 |
 
 两端用同一个带确认的发件流、同一个信封，协议是两个仓库共用的合约，见 [docs/protocol.md](docs/protocol.md)。
@@ -52,6 +52,8 @@
 ```
 
 下载的发行版和这里自己编的菜单栏 app（见「菜单栏 app」）都用 8765 端口，不能同时开：用一个，先退出另一个。
+
+从源码运行时，设置文件默认在项目的 `.local/`；设了 `XDG_CONFIG_HOME` 时在 `$XDG_CONFIG_HOME/we-exporter/`。改名前用过的旧目录照旧用，不用搬：设了 XDG 时是 `$XDG_CONFIG_HOME/wechat-cli-upload/`（目录在就用），没设时是里面有 `config.json` 的 `~/.config/wechat-cli-upload/`。
 
 ## 控制台
 
@@ -440,7 +442,7 @@ scripts/build_release.sh <版本>      # 出 dist/WeExporter-<版本>.zip 和 di
 
 - `install.sh` / `init.sh` / `start.sh`：安装、提取密钥、启动控制台。
 - `app/`：菜单栏 app 的源码（Swift）和 `build.sh`，编出来在 `app/build/`，装到 `~/Applications`。
-- `wechat-cli-upload`：控制台入口（`web` 子命令起网页端）。
+- `we-exporter`：控制台入口（`web` 子命令起网页端）；旧名 `wechat-cli-upload` 暂留一版，转发到它。
 - `wechat_pipeline.py`：定位 wechat-cli、初始化、读会话/消息、解析与链接抽取。
 - `wechat_destinations.py`：目的地存储与推送（webhook 签名、前哨链接网关、WeImporter、拉取口令牌）。
 - `wechat_sources.py`：来源层：一个「来源」接口（会话、历史、增量），现在只有本机微信；监控、回填、导出共用的过滤函数也在这里。
@@ -451,12 +453,12 @@ scripts/build_release.sh <版本>      # 出 dist/WeExporter-<版本>.zip 和 di
 - `wechat_monitor.py`：监控引擎（监控组、每组刷新间隔、轮询会话、取增量、放进每个目的地的发件流、写收件箱和提醒事件、定期清理、重启后接着监控）。
 - `wechat_settings.py`：全局设置（刷新间隔、保留多久、存放位置、提醒、开机启动），存 `.local/settings.json`，读写都校验。
 - `wechat_inbox.py`：收件箱的本地数据库（`.local/inbox.db`：消息、所属组、已读、收藏、投递结果、给菜单栏 app 拉的事件）。
-- `wechat_cli_web.py`：本机 HTTP 控制台。`web/`：前端，页面逻辑按页拆成 `web/js/` 里的 ES 模块（跟随系统浅色 / 深色）。
+- `weexporter_web.py`：本机 HTTP 控制台。`web/`：前端，页面逻辑按页拆成 `web/js/` 里的 ES 模块（跟随系统浅色 / 深色）。
 - `tests/test_console.py`：后端单测，用 `tests/stub-wechat-cli` 假装微信数据，不碰真实微信：`python3 tests/test_console.py`；
   `tests/test_settings.py`、`tests/test_inbox.py` 分别测全局设置和收件箱，跑法相同；
   `tests/test_sources.py`、`test_outbox.py`、`test_destinations.py`、`test_feed.py`、`test_sender.py`、`test_backfill.py`、`test_monitor.py` 测来源层、发件流、推送、拉取口、发送线程、回填和监控，跑法相同。
   `tests/test_setup.py`、`test_wxapp.py`、`test_privileged.py`、`test_keys.py`、`test_diagnose.py`、`test_release_tools.py` 测设置向导、微信 app、管理员脚本、4.2.x 密钥提取、诊断去敏和发版小工具，跑法相同；都不碰真的微信、`~/.wechat-cli` 和 `/Applications/WeChat.app`，不联网，不跑 `sudo`。
-- `wechat_cli.py`：前哨链接网关的请求、keychain 等（被 `wechat_destinations` 复用）。
+- `weexporter_cli.py`：命令行入口（`we-exporter`），以及前哨链接网关的请求、keychain 等（被 `wechat_destinations` 复用）。
 - `wechat_cli_plus.py`：wechat-cli 增强入口，还原卡片消息，查询历史时给图片、视频消息附上文件位置（见上）。
 - `wechat_media.py`：图片、视频的定位与解密，图片密钥的推导和内存扫描，表情的代取。
 - `wechat_links.py`：链接导出（控制台「导出链接」和下面的脚本共用）。

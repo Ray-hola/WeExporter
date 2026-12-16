@@ -142,7 +142,7 @@ batch_id = hashlib.sha256(json.dumps(urls, separators=(",", ":")).encode()).hexd
 
 **怎么分批**：一次入队的记录里，按链接**第一次出现的顺序**去重，每 50 个切一批，**每批里再排序**（不是全部排序后截前 50 个，多出来的也不丢：120 个链接就是 50、50、20 三批）。同一个链接在不同时间入队的记录里再出现，可能进另一批，收端按链接去重。
 
-注意这里用 `json.dumps` 的默认设置（**不**写 `ensure_ascii=False`，也不 `sort_keys`），和 `wechat_cli.py` 以及前哨 PR #6 的客户端完全一致；和记录批的写法不同，别混。
+注意这里用 `json.dumps` 的默认设置（**不**写 `ensure_ascii=False`，也不 `sort_keys`），和 `weexporter_cli.py` 以及前哨 PR #6 的客户端完全一致；和记录批的写法不同，别混。
 
 **可复算的例子**。两个链接 `https://mp.weixin.qq.com/s/BBBbbb222`、`https://mp.weixin.qq.com/s/AAAaaa111`，排序后序列化：
 

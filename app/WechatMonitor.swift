@@ -1,4 +1,4 @@
-// 「微信监控转发」：菜单栏常驻，后台起本机控制台（wechat-cli-upload web），窗口里嵌着控制台页面。
+// 「微信监控转发」：菜单栏常驻，后台起本机控制台（we-exporter web），窗口里嵌着控制台页面。
 // 这里只管起停和显示状态，逻辑都在项目的 Python 里：改项目代码不用重编这个 app。
 // 重编会让 macOS 把它当成新程序，要在「完全磁盘访问权限」里删掉旧的再加一次，通知也可能要重新允许。
 import AppKit
@@ -49,7 +49,7 @@ func rotateLog() {
 /// 发行版（下载的 app）：Python 和项目文件都在 app 自己的 Resources 里；开发版没有这个目录，靠 Info.plist 的 WCProjectDir
 func releaseProject() -> URL? {
     guard let dir = Bundle.main.resourceURL?.appendingPathComponent("project", isDirectory: true),
-          FileManager.default.fileExists(atPath: dir.appendingPathComponent("wechat-cli-upload").path) else { return nil }
+          FileManager.default.fileExists(atPath: dir.appendingPathComponent("we-exporter").path) else { return nil }
     return dir
 }
 
@@ -83,7 +83,7 @@ final class Server {
             }
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: data.path)
             python = bin.appendingPathComponent("python3").path
-            p.arguments = [project.appendingPathComponent("wechat-cli-upload").path, "--config", data.appendingPathComponent("config.json").path,
+            p.arguments = [project.appendingPathComponent("we-exporter").path, "--config", data.appendingPathComponent("config.json").path,
                            "web", "--port", String(port)]
             for key in ["PYTHONHOME", "PYTHONPATH", "__PYVENV_LAUNCHER__"] { env.removeValue(forKey: key) }
             env["WEEXPORTER_APP"] = Bundle.main.bundlePath  // 控制台靠它认出自己是发行版
@@ -95,7 +95,7 @@ final class Server {
             let venv = project.appendingPathComponent(".venv/bin/python").path
             let fallback = Bundle.main.object(forInfoDictionaryKey: "WCPython") as? String ?? "/usr/bin/python3"
             python = FileManager.default.isExecutableFile(atPath: venv) ? venv : fallback
-            p.arguments = [project.appendingPathComponent("wechat-cli-upload").path, "web", "--port", String(port)]
+            p.arguments = [project.appendingPathComponent("we-exporter").path, "web", "--port", String(port)]
             extra.insert(URL(fileURLWithPath: fallback).deletingLastPathComponent().path, at: 0)
         }
         p.executableURL = URL(fileURLWithPath: python)
@@ -324,7 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if let project = releaseProject() {
             server = Server(project: project, release: true)
         } else if let dir = Bundle.main.object(forInfoDictionaryKey: "WCProjectDir") as? String,
-                  FileManager.default.fileExists(atPath: dir + "/wechat-cli-upload") {
+                  FileManager.default.fileExists(atPath: dir + "/we-exporter") {
             server = Server(project: URL(fileURLWithPath: dir, isDirectory: true))
         }
         server?.onExit = { [weak self] code in self?.serverExited(code) }

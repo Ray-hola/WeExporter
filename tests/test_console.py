@@ -20,7 +20,7 @@ import wechat_pipeline as pipeline
 import wechat_destinations as dest
 import wechat_monitor as monitor
 import wechat_sources
-import wechat_cli_web as web
+import weexporter_web as web
 import wechat_records as wr
 wr.ARCHIVE_DIR, wr.EXPORT_DIR = Path(tempfile.mkdtemp()) / "微信消息", Path(tempfile.mkdtemp())  # 不碰真的「下载」
 
@@ -446,7 +446,7 @@ check("非虚拟环境直接调用", pipeline.cli_argv(str(venv / "bin" / "wecha
 check("虚拟环境走 wechat_cli_plus", pipeline.cli_argv(str(venv / "bin" / "wechat-cli")) == [str(venv / "bin" / "python"), str(pipeline.PLUS)], None)
 check("stub 直接调用", pipeline.cli_argv(STUB) == [STUB], None)
 
-# 真包集成：项目 .venv 在时，验证替换确实接进了上游的格式化，且入口能避开根目录的同名 wechat_cli.py
+# 真包集成：项目 .venv 在时，验证替换确实接进了上游的格式化
 import subprocess
 vpy = Path(PROJ) / ".venv" / "bin" / "python"
 if vpy.is_file():
@@ -465,6 +465,13 @@ if vpy.is_file():
     check("真包：群里的语音不再贴 XML", "('wxid_z', '[语音] 2 秒')" in out.stdout, out.stdout + out.stderr)
     out = subprocess.run([str(vpy), str(Path(PROJ) / "wechat_cli_plus.py"), "--version"], capture_output=True, text=True, cwd=PROJ)
     check("真包：入口在项目目录里也能启动", "0.2.4" in out.stdout, out.stdout + out.stderr)
+    # 老的工作副本、运行副本里可能还躺着根目录的旧 wechat_cli.py：plus 得先把自己的目录挤出导入路径，才导得到上游包
+    stale = tmpdir()
+    (stale / "wechat_cli_plus.py").write_bytes((Path(PROJ) / "wechat_cli_plus.py").read_bytes())
+    (stale / "wechat_cli.py").write_text('raise SystemExit("stale shadow")\n')
+    r = subprocess.run([str(vpy), str(stale / "wechat_cli_plus.py"), "--help"], capture_output=True, text=True, cwd="/", timeout=60,
+                       env={**os.environ, "PYTHONPATH": PROJ, "HOME": str(tmpdir()), "XDG_CONFIG_HOME": str(tmpdir())})
+    check("根目录残留旧 wechat_cli.py 时 plus 仍导到上游包", r.returncode == 0 and "stale shadow" not in r.stdout + r.stderr, r.stdout + r.stderr)
     # 上游真实的 _build_history_line 签名和行格式，配上标记
     probe = (
         "import sys; sys.path.insert(0, %r)\n"
@@ -2668,11 +2675,13 @@ server.server_close()
 busy = socket.socket()
 busy.bind(("127.0.0.1", 0))
 busy.listen()
-out = subprocess.run([sys.executable, str(Path(PROJ) / "wechat-cli-upload"), "web", "--port", str(busy.getsockname()[1])],
-                     capture_output=True, text=True, timeout=30, cwd=PROJ,
-                     env={**os.environ, "XDG_CONFIG_HOME": str(tmpdir()), "HOME": str(tmpdir())})  # 配置和家目录都指到临时目录：别碰真实的收件箱、存档、「下载」
+busy_env = {**os.environ, "XDG_CONFIG_HOME": str(tmpdir()), "HOME": str(tmpdir())}  # 配置和家目录都指到临时目录：别碰真实的收件箱、存档、「下载」
+out, old = [subprocess.run([sys.executable, str(Path(PROJ) / name), "web", "--port", str(busy.getsockname()[1])],
+                           capture_output=True, text=True, timeout=30, cwd=PROJ, env=busy_env)
+            for name in ("we-exporter", "wechat-cli-upload")]
 busy.close()
 check("端口被占用时提示先停旧控制台", out.returncode == 1 and "已被占用" in out.stderr and "Ctrl+C" in out.stderr, out.stderr)
+check("旧命令 wechat-cli-upload 转发到 we-exporter：端口被占时同样提示", old.returncode == 1 and "已被占用" in old.stderr and "Ctrl+C" in old.stderr, old.stderr)
 
 # ---------- 页面资源：import 的每个模块都登记在 ASSETS、文件在 web/ 里（漏一个整页就白屏） ----------
 import posixpath, re as _re
@@ -2689,6 +2698,55 @@ for url, f in pages:
 check("web/app.js 和 web/js/*.js 里 import 的每个模块都登记在 ASSETS、文件存在", len(wanted) >= 10 and not missing, (len(wanted), missing))
 check("web/js/ 里每个模块都登记在 ASSETS，ASSETS 里登记的文件都在", all("/js/" + f.name in web.ASSETS for f in (WEB / "js").glob("*.js"))
       and all((WEB / name).is_file() for name, _ in web.ASSETS.values()), [k for k, (n, _) in web.ASSETS.items() if not (WEB / n).is_file()])
+
+# ---------- 设置文件位置：新目录 we-exporter；旧目录 wechat-cli-upload 有 config.json 就接着用（不搬数据）；都没有又没设 XDG 用项目里的 .local ----------
+import weexporter_cli
+NEW, OLD = ("we-exporter", "config.json"), ("wechat-cli-upload", "config.json")
+def layout(*files, dirs=()):
+    def make(b):
+        for d in dirs:
+            (b / d).mkdir(parents=True)
+        for name in files:
+            f = b.joinpath(*name)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("{}")
+    return make
+def config_in(make, xdg=True):
+    """新的临时家目录 H，按 make 摆好 H/.config（b）；只在这一次调用里换掉 HOME / XDG_CONFIG_HOME，调完原样还原。"""
+    H = tmpdir()
+    b = H / ".config"
+    make(b)
+    saved = {k: os.environ.get(k) for k in ("HOME", "XDG_CONFIG_HOME")}
+    os.environ["HOME"] = str(H)
+    os.environ.pop("XDG_CONFIG_HOME", None)
+    if xdg:
+        os.environ["XDG_CONFIG_HOME"] = str(b)
+    try:
+        return weexporter_cli.default_config(), b
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+got, b = config_in(layout(NEW, OLD))
+check("设置文件：新目录有 config.json 就用新目录", got == b.joinpath(*NEW), got)
+got, b = config_in(layout(OLD))
+check("设置文件：只有旧目录有 config.json 就继续用旧目录（不搬数据）", got == b.joinpath(*OLD), got)
+got, b = config_in(layout())
+check("设置文件：都没有、设了 XDG 时用新目录", got == b.joinpath(*NEW), got)
+got, b = config_in(layout(), xdg=False)
+check("设置文件：都没有、没设 XDG 时用项目里的 .local", got == Path(PROJ) / ".local" / "config.json", got)
+got, b = config_in(layout(OLD, dirs=["we-exporter/links-before"]))
+check("设置文件：新目录在但没有 config.json 时仍用旧目录", got == b.joinpath(*OLD), got)
+got, b = config_in(layout(OLD), xdg=False)
+check("设置文件：没设 XDG 时也认 ~/.config 下的旧目录", got == b.joinpath(*OLD), got)
+# 控制台从不写 config.json：设了 XDG 时旧目录里只有收件箱、设置也算在用；没设 XDG 照旧只认 config.json
+CONSOLE = [("wechat-cli-upload", "settings.json"), ("wechat-cli-upload", "inbox.db")]
+got, b = config_in(layout(*CONSOLE))
+check("设置文件：设了 XDG、旧目录有控制台数据没有 config.json 时仍用旧目录", got == b.joinpath(*OLD), got)
+got, b = config_in(layout(*CONSOLE), xdg=False)
+check("设置文件：没设 XDG、旧目录没有 config.json 时照旧用 .local", got == Path(PROJ) / ".local" / "config.json", got)
 
 # ---------- 链接导出：进群前一节 ----------
 md = tmpdir() / "before.md"
@@ -2710,7 +2768,7 @@ run = lambda *a: subprocess.run([sys.executable, str(HERE.parent / "scripts" / "
                                 capture_output=True, text=True, env=env, timeout=60)
 set_state({"sessions": [], "history": {"群C": {"messages": LINKS_C}}})
 first, second = run("--before", str(md)), run()
-store = home / "cfg" / "wechat-cli-upload" / "links-before" / "群C.md"
+store = home / "cfg" / "we-exporter" / "links-before" / "群C.md"
 outs = sorted((home / "Desktop").glob("群C-链接-*.md"))
 check("脚本：--before 存起来、下次自动带上", first.returncode == 0 and second.returncode == 0 and store.is_file()
       and oct(store.stat().st_mode & 0o777) == "0o600" and "另有进群前 2 条" in second.stdout

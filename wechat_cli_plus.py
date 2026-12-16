@@ -704,7 +704,7 @@ def voice(server_id: str) -> int:
 
 
 def main() -> None:
-    # 项目根目录有个同名的 wechat_cli.py（前哨上传），要先把根目录挤出导入路径，才能导入真正的 wechat_cli 包
+    # 防根目录残留旧版 wechat_cli.py（现名 weexporter_cli.py）遮住上游 wechat_cli 包：先把根目录挤出导入路径
     here = Path(__file__).resolve().parent
     sys.path[:] = [p for p in sys.path if Path(p or os.getcwd()).resolve() != here]
     from wechat_cli.core import contacts, messages

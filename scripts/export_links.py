@@ -13,7 +13,7 @@ import sys
 
 PROJ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJ))
-import wechat_cli  # noqa: E402
+import weexporter_cli  # noqa: E402
 import wechat_links  # noqa: E402
 import wechat_pipeline as pipeline  # noqa: E402
 
@@ -29,7 +29,7 @@ def main(argv):
         print("读不到 --before 文件：%s" % e)
         return 1
     cli = os.environ.get("WECHAT_CLI_BIN") or pipeline.wechat_cli_bin()
-    store = wechat_cli.default_config().with_name("links-before")
+    store = weexporter_cli.default_config().with_name("links-before")
     print("读取「%s」的全部消息…" % args.chat)
     try:
         r = wechat_links.export(cli, args.chat, store, new)

@@ -27,7 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener
 
-import wechat_cli as gateway
+import weexporter_cli as gateway
 from wechat_outbox import RETRY_AFTER_MAX
 import wechat_records
 

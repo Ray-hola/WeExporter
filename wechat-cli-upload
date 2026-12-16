@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-from wechat_cli import main
+# 旧名：转发到 we-exporter。还没重编的开发版 app 靠它起控制台；下一个大版本删。
+from weexporter_cli import main
 
 if __name__ == "__main__":
     main()
