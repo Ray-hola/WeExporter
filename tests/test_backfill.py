@@ -143,15 +143,21 @@ class QuietMonitor(wechat_monitor.Monitor):
         pass
 
 class SpyOutbox(Outbox):
-    """真的发件流；记下每次 enqueue：目的地、传进来的记录 id、kind、那时组在不在跑。"""
+    """真的发件流；记下每次 enqueue：目的地、传进来的记录 id、kind、那时组在不在跑。
+    任务落结束状态（done / failed / cancelled）那一刻组在不在跑也记下（finished：任务 id → running）。"""
     def __init__(self, path):
         super().__init__(path)
-        self.calls, self.mon = [], None
+        self.calls, self.mon, self.finished = [], None, {}
     def enqueue(self, dest, group, records, kind, source_id, now):
         g = next((x for x in self.mon.groups() if x["id"] == group["id"]), {}) if self.mon else {}
         self.calls.append({"dest": dest["id"], "ids": [r["id"] for r in records], "kind": kind, "source_id": source_id,
                            "running": g.get("running")})
         return super().enqueue(dest, group, records, kind, source_id, now)
+    def job_save(self, job_id, **fields):
+        if fields.get("state") in ("done", "failed", "cancelled") and self.mon:
+            gid = self.job(job_id)["group_id"]
+            self.finished[job_id] = next((x for x in self.mon.groups() if x["id"] == gid), {}).get("running")
+        return super().job_save(job_id, **fields)
     # 数一数「入过队没有」问了几次发件流：逐条问（item_batch）还是一窗一个目的地问一次（queued）
     lookups = {"item_batch": 0, "queued": 0}
     def item_batch(self, dest_id, record_id):
@@ -667,6 +673,8 @@ job = settle(bf, gT["id"], "ready")
 bf.confirm(job["id"])
 job = settle(bf, gT["id"], "done", "failed", "cancelled")
 check("确认前暂停过、要求做完开始监控：照样开（只看确认之后的暂停）", job["state"] == "done" and group(gT["id"])["running"] is True, group(gT["id"]))
+check("先开回组、再落「做完」：看得到任务做完的，组已经在跑了（不然轮询任务状态的会撞上组还没开）",
+      outbox.finished.get(job["id"]) is True, outbox.finished.get(job["id"]))
 
 gV = mon.save_group({"name": "全部暂停", "chats": ["a@chatroom"], "destinations": ["d17"], "archive": False})
 mon.set_running(gV["id"], True)

@@ -381,16 +381,16 @@ class Backfill:
 
     def _move(self, job_id: int, state: str, frm=ACTIVE_JOBS, restore: bool = True, **fields) -> bool:
         """任务换状态：现在的状态在 frm 里才换（取消、做完、组被删同时来，先到的算），返回换没换。
-        结束（restore）时组照「确认时在跑、或 then_run」开回来；写库失败也开回来。"""
+        结束（restore）时组照「确认时在跑、或 then_run」开回来：先开组再写库，看得到任务结束的，组已经开回来了；开组出错也照写。"""
         with self._lock:
             cur = self.outbox.job(job_id)
             if cur is None or cur["state"] not in frm:
                 return False
             try:
-                self.outbox.job_save(job_id, state=state, **fields)
-            finally:
                 if restore:
                     self._restore(_flat(cur))
+            finally:
+                self.outbox.job_save(job_id, state=state, **fields)
         if restore:
             stop = self._stops.get(job_id)
             if stop:
