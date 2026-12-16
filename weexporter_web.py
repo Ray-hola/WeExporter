@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import functools
 import secrets
+import signal
 import sqlite3
 import subprocess
 from threading import Event, Lock, Thread
@@ -31,6 +32,7 @@ from wechat_outbox import ACTIVE_JOBS, Outbox
 from wechat_sender import Sender
 from wechat_settings import Settings
 from wechat_setup import Setup, SetupBusy, app_version
+from wechat_updater import UpdateBusy, Updater
 
 ASSETS = {
     "/": ("index.html", "text/html"),
@@ -54,7 +56,8 @@ POST_ACTIONS = {"setup-run", "image-key", "history", "export", "export-links", "
                 "destination-add", "destination-delete", "destination-test",
                 "inbox-read", "inbox-star", "inbox-send",
                 "backfill-start", "backfill-confirm", "backfill-cancel", "outbox-retry", "outbox-discard",
-                "outbox-retry-all", "outbox-discard-all", "destination-update-token", "destination-rotate-token"}
+                "outbox-retry-all", "outbox-discard-all", "destination-update-token", "destination-rotate-token",
+                "app-update-check", "app-update-start", "app-update-apply", "app-update-cancel"}
 MAX_BODY = 16 * 1024
 INBOX_LIMIT = 200  # 收件箱一页最多几条
 CURSOR_MAX = 10 ** 12  # before、after 这类数字参数的上限（SQLite 的整数装得下）
@@ -126,6 +129,7 @@ class BrokenOutbox:
     """outbox.db 打不开（库坏了、没权限）时顶上的发件流：每个操作都抛 sqlite3.OperationalError（带打开时的原因）。
     监控照「发件流写不进去」处理：进收件箱、存 JSON 照做，有目的地的组游标不动、下一轮重来（不丢）；发送线程、拉取口不起；
     提取历史、发件流的操作、手动发送回 400 说原因。修好（或挪走）outbox.db 后重启控制台。"""
+    version = 0
 
     def __init__(self, reason: str):
         self.reason = reason
@@ -198,9 +202,34 @@ class App:
         self.feed_lock = Lock()
         self.feed_thread = None  # 拉取口开着但没起来时，每 FEED_RETRY_SEC 秒再试一次
         self.closing = Event()  # 控制台退出（close）
+        self.on_shutdown = None  # serve() 绑上 server.shutdown，自更新替换完成后优雅停下 HTTP 服务
         self.links_before = config_path.with_name("links-before")  # 进群前的链接，见 wechat_links
         self.setup = Setup(config_path.parent, cli_bin)  # 设置向导，见 wechat_setup
+        self.updater = Updater(
+            config_path.parent,
+            settings=self.settings,
+            setup=self.setup,
+            fetch=self.setup.fetch,
+            on_before_swap=lambda: self.monitor.request_stop(remember=False),
+            on_swap_aborted=lambda: self.monitor.resume(),
+            on_relaunch=self._relaunch,
+        )
         self.setup.start()  # 后台每 5 分钟现查一次：/api/state 里的 setup.done、attention 只读它的缓存，靠这个跟得上
+
+    def _relaunch(self) -> None:
+        """替换完成后延迟 0.25s 触发（让 HTTP 回应先冲刷出去）：通知外层菜单栏 app 静默退出，再停下本机 HTTP 服务。"""
+        raw_pid = (os.environ.get("WEEXPORTER_APP_PID") or "").strip()
+        if raw_pid.isdigit() and int(raw_pid) > 1:
+            try:
+                os.kill(int(raw_pid), signal.SIGTERM)
+            except OSError:
+                pass
+        shutdown = self.on_shutdown
+        if callable(shutdown):
+            try:
+                shutdown()
+            except Exception:
+                pass
 
     def start(self) -> None:
         """端口绑上之后才做的事：接着上次在监控的组，再清一次过期消息。别的控制台占着端口时，这个控制台不该动监控和清理。"""
@@ -216,26 +245,35 @@ class App:
         self.feed_thread = Thread(target=self._feed_loop, name="feed-retry", daemon=True)
         self.feed_thread.start()
         self.monitor.resume()
+        self.updater.start()
         self.monitor.last_cleanup = time.time()  # 记下这次清理：监控线程 5 秒后第一次醒来就不再清一遍（两遍同时删同一批文件）
         try:  # 没有组在跑时监控线程不起，清理就永远不跑；启动时清一次，出意外只记一条，不挡控制台起来
             self.monitor.cleanup(time.time())
         except Exception as e:
             self.monitor._log(None, None, "error", "清理旧消息失败：%s" % type(e).__name__)
 
+    def versions(self) -> dict:
+        inbox_v = getattr(self.inbox, "version", 0)
+        outbox_v = 0 if isinstance(self.outbox, BrokenOutbox) else getattr(self.outbox, "version", 0)
+        return {
+            "inbox_ver": inbox_v if isinstance(inbox_v, int) else 0,
+            "outbox_ver": outbox_v if isinstance(outbox_v, int) else 0,
+        }
+
     def state(self) -> dict:
         return {"setup": {**pipeline.setup_status(cli_bin()), **self.setup.summary()}, "monitor": self.monitor.status(),
                 "destinations": self.destinations.public(), "archive_dir": str(self.settings.archive_dir()),
                 "settings": self.settings.get(), "unread": self.unread_total(), "feed": self.feed_state(),
-                "outbox_error": self.outbox_error, "app": self.app_info()}
+                "outbox_error": self.outbox_error, "app": self.app_info(), **self.versions()}
 
     def app_info(self, *, cached_only: bool = True) -> dict:
-        """{"version": 这个 app 的版本, "latest": 有新版本时它的版本号, "url": 它的发行页}；没有新版本、查不到时 latest、url 是 null。
+        """应用版本与自更新状态快照（含 version、latest、url、bundled、can_update、updated_from、update）。
         /api/state 默认只读缓存（cached_only=True，不拦在联网请求上）；/api/setup 传 cached_only=False 允许现查。"""
         try:
-            update = self.setup.app_update(cached_only=cached_only) or {}
+            setup_rel = self.setup.app_update(cached_only=cached_only)
         except OSError:
-            update = {}
-        return {"version": app_version(), "latest": update.get("latest"), "url": update.get("url")}
+            return self.updater.info(cached_only=True, fallback_release=None)
+        return self.updater.info(cached_only=cached_only, fallback_release=setup_rel)
 
     def setup_page(self) -> dict:
         """/api/setup：设置向导整页要的数据。先 steps() 现查一遍：done、attention 用的是这一遍的结果。"""
@@ -296,8 +334,9 @@ class App:
                 self.monitor._log(None, None, "error", "拉取口重试出错：%s" % type(e).__name__)
 
     def close(self) -> None:
-        """控制台退出：停重试拉取口的线程和发送线程，放开拉取口的端口。监控线程由调用方停（退出不算「停止监控」）。"""
+        """控制台退出：停重试拉取口的线程、自更新线程和发送线程，放开拉取口的端口。监控线程由调用方停（退出不算「停止监控」）。"""
         self.closing.set()
+        self.updater.stop()
         if self.feed_thread:
             self.feed_thread.join(5)
         self.sender.stop()
@@ -328,8 +367,12 @@ class App:
             raise ValueError(self.outbox_error)
 
     def outbox_status(self) -> dict:
-        """/api/outbox：每个目的地的发件状态（Outbox.status：排队批数、搁置的批次、最近一次发出的台北时间）。"""
-        return {d["id"]: self.outbox.status(d["id"]) for d in self.destinations.public()}
+        """/api/outbox：每个目的地的发件状态（单连接批量查询排队批数、搁置的批次、最近一次发出的台北时间）。"""
+        ids = [d["id"] for d in self.destinations.public()]
+        statuses = None if isinstance(self.outbox, BrokenOutbox) else getattr(self.outbox, "statuses", None)
+        if callable(statuses):
+            return statuses(ids)
+        return {did: self.outbox.status(did) for did in ids}
 
     def backfill_job(self, gid) -> dict:
         """/api/backfill?group=：这个组最新的一个提取历史任务，没有是 null。"""
@@ -689,6 +732,20 @@ class App:
             return self.update_token(data)
         if name == "destination-rotate-token":
             return self.rotate_token(data)
+        if name == "app-update-check":
+            return self.updater.check(force=True)
+        if name == "app-update-start":
+            install = data.get("install", False)
+            if not isinstance(install, bool):
+                raise ValueError("请求格式不正确。")
+            return self.updater.start_download(install=install)
+        if name == "app-update-apply":
+            res = self.updater.apply()
+            if res.get("update", {}).get("state") != "relaunching":
+                raise ValueError(res.get("update", {}).get("error") or "更新未完成，请稍后重试。")
+            return res
+        if name == "app-update-cancel":
+            return self.updater.cancel()
         raise ValueError("操作不存在。")
 
     @staticmethod
@@ -820,7 +877,7 @@ def make_server(config_path: Path, port: int):
                     self.reply(200, {"setup": {"state": "error", **app.setup.summary()}, "monitor": self.monitor_safe(),
                                      "destinations": app.destinations.public(), "settings": app.settings.get(),
                                      "unread": app.unread_total(), "feed": app.feed_state(), "outbox_error": app.outbox_error,
-                                     "app": app.app_info(), "error": str(e), "csrf": csrf})
+                                     "app": app.app_info(), **app.versions(), "error": str(e), "csrf": csrf})
             elif self.path == "/api/setup":
                 self.reply(200, app.setup_page())
             elif self.path == "/api/setup-log" or self.path.startswith("/api/setup-log?"):
@@ -931,7 +988,7 @@ def make_server(config_path: Path, port: int):
                 self.reply(200, app.action(action, data))
             except pipeline.PipelineError as e:
                 self.reply(502, {"error": str(e)})
-            except SetupBusy as e:  # 是 ValueError：要在下面那条之前接
+            except (SetupBusy, UpdateBusy) as e:  # 是 ValueError：要在下面那条之前接
                 self.reply(409, {"error": str(e)})
             except (ValueError, DestinationError, OSError, wechat_yuanbao.YuanbaoError) as e:
                 self.reply(400, {"error": error_message(e)})
@@ -1083,6 +1140,7 @@ def make_server(config_path: Path, port: int):
 
 def serve(config_path: Path, port: int):
     server, app = make_server(config_path, port)
+    app.on_shutdown = server.shutdown
     with server:
         print(f"本机控制台 http://127.0.0.1:{server.server_port}", flush=True)
         try:
@@ -1090,5 +1148,6 @@ def serve(config_path: Path, port: int):
         except KeyboardInterrupt:
             pass
         finally:
+            app.on_shutdown = None
             app.monitor.request_stop(remember=False)  # 退出不算「停止监控」，下次起来接着监控
-            app.close()  # 发送线程、拉取口的重试线程停下，放开拉取口的端口
+            app.close()  # 发送线程、拉取口的重试线程、自更新后台线程停下，放开拉取口的端口

@@ -15,8 +15,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
+import wechat_fastdb
 import wechat_media
 
 HERE = Path(__file__).resolve().parent
@@ -78,12 +80,51 @@ def cli_argv(wechat_cli: str) -> list:
     return [wechat_cli]
 
 
-def wechat_running() -> bool:
+WECHAT_RUNNING_TTL = 3.0
+_STATUS_LOCK = threading.Lock()
+_running_cache: tuple[int, float, bool] | None = None
+_voice_cache: dict[str, tuple] = {}
+
+
+def invalidate_status_cache() -> None:
+    """清掉进程在跑与语音库的短缓存（设置向导做完一步、或测试主动刷新时用）。"""
+    global _running_cache
+    with _STATUS_LOCK:
+        _running_cache = None
+        _voice_cache.clear()
+
+
+def can_run_inprocess(wechat_cli: str) -> bool:
+    """当前进程自己就是跑 wechat_cli_plus 的那个 Python，且上游 wechat_cli.core 可导入时，直接进程内查库。
+    任何测试替身脚本（stub-wechat-cli、自定义 STUB、假 .venv 脚本）都不满足 samefile(sys.executable)，100% 走原样 subprocess。"""
+    if os.environ.get("WECHAT_CLI_SUBPROCESS"):
+        return False
     try:
-        return subprocess.run(["/usr/bin/pgrep", "-x", "WeChat"],
-                              capture_output=True).returncode == 0
+        if bundled():
+            ok = wechat_cli == sys.executable
+        else:
+            argv = cli_argv(wechat_cli)
+            ok = len(argv) == 2 and os.path.exists(argv[0]) and os.path.samefile(argv[0], sys.executable)
     except OSError:
         return False
+    return ok and wechat_fastdb.load_upstream_core() is not None
+
+
+def wechat_running() -> bool:
+    global _running_cache
+    now = time.monotonic()
+    run_id = id(subprocess.run)
+    with _STATUS_LOCK:
+        if _running_cache is not None and _running_cache[0] == run_id and now < _running_cache[1]:
+            return _running_cache[2]
+    try:
+        alive = subprocess.run(["/usr/bin/pgrep", "-x", "WeChat"],
+                               capture_output=True).returncode == 0
+    except OSError:
+        alive = False
+    with _STATUS_LOCK:
+        _running_cache = (run_id, now + WECHAT_RUNNING_TTL, alive)
+    return alive
 
 
 def keys_present() -> bool:
@@ -106,9 +147,46 @@ def setup_status(wechat_cli: str) -> dict:
 def voice_ready(wechat_cli: str) -> bool:
     """语音解码库 silk-python 装了没有（不起进程）：发行版看包内 Python 找不找得到 pysilk，开发版看 wechat-cli 的虚拟环境目录。"""
     if bundled():
-        return importlib.util.find_spec("pysilk") is not None
+        with _STATUS_LOCK:
+            cached = _voice_cache.get("__bundled__")
+            if cached is not None:
+                return cached[0]
+        ready = importlib.util.find_spec("pysilk") is not None
+        with _STATUS_LOCK:
+            _voice_cache["__bundled__"] = (ready,)
+        return ready
+
     venv = Path(wechat_cli).parent.parent
-    return any(venv.glob("lib/python3*/site-packages/pysilk"))
+    with _STATUS_LOCK:
+        cached = _voice_cache.get(wechat_cli)
+    if cached is not None:
+        sp_dir, sp_mt, ready = cached
+        if sp_dir is not None:
+            try:
+                if os.stat(sp_dir).st_mtime_ns == sp_mt:
+                    return ready
+            except OSError:
+                pass
+        elif not (venv / "lib").exists():
+            return False
+
+    sp_dirs = list(venv.glob("lib/python3*/site-packages"))
+    if sp_dirs:
+        sp = sp_dirs[0]
+        try:
+            sp_mt = os.stat(sp).st_mtime_ns
+        except OSError:
+            sp_mt = -1
+        ready = any((d / "pysilk").exists() for d in sp_dirs)
+        entry = (sp if len(sp_dirs) == 1 else None, sp_mt, ready)
+        if entry[0] is not None:
+            with _STATUS_LOCK:
+                _voice_cache[wechat_cli] = entry
+        return ready
+
+    with _STATUS_LOCK:
+        _voice_cache[wechat_cli] = (None, 0, False)
+    return False
 
 
 def voice_wav(wechat_cli: str, server_id: str, timeout: int = 120) -> bytes:
@@ -116,6 +194,8 @@ def voice_wav(wechat_cli: str, server_id: str, timeout: int = 120) -> bytes:
     argv = cli_argv(wechat_cli)
     if len(argv) == 1 or not wechat_media.VOICE_ID.fullmatch(server_id or ""):
         raise wechat_media.MediaError("语音取不到")
+    if can_run_inprocess(wechat_cli):
+        return wechat_fastdb.get_reader().voice_wav(server_id)
     try:
         proc = subprocess.run([*argv, "voice", server_id], capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -262,6 +342,10 @@ def obtain_image_key(timeout: int = 300) -> dict:
 
 def run_cli(wechat_cli: str, *args: str, timeout: int = 60, env: dict | None = None) -> dict:
     """跑一条 wechat-cli 子命令，解析 JSON；失败抛 PipelineError（含最后一行原因）。"""
+    if not (env and env.get("WECHAT_CLI_SUBPROCESS")) and can_run_inprocess(wechat_cli):
+        got = wechat_fastdb.get_reader().run_cli(args, env=env)
+        if got is not None:
+            return got
     try:
         proc = subprocess.run([*cli_argv(wechat_cli), *args, "--format", "json"],
                               capture_output=True, text=True, timeout=timeout, env=env)

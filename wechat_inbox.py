@@ -7,7 +7,7 @@ SQLite 单文件（config 同级的 inbox.db，权限 600），仅本机自用�
 """
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import threading
 import time
+import weakref
 
 EVENT_KINDS = ("message", "error")
 EVENT_DAYS = 7  # 事件只留 7 天，app 早就拉走了
@@ -33,6 +34,9 @@ CREATE TABLE IF NOT EXISTS messages (
     read INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, added REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts, id);
 CREATE INDEX IF NOT EXISTS messages_read ON messages (read, id);
+CREATE INDEX IF NOT EXISTS messages_unread_ts ON messages (ts DESC, id DESC) WHERE read = 0;
+CREATE INDEX IF NOT EXISTS messages_starred_ts ON messages (ts DESC, id DESC) WHERE starred = 1;
+CREATE INDEX IF NOT EXISTS messages_yb_ts ON messages (ts DESC, id DESC) WHERE instr(record, '"yuanbao"') > 0;
 CREATE TABLE IF NOT EXISTS memberships (
     msg_id TEXT NOT NULL, group_id TEXT NOT NULL, PRIMARY KEY (msg_id, group_id));
 CREATE INDEX IF NOT EXISTS memberships_group ON memberships (group_id, msg_id);
@@ -44,6 +48,8 @@ CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, group_id TEXT NOT NULL, msg_id TEXT NOT NULL,
     text TEXT NOT NULL, time TEXT NOT NULL, quiet INTEGER NOT NULL DEFAULT 0);
 """
+
+_INSTANCES: weakref.WeakSet[Inbox] = weakref.WeakSet()
 
 
 def _add_state(db) -> None:
@@ -68,11 +74,21 @@ class Inbox:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._lock = threading.Lock()
+        self._conn_lock = threading.Lock()
+        self._tls = threading.local()
+        self._conns: dict[int, tuple[tuple, sqlite3.Connection]] = {}
+        self._has_state_col = False
+        self.version = 0
         self.recovered = ""
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        for other in list(_INSTANCES):
+            if other is not self and Path(other.path) == self.path:
+                other.close()
+        _INSTANCES.add(self)
         try:
             self._open()
         except (sqlite3.DatabaseError, OSError) as e:
+            self.close()
             if getattr(e, "sqlite_errorcode", 0) & 0xFF in CORRUPT:
                 broken = self.path.with_name(self.path.name + ".broken-" + time.strftime("%Y%m%d-%H%M%S"))
                 for suffix in ("", "-wal", "-shm"):
@@ -85,28 +101,110 @@ class Inbox:
                 self.recovered = "收件箱数据库现在写不进去（%s），没动它，先照原样用着" % (getattr(e, "strerror", None) or e)
             print(self.recovered, file=sys.stderr)
 
+    def close(self) -> None:
+        """关掉当前实例各线程缓存的持久连接。若磁盘上的 -wal 已被外部删掉，不再把旧连接里的未落盘页刷回主库。"""
+        with self._conn_lock:
+            items = list(self._conns.values())
+            self._conns.clear()
+        self._tls = threading.local()
+        no_ckpt = not self.path.with_name(self.path.name + "-wal").exists()
+        for _, conn in items:
+            try:
+                if no_ckpt and hasattr(conn, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
+                    conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+                conn.close()
+            except sqlite3.Error:
+                pass
+
     def _open(self) -> None:
         if not self.path.exists():  # 先按 600 建出空文件，WAL 的附属文件才不会比它宽松
             os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600))
         with self._db(write=True) as db:
             db.executescript(SCHEMA)
             _add_state(db)
+            self._has_state_col = True
+        with self._db() as db:
+            try:
+                db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
         os.chmod(self.path, 0o600)
+
+    def _file_ident(self, target: Path) -> tuple | None:
+        try:
+            st = os.stat(target)
+            return (str(target), st.st_dev, st.st_ino, id(sqlite3.connect))
+        except OSError:
+            return None
+
+    def _drop_thread_conn(self) -> None:
+        tid = threading.get_ident()
+        entry = getattr(self._tls, "entry", None)
+        self._tls.entry = None
+        with self._conn_lock:
+            popped = self._conns.pop(tid, None)
+        for item in (entry, popped):
+            if item is not None:
+                try:
+                    item[1].close()
+                except sqlite3.Error:
+                    pass
+
+    def _get_conn(self) -> sqlite3.Connection:
+        target = Path(self.path)
+        ident = self._file_ident(target)
+        entry = getattr(self._tls, "entry", None)
+        if entry is not None:
+            if ident is not None and entry[0] == ident:
+                return entry[1]
+            self._drop_thread_conn()
+        conn = sqlite3.connect(target, timeout=5, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            for pragma in (
+                "PRAGMA journal_mode=WAL",
+                "PRAGMA synchronous=NORMAL",
+                "PRAGMA temp_store=MEMORY",
+                "PRAGMA cache_size=-8000",
+            ):
+                try:
+                    conn.execute(pragma)
+                except sqlite3.OperationalError:
+                    pass
+        except BaseException:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            raise
+        new_ident = self._file_ident(target) or (str(target), -1, -1, id(sqlite3.connect))
+        pair = (new_ident, conn)
+        self._tls.entry = pair
+        with self._conn_lock:
+            old = self._conns.pop(threading.get_ident(), None)
+            self._conns[threading.get_ident()] = pair
+        if old is not None and old[1] is not conn:
+            try:
+                old[1].close()
+            except sqlite3.Error:
+                pass
+        return conn
 
     @contextmanager
     def _db(self, write: bool = False):
-        """新开一个连接；正常退出提交、出错回滚。写操作先拿锁。WAL 是存在库文件里的，写的连接设一次就够，
-        读的连接不设（库只读时设不了，读也就读不成了）。"""
+        """线程本地持久连接（按路径 + inode 自动识别换库/删库重连）；正常退出提交、出错回滚。"""
         with self._lock if write else nullcontext():
-            conn = sqlite3.connect(self.path, timeout=5)
+            conn = self._get_conn()
             try:
-                conn.row_factory = sqlite3.Row
-                if write:
-                    conn.execute("PRAGMA journal_mode=WAL")
+                if conn.in_transaction:
+                    conn.rollback()
                 with conn:
                     yield conn
-            finally:
-                conn.close()
+                if write:
+                    self.version += 1
+            except (sqlite3.DatabaseError, OSError):
+                self._drop_thread_conn()
+                raise
 
     # —— 消息 ——
 
@@ -150,17 +248,20 @@ class Inbox:
         """元宝回来的答案：记录里有 yuanbao.answer（去掉空白后不空）、yuanbao.channels 至少一条的，新的在前（同一秒按 id 倒序），
         最多 limit 条；不分组。给视频号页把总结配给下载的视频用。给回的是完整的对外记录（同 get，没有已读、收藏这些状态）；
         yuanbao 字段格式不对的（不是字典、answer 不是字符串、channels 不是列表）跳过。"""
+        if limit <= 0:
+            return []
         found = []
         with self._db() as db:
-            # LIKE 先筛掉绝大多数没有 yuanbao 键的；正文里碰巧有这个词的，下面再按字段验
-            for row in db.execute("SELECT record FROM messages WHERE record LIKE '%\"yuanbao\"%' ORDER BY ts DESC, id DESC"):
-                if len(found) >= limit:
-                    break
-                record = json.loads(row["record"])
-                yb = record.get("yuanbao")
-                if (isinstance(yb, dict) and isinstance(yb.get("answer"), str) and yb["answer"].strip()
-                        and isinstance(yb.get("channels"), list) and yb["channels"]):
-                    found.append(record)
+            # instr 走部分索引 messages_yb_ts；正文里碰巧有这个词的，下面再按字段验
+            with closing(db.execute("SELECT record FROM messages WHERE instr(record, '\"yuanbao\"') > 0 ORDER BY ts DESC, id DESC")) as cur:
+                for row in cur:
+                    if len(found) >= limit:
+                        break
+                    record = json.loads(row["record"])
+                    yb = record.get("yuanbao")
+                    if (isinstance(yb, dict) and isinstance(yb.get("answer"), str) and yb["answer"].strip()
+                            and isinstance(yb.get("channels"), list) and yb["channels"]):
+                        found.append(record)
         return found
 
     def record_delivery(self, msg_ids: list, group_id: str, results: list, force: bool = False) -> None:
@@ -168,18 +269,29 @@ class Inbox:
         state 见 STATES，没带的留空（给出去时按 ok 补）。排队中（queued）不盖过已经记下的 sent / taken / failed：
         入队之后发送线程可能抢先发完、记了结果，入队那边再记「排队中」会把它盖回去。
         force：排队中也照盖（搁置的批次重试时，页面要重新显示排队中）。"""
+        if not msg_ids or not results:
+            return
+        force_i = int(bool(force))
+        params = []
+        for msg_id in msg_ids:
+            for r in results:
+                state = r.get("state") if r.get("state") in STATES else ""
+                params.append((
+                    msg_id, group_id, r["id"], r.get("name", ""), int(bool(r.get("ok"))),
+                    r.get("detail", ""), r.get("time", ""), state,
+                    msg_id, state, force_i, msg_id, group_id, r["id"],
+                ))
         with self._db(write=True) as db:
-            _add_state(db)  # 打开时库被锁住、没补上列的，这里补
-            for msg_id in msg_ids:
-                for r in results:
-                    state = r.get("state") if r.get("state") in STATES else ""
-                    db.execute(
-                        "INSERT OR REPLACE INTO deliveries (msg_id, group_id, dest_id, dest_name, ok, detail, time, state) "
-                        "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?) "  # 已经清掉的不再记
-                        "AND (? <> 'queued' OR ? OR NOT EXISTS (SELECT 1 FROM deliveries WHERE msg_id = ? AND group_id = ? AND dest_id = ? "
-                        "AND state IN ('sent', 'taken', 'failed')))",
-                        (msg_id, group_id, r["id"], r.get("name", ""), int(bool(r.get("ok"))), r.get("detail", ""), r.get("time", ""), state,
-                         msg_id, state, int(bool(force)), msg_id, group_id, r["id"]))
+            if not self._has_state_col:
+                _add_state(db)  # 打开时库被锁住、没补上列的，这里补一次
+                self._has_state_col = True
+            db.executemany(
+                "INSERT OR REPLACE INTO deliveries (msg_id, group_id, dest_id, dest_name, ok, detail, time, state) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?) "  # 已经清掉的不再记
+                "AND (? <> 'queued' OR ? OR NOT EXISTS (SELECT 1 FROM deliveries WHERE msg_id = ? AND group_id = ? AND dest_id = ? "
+                "AND state IN ('sent', 'taken', 'failed')))",
+                params,
+            )
 
     def list(self, group_id, view: str, before, limit: int) -> dict:
         """一页消息，新的在前（同一秒按 id 倒序）。group_id 为 None 是「全部」（一条只出现一次）。
@@ -250,10 +362,16 @@ class Inbox:
     def unread_counts(self) -> dict:
         """{"all": 总未读, "<组id>": 这个组的未读}。只有收过消息的组才有，没有的当 0。"""
         with self._db() as db:
-            counts = {"all": db.execute("SELECT COUNT(*) FROM messages WHERE read = 0").fetchone()[0]}
-            for g in db.execute("SELECT g.group_id, COUNT(m.id) AS n FROM memberships g "
-                                "LEFT JOIN messages m ON m.id = g.msg_id AND m.read = 0 GROUP BY g.group_id"):
-                counts[g["group_id"]] = g["n"]
+            total = db.execute("SELECT COUNT(*) FROM messages WHERE read = 0").fetchone()[0]
+            counts = {"all": total}
+            for row in db.execute("SELECT group_id FROM memberships GROUP BY group_id"):
+                counts[row[0]] = 0
+            if total:
+                for row in db.execute(
+                    "SELECT g.group_id, COUNT(*) FROM messages m "
+                    "JOIN memberships g ON g.msg_id = m.id WHERE m.read = 0 GROUP BY g.group_id"
+                ):
+                    counts[row[0]] = row[1]
         return counts
 
     # —— 事件（给菜单栏 app 拉） ——

@@ -394,6 +394,35 @@ check("resign 被拦：sign 显示那次的原因", (st["sign"]["state"], st["si
 priv.code, priv.output = 0, ""
 wait(s, s.run("sign", "resign"))
 check("之后 resign 成功：appmgmt 又 ok", by_key(s)["appmgmt"]["state"] == "ok")
+check("resign 成功后记下 appmgmt_ok_version 等于当前 app_version()",
+      json.loads((s.folder / "setup-state.json").read_text(encoding="utf-8")).get("appmgmt_ok_version") == S.app_version())
+
+# app_version() 升级后：旧版本记下的 appmgmt_ok 因 ad-hoc cdhash 变化必须失效，回到 unknown；旧版无 appmgmt_ok_version 但版本未变时仍兼容
+orig_app_ver = S.app_version
+try:
+    S.app_version = lambda: "1.2.0"
+    check("应用版本变为 1.2.0 后 steps() 重置陈旧 appmgmt_ok 回 unknown", by_key(s)["appmgmt"]["state"] == "unknown")
+finally:
+    S.app_version = orig_app_ver
+
+leg_dir = tmpdir()
+(leg_dir / "setup-state.json").write_text(json.dumps({"appmgmt_ok": 1000}), encoding="utf-8")
+f_leg = make(FakeWx(sig=dict(TENCENT)), folder=leg_dir)
+check("兼容旧版状态文件：无 appmgmt_ok_version 且应用未升级时保留 appmgmt ok",
+      by_key(f_leg["s"])["appmgmt"]["state"] == "ok")
+try:
+    S.app_version = lambda: "1.2.0"
+    f_leg_upg = make(FakeWx(sig=dict(TENCENT)), folder=leg_dir)
+    check("旧版状态文件在下次升级到 1.2.0 启动后重置 appmgmt 为 unknown",
+          by_key(f_leg_upg["s"])["appmgmt"]["state"] == "unknown")
+finally:
+    S.app_version = orig_app_ver
+
+f_clr = make(FakeWx(sig=dict(TENCENT)))
+wait(f_clr["s"], f_clr["s"].run("sign", "resign"))
+check("clear_appmgmt 前为 ok", by_key(f_clr["s"])["appmgmt"]["state"] == "ok")
+f_clr["s"].clear_appmgmt()
+check("clear_appmgmt 后重置回 unknown", by_key(f_clr["s"])["appmgmt"]["state"] == "unknown")
 
 # 密码框点了取消
 priv.error = pipeline.PipelineError("已取消")

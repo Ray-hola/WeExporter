@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timedelta
 import json
 import os
@@ -28,6 +29,8 @@ from threading import Event, Lock, Thread
 import time
 
 from wechat_destinations import DestinationError
+import wechat_fastdb
+import wechat_media
 import wechat_pipeline as pipeline
 import wechat_records
 import wechat_sources
@@ -75,6 +78,9 @@ class Monitor:
         self.cleaning = False  # 正在清理：控制台启动时清一次、线程醒来也要清，两次不能重叠
         self.error_seen = {}  # 出的错（文字，或调用方给的 key）-> 上次记成事件的时间
         self.error_lock = Lock()  # 监控线程、发送线程（alert）都会记错
+        self._state_cache: tuple[tuple[int, int, int], dict] | None = None
+        self._last_db_fp = None
+        self._had_tick_error = False
         self.marks = self._load_marks()  # "组id/会话" -> {"ts", "hashes", "archived", "group"}
         self.marks_lock = Lock()  # 写 monitor-marks.json：监控线程、回填（seed_marks）、删组都会写
         self.booting = True  # 控制台起来后的第一轮巡查还没做：这一轮里离上次核查满 24 小时的组也核查（见 _reconcile_due）
@@ -125,6 +131,7 @@ class Monitor:
                      "running": bool(old and old.get("running"))}
             state["groups"] = [group if g["id"] == gid else g for g in groups] if old else groups + [group]
             self._save_state(state)
+            self._last_db_fp = None
         self.last_run.pop(group["id"], None)  # 下一轮（≤5 秒）就查：新加的会话马上对齐高水位，不等这个组的间隔
         return group
 
@@ -137,6 +144,7 @@ class Monitor:
             self._save_state(state)
             self.marks = {k: v for k, v in self.marks.items() if not k.startswith(gid + "/")}
             self._save_marks()
+            self._last_db_fp = None
         self.last_run.pop(gid, None)
         if self.inbox:  # 收件箱也忘掉这个组；忘不掉不影响删组
             self._inbox_call(None, None, "清掉这个组的消息", self.inbox.forget_group, gid)
@@ -154,6 +162,8 @@ class Monitor:
             if user and not on:
                 state.setdefault("paused", {})[gid] = time.time()
             self._save_state(state)
+            if on:
+                self._last_db_fp = None
         if on:
             self._ensure_worker()
 
@@ -165,6 +175,7 @@ class Monitor:
             for chat in chats:
                 self.marks.setdefault(f"{gid}/{chat}", {"ts": int(ts), "hashes": [], "floor": int(ts)})
             self._save_marks()
+            self._last_db_fp = None
 
     def move_marks(self, gid: str, chats: list, ts: int) -> None:
         """这几个会话的游标挪到 ts（{ts, hashes: [], floor: ts}：ts 和更早的归回填）：没在跑的组确认提取历史时用，
@@ -177,6 +188,7 @@ class Monitor:
                 if mark is None or mark["ts"] < ts:
                     self.marks[f"{gid}/{chat}"] = {"ts": int(ts), "hashes": [], "floor": int(ts)}
             self._save_marks()
+            self._last_db_fp = None
 
     def paused_at(self, gid: str) -> float | None:
         """用户最后一次手动暂停这个组（组页「暂停」、全部暂停）的时间；没暂停过是 None。提取历史做完看它：确认之后暂停过的不开回来。"""
@@ -205,6 +217,7 @@ class Monitor:
             for g in state["groups"]:
                 g["running"] = bool(g["chats"])
             self._save_state(state)
+            self._last_db_fp = None
         self._ensure_worker()
 
     def request_stop(self, remember: bool = True) -> None:
@@ -297,7 +310,31 @@ class Monitor:
         groups = [g for g in self.groups() if g.get("running") and g["chats"] and self.due(g, now)]
         if not groups:
             return
+        can_fp = (
+            isinstance(self.source, wechat_sources.WeChatSource)
+            and pipeline.can_run_inprocess(self.source.cli_bin)
+        )
+        cur_fp = None
+        if can_fp:
+            m_dir = wechat_media.msg_dir()
+            if m_dir is not None:
+                cur_fp = wechat_fastdb.db_fingerprint(m_dir.parent / "db_storage")
+            if (
+                cur_fp is not None
+                and cur_fp == self._last_db_fp
+                and not self._had_tick_error
+                and not any(f"{g['id']}/{u}" not in self.marks for g in groups for u in g["chats"])
+                and not any(self._reconcile_due(g, now) for g in groups)
+            ):
+                for g in groups:
+                    self.last_run[g["id"]] = now
+                self.booting = False
+                return
+
         sessions = {s["username"]: s for s in self.source.sessions()}
+        fetch_cache = {}
+        tick_error = False
+        marks_dirty = False
         for g in groups:
             for user in g["chats"]:
                 s = sessions.get(user)
@@ -307,39 +344,52 @@ class Monitor:
                 mark = self.marks.get(key)
                 if mark is None:  # 新加进组的会话从现在开始，不把历史消息当新消息外发：这一秒和更早的都算历史（floor）
                     self.marks[key] = {"ts": ts, "hashes": [], "floor": ts}
+                    marks_dirty = True
                     continue
                 if ts > mark["ts"]:
                     try:  # 一个会话出错不耽误别的会话、别的组
-                        self._drain(g, s, mark, key, now)
+                        ok = self._drain(g, s, mark, key, now, fetch_cache)
+                        marks_dirty = True
+                        if not ok:
+                            tick_error = True
                     except pipeline.PipelineError as e:
+                        marks_dirty = True
+                        tick_error = True
                         self._drain_failed(g, s, str(e), now)
                     except Exception as e:
+                        marks_dirty = True
+                        tick_error = True
                         self._drain_failed(g, s, "内部错误：%s" % type(e).__name__, now)
             self.last_run[g["id"]] = now  # 出错的组也记，按自己的间隔再试，不是每次醒来都试
-        self._save_marks()
+        if marks_dirty or not self._marks_path().is_file():
+            self._save_marks()
         for g in groups:  # 增量这一轮之后，到点的组顺带做每日核查
             if self._reconcile_due(g, now):
                 try:
                     self.reconcile(g, now, sessions)
                 except Exception as e:  # 线程不能因意外而死；这次已经记成做过（见 reconcile），不会每轮重来
+                    tick_error = True
                     self._log(g, None, "error", "核查出错：内部错误：%s" % type(e).__name__)
+        self._had_tick_error = tick_error
+        self._last_db_fp = cur_fp if (can_fp and not tick_error) else None
         self.booting = False
 
     def _drain_failed(self, group: dict, session: dict, text: str, now: float) -> None:
         self._log(group, session, "error", text)
         self._error_once("%s · %s" % (group["name"], text), now, group_id=group["id"])
 
-    def _drain(self, group: dict, session: dict, mark: dict, key: str, now: float | None = None) -> None:
+    def _drain(self, group: dict, session: dict, mark: dict, key: str, now: float | None = None, fetch_cache: dict | None = None) -> bool:
         """取一个会话的增量、处理掉。接了发件流的每次都记一条运行记录（取到几条、耗时、错误）；出错照样往外抛。"""
         now = time.time() if now is None else now
         began, run = time.monotonic(), {"count": 0, "error": ""}
         try:
-            self._drain_once(group, session, mark, key, now, run)
+            self._drain_once(group, session, mark, key, now, run, fetch_cache)
         except Exception as e:
             run["error"] = _reason(e)
             raise
         finally:
             self._run_log("live", session, run["count"], began, run["error"])
+        return not run["error"]
 
     def _run_log(self, kind: str, session: dict, count: int, began: float, error: str) -> None:
         """接了发件流的记一条运行记录（来源、会话、条数、耗时、错误）。"""
@@ -349,44 +399,68 @@ class Monitor:
             except (sqlite3.Error, OSError):  # 运行记录只是给界面、排查看的；发件流坏了的话入队那步已经记过错
                 pass
 
-    def _drain_once(self, group: dict, session: dict, mark: dict, key: str, now: float, run: dict) -> None:
+    def _drain_once(self, group: dict, session: dict, mark: dict, key: str, now: float, run: dict, fetch_cache: dict | None = None) -> None:
         # 取增量（去重、超时少取）见 wechat_sources.WeChatSource.new_since；超时时它把少取的条数记进 mark，再抛出来。
-        # 问上游用 username：会话名可能重名、互相包含，会问错会话
+        # 问上游用 username：会话名可能重名、互相包含，会问错会话；同一轮多个组盯同一会话且游标相同时共享一次抓取结果。
         full = lambda n: self._log(group, session, "error", "新消息有 %d 条以上，只取了最新的 %d 条，更早的跳过了" % (n, n))
-        records, nxt = self.source.new_since(session["username"], mark, int(session.get("timestamp") or 0), on_truncated=full)
+        session_ts = int(session.get("timestamp") or 0)
+        ckey = (
+            (session["username"], mark["ts"], tuple(mark.get("hashes") or ()), _floor(mark), mark.get("limit"), session_ts)
+            if fetch_cache is not None else None
+        )
+        if ckey is not None and ckey in fetch_cache:
+            tmpl_records, tmpl_nxt, trunc_n = fetch_cache[ckey]
+            if trunc_n is not None:
+                full(trunc_n)
+            records = [copy.deepcopy(r) for r in tmpl_records]
+            nxt = {k: v for k, v in mark.items() if k != "limit"}
+            nxt["ts"], nxt["floor"], nxt["hashes"] = tmpl_nxt["ts"], tmpl_nxt["floor"], list(tmpl_nxt["hashes"])
+            if "since" in tmpl_nxt:
+                nxt["since"] = tmpl_nxt["since"]
+        else:
+            trunc_seen = [None]
+
+            def on_trunc(n):
+                trunc_seen[0] = n
+                full(n)
+
+            records, nxt = self.source.new_since(session["username"], mark, session_ts, on_truncated=on_trunc)
+            if ckey is not None:
+                fetch_cache[ckey] = ([copy.deepcopy(r) for r in records], dict(nxt), trunc_seen[0])
+
         run["count"] = len(records)
         # 少取的条数（limit）只在这一轮整个做完、游标换成 nxt（不带 limit）时才去掉：入队失败下一轮还少取，
         # 不然按 5000 取又超时、再降到 500，来回折腾
         if not records:
             self.marks[key] = nxt  # 没有新消息也把高水位挪到会话时间
             return
-        fresh = []
         for record in records:
             record["monitor"] = {"id": group["id"], "name": group["name"]}
-            fresh.append({**pipeline.parse_line(record.get("_line") or ""), "record": record})
-        # 分组、存 JSONL、排视频号下载：每条只做一次（入队失败下轮重试时 fresh 里还有它）
+        passed_ids = {id(r) for r in records if passes(group, r)}
+        # 分组、存 JSONL、排视频号下载：每条只做一次（入队失败下轮重试时 records 里还有它）
         done = mark.setdefault("archived", [])
-        todo = [m["record"] for m in fresh if m["record"].get("id") not in done]
+        done_set = set(done)
+        todo = [r for r in records if r.get("id") not in done_set]
         if todo:
             kept = []
             try:
                 last = wechat_records.assign_groups(todo, mark.get("group"))  # 接着上一轮最后一条分组，过滤前分
-                kept = [r for r in todo if passes(group, r)]
+                kept = [r for r in todo if id(r) in passed_ids]
                 wechat_records.add_yuanbao(kept)
                 if group.get("archive") and self.archive_for and kept:
                     self.archive_for(group).add(kept)
-                # 留够这一轮的条数：入队失败下轮重试时 fresh 里的都还要认得出存过
-                mark["archived"], mark["group"] = (done + [r.get("id") for r in todo])[-max(400, len(fresh)):], last
+                # 留够这一轮的条数：入队失败下轮重试时 records 里的都还要认得出存过
+                mark["archived"], mark["group"] = (done + [r.get("id") for r in todo])[-max(400, len(records)):], last
                 if group.get("channels"):
                     self._queue_channels(group, session, kept)
             except OSError as e:
                 self._log(group, session, "error", "存 JSON 失败：%s" % (e.strerror or type(e).__name__))
             self._to_inbox(group, session, kept, now)  # 存 JSON 失败也要进收件箱
-        wanted = [m for m in fresh if passes(group, m["record"])]
+        wanted = [r for r in records if id(r) in passed_ids]
         dests = self._dests(group)
         stat = self.stats.setdefault(key, {"forwarded": 0, "last": ""})
         stat["last"] = pipeline_now()
-        failed = self._push(group, session, [m["record"] for m in wanted], dests, now)
+        failed = self._push(group, session, wanted, dests, now)
         if failed:  # 游标不动，下一轮整批重来；同一组 10 分钟内只提醒一次
             run["error"] = "放进发件流失败：" + "；".join(failed)
             self._log(group, session, "error", run["error"])
@@ -396,7 +470,7 @@ class Monitor:
         if wanted and dests:
             stat["forwarded"] += len(wanted)
         else:
-            self._captured(group, session, fresh, wanted, dests)
+            self._captured(group, session, records, wanted, dests)
 
     def _dests(self, group: dict) -> list:
         """组里各目的地的配置；已经删掉的跳过。没接发件流是空的：不往目的地发。"""
@@ -669,17 +743,36 @@ class Monitor:
 
     # ---- 状态持久化 ----
     def _load_state(self) -> dict:
+        sig = None
         try:
-            state = json.loads(self.state_path.read_text(encoding="utf-8")) if self.state_path.is_file() else {}
+            st = self.state_path.stat()
+            if stat.S_ISREG(st.st_mode):
+                sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            self._state_cache = None
+        if sig is not None:
+            cached = self._state_cache
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1])
+        valid_file = False
+        try:
+            if sig is not None:
+                state = json.loads(self.state_path.read_text(encoding="utf-8"))
+                valid_file = isinstance(state, dict)
+            else:
+                state = {}
         except (ValueError, OSError):
             state = {}
-        if not isinstance(state.get("groups"), list):
-            state = self._migrate(state)
+        if not isinstance(state, dict) or not isinstance(state.get("groups"), list):
+            state = self._migrate(state if isinstance(state, dict) else {})
+            valid_file = False
         for g in state["groups"]:  # 改版前的组没有这几项
             g.setdefault("poll_sec", None)
             g.setdefault("notify", False)
             if "source_id" not in g:  # 现有组都是本机微信（用到才读来源 id）
                 g["source_id"] = self.source.source_id
+        if valid_file and sig is not None:
+            self._state_cache = (sig, copy.deepcopy(state))
         return state
 
     def _migrate(self, old: dict) -> dict:
@@ -705,6 +798,11 @@ class Monitor:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False)
         os.replace(tmp, self.state_path)
+        try:
+            st = self.state_path.stat()
+            self._state_cache = ((st.st_mtime_ns, st.st_size, st.st_ino), copy.deepcopy(state))
+        except OSError:
+            self._state_cache = None
 
     def _marks_path(self) -> Path:
         return self.state_path.with_name("monitor-marks.json")

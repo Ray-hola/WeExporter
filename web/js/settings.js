@@ -1,8 +1,12 @@
 // 设置页：左栏六个栏目（通用 · 提醒 · 目的地 · 账号 · 微信数据 · 数据接口），右栏是选中的那一栏。地址 #settings/<栏目>。
 // 目的地那一栏的列表和对话框在 destinations.js；提取密钥、重新签名这些在设置向导里（js/setup.js，#setup）
-import {byId, el, toast, api, changed, state, groups, setupFlags, appBridge, pill, fillUpdate, POLL_CHOICES, fmtPoll, render, setLocal} from "./core.js";
+import {
+  byId, el, toast, api, changed, state, groups, setupFlags, appBridge, pill,
+  releaseUrl, releasesHome, isRelaunching, markRelaunching, fmtMb, taipei,
+  POLL_CHOICES, fmtPoll, render, setLocal,
+} from "./core.js";
 
-export const SECTIONS = ["general", "alerts", "destinations", "account", "wechat", "api"];
+const SECTIONS = ["general", "alerts", "destinations", "account", "wechat", "api"];
 const FOLDERS = ["archive_dir", "channels_dir"];  // 存放位置：消息 JSON、视频号下载
 // 存放位置改了的提示：先是这句原话，再说换了哪个文件夹会怎样（视频号页、清理都只看现在的文件夹）
 const NOTICE = "只影响以后的新文件，已有的不搬";
@@ -12,6 +16,8 @@ let edits = 0;       // 存设置时前后各加一：读设置的请求在路�
 const filled = {};   // 存放位置输入框上次填进去的值：和它不一样就是正在改，别盖掉
 let notifyRows = new Map();  // 组 id → 这一行的开关和小字，就地改，焦点不丢
 let keysBusy = false;  // 取图片密钥时（会弹系统密码框）不让重复点
+let updateBusy = "";   // "check" | "start" | "apply" | "cancel" | ""
+let primaryMode = "";  // "start" | "apply" | "retry-start" | "retry-check" | ""
 
 /* ---------- 路由（app.js 调） ---------- */
 // moveFocus：在设置页里换栏目，焦点到这一栏的标题
@@ -30,16 +36,200 @@ export function renderSettings(section, moveFocus = false) {
   if (moveFocus) byId("set-" + section).querySelector("h2").focus();
 }
 
-// 每次轮询后：微信数据各项、各组的提醒开关、JSON 文件夹；还没读到过设置就先用轮询带来的填上
+// 每次轮询后：微信数据各项、版本与更新、各组的提醒开关、JSON 文件夹；还没读到过设置就先用轮询带来的填上
 export function renderSettingsLive() {
   if (!current && state.view.settings) fill(state.view.settings, true);
   renderEnv();
-  fillUpdate(byId("s-update"), state.view.app);
+  renderUpdateCard(state.view.app);
   renderNotify();
   if (state.view.archive_dir) byId("archive-dir").textContent = state.view.archive_dir;
   const origin = location.protocol.startsWith("http") ? location.origin : "http://127.0.0.1:8765";
   byId("api-example").textContent = `GET ${origin}/api/messages?chat=会话名&limit=50`;
   renderFeedState();
+}
+
+/* ---------- 通用 → 版本与更新（#s-update） ---------- */
+const putText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+
+function renderUpdateCard(app) {
+  const ver = typeof app?.version === "string" && app.version ? app.version : "—";
+  const devSource = app?.bundled === false;
+  const canUpdate = Boolean(app?.can_update);
+  const latest = typeof app?.latest === "string" ? app.latest : "";
+  const url = releaseUrl(app?.url);
+  const upd = app?.update ?? {};
+  const rawState = upd.state || (latest ? "available" : "idle");
+  const uState = isRelaunching() || rawState === "relaunching" ? "relaunching"
+    : updateBusy === "check" ? "checking"
+    : rawState;
+
+  if (uState === "relaunching") markRelaunching(latest, ver);
+
+  putText(byId("s-update-ver"), `当前版本 ${ver}` + (devSource ? " · 源码运行" : ""));
+  byId("s-auto-update-wrap").hidden = !canUpdate;
+
+  const statusPill = byId("s-update-pill");
+  const desc = byId("s-update-desc");
+  const progWrap = byId("s-update-progress-wrap");
+  const prog = byId("s-update-progress");
+  const errBox = byId("s-update-error");
+  const primary = byId("s-update-primary");
+  const checkBtn = byId("s-update-check");
+  const cancelBtn = byId("s-update-cancel");
+  const appmgmtBtn = byId("s-update-appmgmt");
+  const linkBtn = byId("s-update-link");
+  const notesWrap = byId("s-update-notes-wrap");
+  const notesPre = byId("s-update-notes");
+
+  let pillMode = "idle", pillText = "", showPill = false;
+  let descText = "", errText = "";
+  let showProg = false;
+  let pLabel = "", pMode = "";
+  let showCheck = true, showCancel = false, showAppmgmt = false, showLink = false, linkText = "打开 Release 页";
+
+  if (uState === "relaunching") {
+    showPill = true;
+    pillMode = "running";
+    pillText = "正在重启…";
+    descText = `已安装新版本${latest ? " " + latest : ""}，正在重新启动「微信监控转发」…`;
+    showCheck = false;
+  } else if (uState === "checking") {
+    showPill = true;
+    pillMode = "idle";
+    pillText = "正在检查更新…";
+    descText = "正在连接 GitHub Release 检查新版本…";
+  } else if (uState === "downloading" || uState === "verifying" || uState === "installing") {
+    showPill = true;
+    pillMode = "running";
+    pillText = uState === "downloading" ? "正在下载" : uState === "verifying" ? "正在校验" : "正在安装";
+    showProg = true;
+    showCheck = false;
+    const p = upd.progress;
+    if (uState === "downloading" && Number(p?.total) > 0) {
+      prog.max = p.total;
+      prog.value = p.done || 0;
+      descText = `正在下载新版本 ${latest}（${fmtMb(p.done || 0)} / ${fmtMb(p.total)} MB）…`;
+    } else {
+      prog.removeAttribute("value");
+      descText = uState === "verifying" ? `正在解压并校验 ${latest || "新版本"} 的应用签名…`
+        : uState === "installing" ? "正在原子替换应用程序…"
+        : `正在准备下载 ${latest || "新版本"}…`;
+    }
+    showCancel = uState === "downloading";
+  } else if (uState === "ready" && canUpdate) {
+    showPill = true;
+    pillMode = "running";
+    pillText = `新版本 ${latest} 已下载就绪`;
+    descText = "安装包已下载并校验通过。重启后若提示需要磁盘权限，在设置向导第 1 步重新勾选一次即可，数据库密钥和收件箱都会保留。";
+    pLabel = "重启并更新";
+    pMode = "apply";
+    showLink = Boolean(url);
+    linkText = "Release 页";
+  } else if (uState === "failed") {
+    showPill = true;
+    pillMode = "error";
+    pillText = "更新未完成";
+    errText = upd.error || "检查或下载更新失败，请稍后重试。";
+    if (canUpdate && latest) {
+      pLabel = "重试";
+      pMode = "retry-start";
+    } else {
+      pLabel = "重试";
+      pMode = "retry-check";
+      showCheck = false;
+    }
+    showAppmgmt = upd.error_action === "appmgmt";
+    showLink = true;
+    linkText = "前往 Release 页手动下载";
+  } else if (latest) {
+    if (canUpdate) {
+      showPill = true;
+      pillMode = "running";
+      pillText = `发现新版本 ${latest}`;
+      descText = upd.size > 0 ? `安装包约 ${fmtMb(upd.size)} MB，下载校验后自动替换并重启。` : "下载校验后自动替换并重启。";
+      pLabel = "一键更新";
+      pMode = "start";
+      showLink = Boolean(url);
+      linkText = "Release 页";
+    } else {
+      showPill = true;
+      pillMode = "idle";
+      pillText = `GitHub 上有新版本 ${latest}`;
+      descText = devSource
+        ? "当前从源码目录运行，不自动替换文件；请在终端用 git pull 更新源码，或打开 Release 页查看发行版。"
+        : "可前往 GitHub Release 页下载最新发行版安装包。";
+      showLink = Boolean(url);
+      linkText = "打开 Release 页";
+    }
+  } else {
+    const checked = Number(upd.checked_at) > 0 ? `（上次检查 ${taipei(upd.checked_at).time}）` : "";
+    if (uState === "up_to_date" || checked) {
+      showPill = true;
+      pillMode = "running";
+      pillText = "已是最新版本";
+    }
+    descText = checked ? `当前已是最新版本${checked}。` : (state.connected ? "可随时检查 GitHub 上的最新发行版。" : "");
+    showLink = Boolean(url);
+    linkText = "Release 页";
+  }
+
+  statusPill.hidden = !showPill;
+  if (showPill && (statusPill.dataset.mode !== pillMode || statusPill.lastElementChild.textContent !== pillText)) {
+    pill(statusPill, pillMode, pillText);
+  }
+  desc.hidden = !descText;
+  putText(desc, descText);
+  progWrap.hidden = !showProg;
+  errBox.hidden = !errText;
+  putText(errBox, errText);
+
+  primaryMode = pMode;
+  primary.hidden = !pMode;
+  if (pMode) {
+    putText(primary, pLabel);
+    primary.disabled = Boolean(updateBusy);
+  }
+  checkBtn.hidden = !showCheck;
+  checkBtn.disabled = Boolean(updateBusy) || !state.connected;
+  putText(checkBtn, updateBusy === "check" ? "检查中…" : "检查更新");
+
+  cancelBtn.hidden = !showCancel;
+  cancelBtn.disabled = updateBusy === "cancel";
+  appmgmtBtn.hidden = !showAppmgmt;
+
+  const targetHref = url || releasesHome();
+  linkBtn.hidden = !showLink;
+  if (showLink) {
+    if (linkBtn.getAttribute("href") !== targetHref) linkBtn.setAttribute("href", targetHref);
+    putText(linkBtn, linkText);
+  }
+
+  const notes = typeof upd.notes === "string" ? upd.notes.trim() : "";
+  notesWrap.hidden = !notes;
+  if (notes) putText(notesPre, notes);
+}
+
+async function runUpdateCall(kind, endpoint, payload = {}) {
+  if (updateBusy) return;
+  updateBusy = kind;
+  renderSettingsLive();
+  try {
+    const res = await api(endpoint, payload);
+    const nextApp = res?.app ?? res;
+    if (res?.state === "relaunching" || nextApp?.update?.state === "relaunching") {
+      markRelaunching(res?.version || state.view.app?.latest, state.view.app?.version);
+    } else if (nextApp && typeof nextApp === "object" && "version" in nextApp) {
+      state.view.app = nextApp;
+      if (kind === "check" && !nextApp.latest && nextApp.update?.state !== "failed") {
+        toast(`当前已是最新版本（${nextApp.version}）。`);
+      }
+    }
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    updateBusy = "";
+    render();
+  }
 }
 
 /* ---------- 通用、提醒：读、填、存 ---------- */
@@ -70,6 +260,7 @@ function fill(s, reset = false) {
   value("s-quiet-from", s.quiet.from);
   value("s-quiet-to", s.quiet.to);
   byId("s-login").checked = s.launch_at_login;
+  byId("s-auto-update").checked = s.auto_download_update ?? true;
   byId("s-badge").checked = s.badge;
   byId("s-errors").checked = s.notify_errors;
   byId("s-quiet-on").checked = s.quiet.on;
@@ -361,6 +552,7 @@ export function init() {
   bind("s-poll", (n) => ({poll_sec: Number(n.value)}));
   byId("s-retention").addEventListener("change", (event) => saveRetention(event.target));
   bind("s-login", (n) => ({launch_at_login: n.checked}));
+  bind("s-auto-update", (n) => ({auto_download_update: n.checked}));
   bind("s-badge", (n) => ({badge: n.checked}));
   bind("s-errors", (n) => ({notify_errors: n.checked}));
   bind("s-quiet-on", (n) => ({quiet: {on: n.checked}}), byId("s-quiet-error"));
@@ -376,6 +568,18 @@ export function init() {
       if (await save({quiet: {[key]: event.target.value}}, box)) toast("已保存。");
     });
   }
+
+  // 版本与更新按钮事件
+  byId("s-update-check").addEventListener("click", () => runUpdateCall("check", "app-update-check", {}));
+  byId("s-update-cancel").addEventListener("click", () => runUpdateCall("cancel", "app-update-cancel", {}));
+  byId("s-update-primary").addEventListener("click", () => {
+    if (primaryMode === "start" || primaryMode === "retry-start") runUpdateCall("start", "app-update-start", {install: true});
+    else if (primaryMode === "apply") runUpdateCall("apply", "app-update-apply", {});
+    else if (primaryMode === "retry-check") runUpdateCall("check", "app-update-check", {});
+  });
+  byId("s-update-appmgmt").addEventListener("click", () => {
+    api("setup-run", {step: "appmgmt", action: "open"}).catch((e) => toast(e.message, "error"));
+  });
 
   // 存放位置：有 app 通道时显示路径和「更改…」，没有时是输入框
   const app = Boolean(appBridge());

@@ -1,5 +1,5 @@
-// 页面入口：导入各模块、路由、顶栏状态、启动轮询。
-import {byId, state, ready, groups, recentError, onRender, startPolling} from "./js/core.js";
+// 页面入口：导入各模块、路由、窄边栏状态、原生窗口拖拽、启动轮询。
+import {byId, state, ready, groups, recentError, appBridge, isRelaunching, onRender, startPolling} from "./js/core.js";
 import {ensureSessions, onSessionsLoaded, init as initSessions} from "./js/sessions.js";
 import {renderPicker, openContext, init as initHistory} from "./js/history.js";
 import {loadChannels, leaveChannels, init as initChannels} from "./js/channels.js";
@@ -10,10 +10,24 @@ import {closeEditor, leaveOk, isDirty, renderEditor, destsChanged, destAdded, in
 import {renderSettings, renderSettingsLive, init as initSettings} from "./js/settings.js";
 import {renderSetup, init as initSetup} from "./js/setup.js";
 
+if (appBridge()) {
+  document.documentElement.dataset.host = "macos";
+  const INTERACTIVE = "a, button, input, select, textarea, label, summary, details, [role='button']";
+  document.addEventListener("mousedown", (event) => {
+    if (event.button !== 0 || event.detail !== 1) return;
+    if (!event.target.closest?.(".wx-drag-bar") || event.target.closest?.(INTERACTIVE)) return;
+    appBridge()?.postMessage({action: "window-drag"});
+  });
+  document.addEventListener("dblclick", (event) => {
+    if (!event.target.closest?.(".wx-drag-bar") || event.target.closest?.(INTERACTIVE)) return;
+    appBridge()?.postMessage({action: "window-zoom"});
+  });
+}
+
 // 门槛：显示向导还是控制台。setup.done 是三态（null | false | true）：done == null（后端首次检查还没跑完，或 /api/state 出错兜底）时
 // 默认先显示控制台、不锁死这次载入的决定；等第一次拿到真正的布尔值（typeof done === "boolean"）才定一次并锁住（done === false 进向导，
 // done === true 进控制台；地址是 #setup 也进向导）。锁住之后 done 再变不会把人从一个视图搬到另一个：
-// 向导里 done 变 true，向导留着、出现「开始使用」，点了去 #inbox；控制台里 done 变 false，只有顶栏变红写「设置需要处理」（见 renderRun）。
+// 向导里 done 变 true，向导留着、出现「开始使用」，点了去 #inbox；控制台里 done 变 false，只有窄栏状态点变红写「设置需要处理」（见 renderRun）。
 // 换地址才换视图：去 #setup 一定是向导，去别的地址一定是控制台（route 里改）。向导自己的内容在 js/setup.js
 let gate = "console";    // 当前视图："wizard" | "console"
 let gateLocked = false;  // 第一次拿到布尔值 setup.done 时锁一次
@@ -30,9 +44,7 @@ function renderGate() {
   if (!byId("console").hidden && ready()) ensureSessions();
 }
 
-// 顶栏：几个组在监控、上次检查。出错时（服务报错、没就绪、刚出的错）变红写原因，点它去相关的地方：
-// 组的错误去那个组的消息，不属于哪个组的（清理失败、读不到微信数据）去「设置 → 微信数据」；连不上时哪儿也不去。
-// 开、停在每个组里（菜单栏 app 的「开始/停止监控」管全部组）
+// 窄边栏底部状态点 + 收件箱未读角标 + 设置更新红/绿点
 function renderRun() {
   const box = byId("run-state");
   const all = groups();
@@ -40,7 +52,8 @@ function renderRun() {
   const err = recentError();
   const lastCheck = state.view.monitor?.last_check;
   let [mode, text, to] = ["idle", all.length ? "没有组在监控" : "还没有监控组", "#inbox"];
-  if (!state.connected) [mode, text, to] = ["error", "未连接本机服务", null];
+  if (isRelaunching()) [mode, text, to] = ["running", "已安装新版本，正在重新启动…", null];
+  else if (!state.connected) [mode, text, to] = ["error", "未连接本机服务", null];
   else if (state.view.error) [mode, text, to] = ["error", state.view.error, "#settings/wechat"];
   else if (state.view.setup?.done === false) [mode, text, to] = ["error", "设置需要处理", "#setup"];
   else if (!ready()) [mode, text, to] = ["error", "微信数据还没就绪", "#setup"];
@@ -49,8 +62,32 @@ function renderRun() {
   // 只在变了时写：它是读屏的播报区，每次轮询重写会重念
   if (box.dataset.mode !== mode) box.dataset.mode = mode;
   if (box.getAttribute("href") !== to) to === null ? box.removeAttribute("href") : box.setAttribute("href", to);
-  box.title = mode === "error" ? text : "";
+  if (box.title !== text) box.title = text;
   if (box.lastElementChild.textContent !== text) box.lastElementChild.textContent = text;
+
+  const unread = Number(state.view.unread) || 0;
+  const badge = byId("rail-unread");
+  badge.hidden = unread <= 0;
+  const badgeText = unread > 99 ? "99+" : unread > 0 ? String(unread) : "";
+  if (badge.textContent !== badgeText) badge.textContent = badgeText;
+
+  const app = state.view.app ?? {};
+  const uState = app.update?.state || (app.latest ? "available" : "");
+  const hasUpdate = Boolean(app.latest) || ["available", "downloading", "verifying", "ready"].includes(uState);
+  const isReady = uState === "ready";
+  for (const id of ["rail-update-dot", "settings-update-dot"]) {
+    const dot = byId(id);
+    if (!dot) continue;
+    dot.hidden = !hasUpdate;
+    dot.dataset.ready = String(isReady);
+  }
+  const meta = byId("settings-update-meta");
+  if (meta) {
+    meta.hidden = !hasUpdate;
+    meta.dataset.ready = String(isReady);
+    const metaText = isReady ? `已就绪 ${app.latest || ""}`.trim() : app.latest ? `新版本 ${app.latest}` : "有新版本";
+    if (meta.textContent !== metaText) meta.textContent = metaText;
+  }
 }
 
 /* ---------- 四个页面：收件箱 / 查询历史 / 视频号 / 设置 ---------- */
@@ -58,7 +95,7 @@ function renderRun() {
 const PAGES = ["inbox", "history", "channels", "settings"];
 let shown = null;  // 当前显示的地址；返回、前进键离开改了没保存的组设置、又选了不走时改回它
 let shownPage = "";
-// 顶栏「收件箱」「设置」回到上次看的组（或组设置）、栏目：菜单栏 app 的窗口没有返回键，「看上下文」去了查询历史也回得来
+// 窄栏「收件箱」「设置」回到上次看的组（或组设置）、栏目：菜单栏 app 的窗口没有返回键，「看上下文」去了查询历史也回得来
 let lastInbox = "#inbox";
 function route() {
   if (shown !== null && location.hash !== shown && !leaveOk()) {
@@ -108,13 +145,12 @@ function route() {
 }
 window.addEventListener("hashchange", route);
 window.addEventListener("beforeunload", (event) => { if (isDirty()) event.preventDefault(); });
-// 页面里的链接（顶栏、设置栏目、「返回收件箱」……）换地址之前先问组设置改了没保存：取消就不跳，返回键的历史不乱
+// 页面里的链接（导航栏、设置栏目、「返回收件箱」……）换地址之前先问组设置改了没保存：取消就不跳，返回键的历史不乱
 document.addEventListener("click", (event) => {
   const a = event.target.closest?.('a[href^="#"]');
   if (a && a.getAttribute("href") !== location.hash && !leaveOk()) event.preventDefault();
 });
-// 从向导里点走（「开始使用」、顶栏导航、顶栏状态）：链接的地址和现在的地址一样时（向导盖在 #inbox 上、点「收件箱」或顶栏状态；done 变 true 后点「开始使用」）
-// 不会有 hashchange，route 不跑，向导就关不掉：这里自己切到控制台（目标还是 #setup 的留着）。地址不一样的，route 里换视图
+// 从向导里点走（「开始使用」、导航栏、状态点）：链接的地址和现在的地址一样时不会有 hashchange，这里自己切到控制台
 document.addEventListener("click", (event) => {
   const a = event.target.closest?.('a[href^="#"]');
   if (event.defaultPrevented || gate !== "wizard" || !a || !(a.id === "setup-start" || a.id === "run-state" || a.closest("#views"))) return;
@@ -139,7 +175,7 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
 }
 
 /* ---------- 启动 ---------- */
-// 每次轮询后的重绘顺序：向导闸门、向导、顶栏、收件箱、提取历史的进度、组设置的实时部分、目的地、设置里跟着状态变的几块
+// 每次轮询后的重绘顺序：向导闸门、向导、窄栏状态、收件箱、提取历史的进度、组设置的实时部分、目的地、设置里跟着状态变的几块
 for (const fn of [renderGate, renderSetup, renderRun, renderInbox, renderBackfill, renderEditor, renderDestinations, renderSettingsLive]) onRender(fn);
 // 会话列表读完后：查询历史的选择列跟着重绘（组设置里的会话标签由 group-editor 自己登记）
 onSessionsLoaded(renderPicker);

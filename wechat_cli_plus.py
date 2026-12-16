@@ -14,16 +14,18 @@ WECHAT_PLUS_JSON=1 时每条消息换成结构化记录（build_record，格式�
 from __future__ import annotations
 
 import atexit
-import hashlib
 from collections import Counter
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 import sys
+import threading
 import xml.etree.ElementTree as ET
 
+import wechat_fastdb
 import wechat_media
 import wechat_pipeline
 from wechat_records import taipei_iso
@@ -45,19 +47,39 @@ ROUTES = Counter()  # 每类媒体各靠哪一步找到文件，WECHAT_PLUS_MEDI
 MISSES = []  # 没找到文件的图片、视频：只有编号和 md5，探针拿去对本机目录里的文件名
 
 
+_tls = threading.local()
+_HARDLINK_LOCK = threading.Lock()
+_HARDLINK_CACHE: dict[tuple[str, str], tuple[tuple[int, int], dict[str, list[tuple[str, str, str]]]]] = {}
+
+
 def _clean(text, limit: int = 0) -> str:
     text = re.sub(r"\s+", " ", text or "").strip()
     return text[:limit] + "…" if limit and len(text) > limit else text
 
 
 def _parse(content: str):
-    if not content or len(content) > MAX_XML or UNSAFE.search(content):
+    if not content or len(content) > MAX_XML:
         return None
     start = content.find("<")
-    try:
-        return ET.fromstring(content[start:]) if start >= 0 else None
-    except ET.ParseError:
+    if start < 0:
         return None
+    xml_str = content[start:] if start else content
+    cache = getattr(_tls, "xml_cache", None)
+    if cache is None:
+        cache = _tls.xml_cache = {}
+    elif xml_str in cache:
+        return cache[xml_str]
+    if len(cache) >= 8:
+        cache.clear()
+    if UNSAFE.search(xml_str):
+        cache[xml_str] = None
+        return None
+    try:
+        root = ET.fromstring(xml_str)
+    except ET.ParseError:
+        root = None
+    cache[xml_str] = root
+    return root
 
 
 def _size(raw) -> str:
@@ -453,13 +475,17 @@ def _chat_kind(ctx) -> str:
     return "work" if WORK_CHAT.fullmatch(user) else "private"
 
 
-def build_record(messages, row, ctx, names, id_to_username, display_name_fn, line: str = "", media=None, server_id=None) -> dict:
+def build_record(messages, row, ctx, names, id_to_username, display_name_fn, line: str = "", media=None, server_id=None,
+                 _preformatted=None) -> dict:
     """一条消息 → 结构化记录。以下划线开头的字段只给控制台内部用（原样的那一行、媒体的本机位置），对外输出前去掉。"""
-    local_id, local_type, create_time, real_sender_id, raw, ct = row
+    local_id, local_type, create_time, real_sender_id, raw, ct = row[:6]
     content = messages.decompress_content(raw, ct) or ""
     base, sub = messages._split_msg_type(local_type)
-    from_content, text = messages._format_message_text(local_id, local_type, content, ctx["is_group"], ctx["username"],
-                                                       ctx["display_name"], names, display_name_fn, create_time_ts=create_time)
+    if _preformatted is not None:
+        from_content, text = _preformatted
+    else:
+        from_content, text = messages._format_message_text(local_id, local_type, content, ctx["is_group"], ctx["username"],
+                                                           ctx["display_name"], names, display_name_fn, create_time_ts=create_time)
     sender_id = id_to_username.get(real_sender_id, "")
     if ctx["is_group"] and (not sender_id or sender_id == ctx["username"]):
         sender_id = from_content or ""
@@ -494,6 +520,8 @@ def build_record(messages, row, ctx, names, id_to_username, display_name_fn, lin
 
 def install(messages) -> None:
     """替换上游的卡片和媒体格式化；新格式化认不出或出错时回到上游原逻辑。"""
+    if getattr(messages, "_weexporter_installed", False):
+        return
     original_card = messages._format_app_message_text
     original_text = messages._format_message_text
 
@@ -514,15 +542,19 @@ def install(messages) -> None:
             except Exception:
                 better = None
             text = better or text
+        _tls.last_fmt = (local_id, kwargs.get("create_time_ts", 0), bool(kwargs.get("resolve_media")), sender, text)
         return sender, text
 
     messages._format_app_message_text = card
     messages._format_message_text = message
     messages._XML_PARSE_MAX_LEN = MAX_XML
+    messages._weexporter_installed = True
 
 
 def install_contacts(contacts) -> None:
     """上游按通讯录把会话名解析成 username；文件传输助手、企业微信会话常常不在通讯录里，解析不到时兜底。"""
+    if getattr(contacts, "_weexporter_installed", False):
+        return
     original = contacts.resolve_username
 
     def resolve(chat_name, *args, **kwargs):
@@ -530,9 +562,57 @@ def install_contacts(contacts) -> None:
                 or (chat_name if WORK_CHAT.fullmatch(chat_name or "") else None))
 
     contacts.resolve_username = resolve
+    contacts._weexporter_installed = True
 
 
-def install_media(messages, msg_dir, hardlink_db=lambda: None, structured: bool = False) -> None:
+def _load_hardlink_index(hl_path: str, kind: str) -> dict[str, list[tuple[str, str, str]]] | None:
+    """按 (hardlink.db 路径, mtime_ns, size) 缓存单表扫描构建的 O(1) 哈希索引，取代逐条无索引全表扫描。"""
+    if not hl_path:
+        return None
+    try:
+        st = os.stat(hl_path)
+    except OSError:
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    cache_key = (hl_path, kind)
+    with _HARDLINK_LOCK:
+        cached = _HARDLINK_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    index: dict[str, list[tuple[str, str, str]]] = {}
+    conn = None
+    try:
+        conn = sqlite3.connect(hl_path)
+        try:
+            dir_map = {rowid: (uname or "") for rowid, uname in conn.execute("SELECT rowid, username FROM dir2id").fetchall()}
+        except sqlite3.Error:
+            dir_map = {}
+        for table in wechat_media.HARDLINK_TABLES[kind]:
+            try:
+                rows = conn.execute(f"SELECT md5, file_name, dir1, dir2 FROM {table}").fetchall()
+            except sqlite3.Error:
+                continue
+            for r_md5, fname, d1_id, d2_id in rows:
+                fname_s = fname or ""
+                entry = (fname_s, dir_map.get(d1_id, ""), dir_map.get(d2_id, ""))
+                if r_md5:
+                    index.setdefault(r_md5, []).append(entry)
+                prefix = fname_s[:32]
+                if len(prefix) == 32 and prefix != r_md5:
+                    index.setdefault(prefix, []).append(entry)
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+    with _HARDLINK_LOCK:
+        if len(_HARDLINK_CACHE) > 24:
+            _HARDLINK_CACHE.clear()
+        _HARDLINK_CACHE[cache_key] = (sig, index)
+    return index
+
+
+def install_media(messages, msg_dir, hardlink_db=lambda: None, structured: bool = False, mode_getter=None) -> None:
     """图片、视频消息末尾附上 ⟦img:…⟧ / ⟦video:…⟧。文件名优先用 packed_info_data 里的 md5，
     再试消息 XML 里的 md5；磁盘上找不到就附 ⟦absent:img⟧ 这样的标记，控制台提示还没下载到本机
     （本机核对过：找不到的都是 packed 里有文件名、磁盘上没这个文件，也就是微信还没下载）。
@@ -543,10 +623,44 @@ def install_media(messages, msg_dir, hardlink_db=lambda: None, structured: bool 
     msg_dir() 给出 <账号目录>/msg，hardlink_db() 给出解密后的 hardlink.db 路径；
     都要等命令行解析完配置才知道，所以第一次用到时才取。
     structured=True（WECHAT_PLUS_JSON=1）时不加标记，每条消息换成 build_record 的结构化记录。"""
-    conns, dirs, links = {}, [], []
+    orig = getattr(messages, "_weexporter_media_orig", None)
+    if orig is None:
+        orig = (
+            messages._build_history_line,
+            messages._build_search_entry,
+            getattr(messages, "_query_messages", None),
+            getattr(messages, "_build_message_filters", None),
+        )
+        messages._weexporter_media_orig = orig
+    orig_history, orig_search, orig_query, orig_filters = orig
+
+    conns, dirs, hl_resolved = {}, [], []
+
+    if orig_query is not None and orig_filters is not None:
+        def query_messages_8col(conn, table_name, start_ts=None, end_ts=None, keyword="", limit=20, offset=0, msg_type_filter=None):
+            if not messages._is_safe_msg_table_name(table_name):
+                raise ValueError(f"非法消息表名: {table_name}")
+            clauses, params = orig_filters(start_ts, end_ts, keyword, msg_type_filter)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            sql = f"""
+                SELECT local_id, local_type, create_time, real_sender_id, message_content,
+                       WCDB_CT_message_content, server_id, packed_info_data
+                FROM [{table_name}]
+                {where_sql}
+                ORDER BY create_time DESC
+            """
+            try:
+                if limit is None:
+                    return conn.execute(sql, params).fetchall()
+                return conn.execute(sql + "\n                LIMIT ? OFFSET ?", (*params, limit, offset)).fetchall()
+            except sqlite3.OperationalError:
+                return orig_query(conn, table_name, start_ts=start_ts, end_ts=end_ts, keyword=keyword,
+                                  limit=limit, offset=offset, msg_type_filter=msg_type_filter)
+
+        messages._query_messages = query_messages_8col
 
     def column(ctx, name, local_id):
-        """同一条消息在消息表里的另一列（上游查询没取）；表名先过上游的白名单。"""
+        """同一条消息在消息表里的另一列（单测直接传 6 元组时兜底用）；表名先过上游的白名单。"""
         table = ctx.get("table_name") or ""
         if not ctx.get("db_path") or not messages._is_safe_msg_table_name(table):
             return None
@@ -558,34 +672,40 @@ def install_media(messages, msg_dir, hardlink_db=lambda: None, structured: bool 
         return got[0] if got else None
 
     def msg():
+        if mode_getter is not None:
+            return msg_dir()
         dirs[:] = dirs or [msg_dir()]
         return dirs[0]
 
-    def hardlink(kind, md5s):
-        """hardlink.db 里按 md5 查 (文件名, dir1, dir2)；表结构对不上就当没有。
-        md5 列是文件内容的 md5（消息 XML 里那个），文件名开头是 packed_info_data 里那个，两边都比；
-        dir1/dir2 是 dir2id 的行号，指向会话 md5 或「年-月」。"""
-        if not links:
+    def hl_path():
+        if mode_getter is not None:
             try:
-                path = hardlink_db()
-                links.append(sqlite3.connect(path) if path else None)
-            except Exception:  # 解密失败、读不到都只是少一条退路，只试一次
-                links.append(None)
-        if not links[0]:
+                return hardlink_db()
+            except Exception:
+                return None
+        if not hl_resolved:
+            try:
+                hl_resolved.append(hardlink_db())
+            except Exception:
+                hl_resolved.append(None)
+        return hl_resolved[0]
+
+    def hardlink(kind, md5s):
+        """hardlink.db 里按 md5 查 (文件名, dir1, dir2)；表结构对不上就当没有。"""
+        if not md5s:
             return None
-        for table in wechat_media.HARDLINK_TABLES[kind]:
-            for md5 in dict.fromkeys(md5s):
-                try:
-                    rows = links[0].execute(
-                        f"SELECT f.file_name, d1.username, d2.username FROM {table} f "
-                        "LEFT JOIN dir2id d1 ON d1.rowid = f.dir1 LEFT JOIN dir2id d2 ON d2.rowid = f.dir2 "
-                        "WHERE f.md5 = ? OR substr(f.file_name, 1, 32) = ?", (md5, md5)).fetchall()
-                except sqlite3.Error:
-                    break  # 没有这张表，试下一个版本
-                for row in rows:
-                    found = wechat_media.from_hardlink(msg(), kind, *row)
-                    if found:
-                        return found
+        path = hl_path()
+        if not path:
+            return None
+        index = _load_hardlink_index(str(path), kind)
+        if not index:
+            return None
+        m_dir = msg()
+        for md5 in dict.fromkeys(md5s):
+            for row in index.get(md5, ()):
+                found = wechat_media.from_hardlink(m_dir, kind, *row)
+                if found:
+                    return found
         return None
 
     def find(kind, steps):
@@ -598,75 +718,97 @@ def install_media(messages, msg_dir, hardlink_db=lambda: None, structured: bool 
         ROUTES[f"{kind}:没找到"] += 1
         return None
 
-    def media_ref(row, ctx):
+    def media_ref(row6, ctx, content: str, has_extra: bool, extra_sid, extra_packed):
         """这条消息的媒体在本机哪儿：{"k": 控制台 /api/media 的类型, "p": 相对路径或标记}，文件不在本机时 p 为空；
         不是媒体消息返回 None。"""
-        base = row[1] & 0xFFFFFFFF
-        content = messages.decompress_content(row[4], row[5]) or ""
+        base = row6[1] & 0xFFFFFFFF
         if base == 47:
             token = wechat_media.sticker_token(content)
             return {"k": "sticker", "p": token} if token else None
         if base == 34:
-            sid = column(ctx, "server_id", row[0])
+            sid = extra_sid if has_extra else column(ctx, "server_id", row6[0])
             return {"k": "voice", "p": str(sid)} if type(sid) is int and sid else None
-        xml_md5s = [a or b for a, b in XML_MD5.findall(content)]
         if base == 49:
             root = _parse(content)
             app = root.find(".//appmsg") if root is not None else None
             app_type = (app.findtext("type") or "").strip() if app is not None else ""
-            if app_type == "51" and msg():
+            if app_type == "51":
+                m_dir = msg()
+                if not m_dir:
+                    return None
                 media = app.find("finderFeed/mediaList/media")
                 urls = [(media.findtext(f) or "").strip() for f in ("coverUrl", "thumbUrl")] if media is not None else []
                 chat = hashlib.md5(ctx["username"].encode()).hexdigest()
-                token = wechat_media.finder_token(msg(), chat, row[0], row[2], urls)
-                local = wechat_media.finder_thumb(msg(), chat, row[0], row[2]).is_file()
+                token = wechat_media.finder_token(m_dir, chat, row6[0], row6[2], urls)
+                local = wechat_media.finder_thumb(m_dir, chat, row6[0], row6[2]).is_file()
                 ROUTES["finder:" + ("本机" if local else "网上" if token else "没找到")] += 1
                 return {"k": "finder", "p": token} if token else None
-            if app_type != "6" or not msg():
+            if app_type != "6":
                 return None
+            m_dir = msg()
+            if not m_dir:
+                return None
+            xml_md5s = [a or b for a, b in XML_MD5.findall(content)]
             title = app.findtext("title") or ""
             token = find("file", [
-                ("当月", lambda: wechat_media.file_token(msg(), row[2], title)),
-                ("其他月份", lambda: wechat_media.file_token(msg(), row[2], title, all_months=True)),
+                ("当月", lambda: wechat_media.file_token(m_dir, row6[2], title)),
+                ("其他月份", lambda: wechat_media.file_token(m_dir, row6[2], title, all_months=True)),
                 ("hardlink", lambda: hardlink("file", xml_md5s)),
             ])
             return {"k": "file", "p": token or ""}
         kind = MEDIA_KINDS.get(base)
-        if not kind or not msg():
+        if not kind:
             return None
-        blob = column(ctx, "packed_info_data", row[0]) or b""
+        m_dir = msg()
+        if not m_dir:
+            return None
+        xml_md5s = [a or b for a, b in XML_MD5.findall(content)]
+        blob = (extra_packed if has_extra else column(ctx, "packed_info_data", row6[0])) or b""
         md5s = [m.decode() for m in MD5_BYTES.findall(blob.encode() if isinstance(blob, str) else blob)] + xml_md5s
         rel = find(kind, [
-            ("当月", lambda: wechat_media.locate(msg(), ctx["username"], row[2], md5s, kind)),
-            ("其他月份", lambda: wechat_media.locate(msg(), ctx["username"], row[2], md5s, kind, all_months=True)),
+            ("当月", lambda: wechat_media.locate(m_dir, ctx["username"], row6[2], md5s, kind)),
+            ("其他月份", lambda: wechat_media.locate(m_dir, ctx["username"], row6[2], md5s, kind, all_months=True)),
             ("hardlink", lambda: hardlink(kind, md5s)),
         ])
         if not rel and len(MISSES) < 200:
-            MISSES.append({"kind": kind, "chat": hashlib.md5(ctx["username"].encode()).hexdigest(), "ts": row[2],
-                           "local_id": row[0], "server_id": column(ctx, "server_id", row[0]), "md5s": md5s})
+            sid = extra_sid if has_extra else column(ctx, "server_id", row6[0])
+            MISSES.append({"kind": kind, "chat": hashlib.md5(ctx["username"].encode()).hexdigest(), "ts": row6[2],
+                           "local_id": row6[0], "server_id": sid, "md5s": md5s})
         return {"k": kind, "p": rel or ""}
 
     def wrap(build):
         def wrapped(row, ctx, *args, **kwargs):
-            entry = build(row, ctx, *args, **kwargs)
+            cur_mode = mode_getter() if mode_getter is not None else ("records" if structured else "media")
+            has_extra = len(row) >= 8
+            extra_sid = row[6] if has_extra else None
+            extra_packed = row[7] if has_extra else None
+            dec = messages.decompress_content(row[4], row[5])
+            row6 = (row[0], row[1], row[2], row[3], dec, 0)
+            if cur_mode == "plain":
+                return build(row6, ctx, *args, **kwargs)
+            _tls.last_fmt = None
+            entry = build(row6, ctx, *args, **kwargs)
             if not entry:
                 return entry
             try:
-                ref = media_ref(row, ctx)
+                ref = media_ref(row6, ctx, dec or "", has_extra, extra_sid, extra_packed)
             except Exception:
                 ref = None
-            if structured:
+            if cur_mode == "records":
                 try:
-                    return entry[0], build_record(messages, row, ctx, *args[:3], line=entry[1], media=ref,
-                                                  server_id=column(ctx, "server_id", row[0]))
+                    lf = getattr(_tls, "last_fmt", None)
+                    prefmt = lf[3:] if (lf and lf[:3] == (row6[0], row6[2], False)) else None
+                    sid = extra_sid if has_extra else column(ctx, "server_id", row6[0])
+                    return entry[0], build_record(messages, row6, ctx, *args[:3], line=entry[1], media=ref,
+                                                  server_id=sid, _preformatted=prefmt)
                 except Exception as e:  # 认不出的也要给一条记录，不能让整页失败
-                    return entry[0], {"schema": SCHEMA, "id": f"{ctx.get('username')}:{row[0]}", "timestamp": entry[0],
+                    return entry[0], {"schema": SCHEMA, "id": f"{ctx.get('username')}:{row6[0]}", "timestamp": entry[0],
                                       "type": "unknown", "text": entry[1], "error": type(e).__name__, "_line": entry[1]}
             return (entry[0], entry[1] + media_tag(ref)) if ref else entry
         return wrapped
 
-    messages._build_history_line = wrap(messages._build_history_line)
-    messages._build_search_entry = wrap(messages._build_search_entry)
+    messages._build_history_line = wrap(orig_history)
+    messages._build_search_entry = wrap(orig_search)
 
 
 def media_tag(ref) -> str:
@@ -707,8 +849,9 @@ def main() -> None:
     # 防根目录残留旧版 wechat_cli.py（现名 weexporter_cli.py）遮住上游 wechat_cli 包：先把根目录挤出导入路径
     here = Path(__file__).resolve().parent
     sys.path[:] = [p for p in sys.path if Path(p or os.getcwd()).resolve() != here]
-    from wechat_cli.core import contacts, messages
+    from wechat_cli.core import contacts, context, db_cache, messages
     from wechat_cli.main import cli
+    wechat_fastdb.install_fastdb(db_cache, context)
     install(messages)
     install_contacts(contacts)
     if sys.argv[1:2] == ["voice"] and len(sys.argv) == 3:

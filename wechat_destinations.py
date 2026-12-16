@@ -8,6 +8,7 @@ push 把一批发出去：成功返回回执，失败抛 PushError，由 permane
 """
 from __future__ import annotations
 
+import copy
 from functools import partial
 import hashlib
 import hmac
@@ -74,16 +75,26 @@ class DestinationStore:
         self.path = Path(path)
         self.lock = Lock()
         self.status = {}  # id -> 最近一次「发测试」的结果 {time, ok, detail}
+        self._cache: tuple[tuple[int, int, int], list] | None = None
 
     # ---- 存储 ----
     def _load(self) -> list:
-        if not self.path.is_file():
+        try:
+            st = self.path.stat()
+        except OSError:
+            self._cache = None
             return []
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        cached = self._cache
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (ValueError, OSError):
             return []
-        return data if isinstance(data, list) else []
+        rows = data if isinstance(data, list) else []
+        self._cache = (sig, copy.deepcopy(rows))
+        return rows
 
     def _save(self, rows: list) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -92,6 +103,11 @@ class DestinationStore:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(rows, f, ensure_ascii=False, indent=2)
         os.replace(tmp, self.path)
+        try:
+            st = self.path.stat()
+            self._cache = ((st.st_mtime_ns, st.st_size, st.st_ino), copy.deepcopy(rows))
+        except OSError:
+            self._cache = None
 
     def public(self) -> list:
         """给 UI 的列表：不含 secret。"""

@@ -1,7 +1,12 @@
-// 收件箱（首页）：左栏「全部」+ 各监控组（未读数、在跑的绿点）+「新建监控组」；右栏选中的组（或全部）的消息，
-// 点「组设置」换成这个组的编辑页（group-editor.js）。地址：#inbox、#inbox/<组id>、#inbox/<组id>/settings、#inbox/msg/<消息id>
-import {byId, el, toast, api, changed, state, groups, ready, pill, fmtPoll, recentError, render, centerIn, webUrl, foldToggle, isLong, setLocal, taipei} from "./core.js";
-import {linkify, mediaNode} from "./history.js";
+// 收件箱（首页）：左栏搜索 +「+」新建 + 扁平 64px 头像列表（「全部」与各监控组）；
+// 右栏微信 4.x 聊天气泡、原生文件卡片、链接/视频号卡片，采用 Keyed DOM 增量对账保持 <img>/<audio> 跨轮询不闪烁不重置。
+// 点右上「⋯」组设置换成这个组的编辑页（group-editor.js）。地址：#inbox、#inbox/<组id>、#inbox/<组id>/settings、#inbox/msg/<消息id>
+import {
+  byId, el, toast, api, changed, state, groups, ready, pill, fmtPoll, recentError,
+  render, centerIn, webUrl, foldToggle, isLong, setLocal, taipei,
+  avatarNode, fileCardNode, fmtBytes,
+} from "./core.js";
+import {linkify, mediaNode, linkGlyphSvg} from "./history.js";
 import {destKind} from "./destinations.js";
 import {openEditor, closeEditor, leaveOk} from "./group-editor.js";
 import {openBackfill, setBackfillGroup} from "./backfill.js";
@@ -13,6 +18,13 @@ const box = {group: "", view: "unread", items: [], hasMore: false, loaded: false
   unread: {all: 0}, seq: 0, edits: 0, pending: 0, refreshing: false, polls: 0, signal: "", missing: 0, focus: ""};
 let editing = null;   // 右栏在编辑的组 id（"new" 是新建）；null = 显示消息
 let runBusy = false;
+let folderTerm = "";
+let folderRaf = 0;
+
+// Keyed DOM 缓存：保持未变的消息 <li>（及其内部已解码 <img> 与正在播放的 <audio>）跨轮询原地复用
+const blockCache = new Map();
+const dayCache = new Map();
+let renderedScope = "";
 
 /* ---------- 路由（app.js 调） ---------- */
 // moveFocus：从别处点进来的（不是刚打开页面）。打开组设置时焦点到「返回消息」，从组设置回来时到消息的标题
@@ -171,47 +183,86 @@ export function renderInbox() {
   }
 }
 
-/* ---------- 左栏 ---------- */
+/* ---------- 左栏（260px 扁平 64px 微信列表行） ---------- */
 function renderFolders() {
   const all = groups();
   const current = editing ?? box.group;
-  if (!changed("folders", [all.map(({id, name, running}) => [id, name, running]), box.unread, current])) return;
-  const rows = [folderRow("", "全部", false, current === ""),
-    ...all.map((g) => folderRow(g.id, g.name, g.running, current === g.id))];
-  const add = el("button", "row-button folder folder-new");
-  add.type = "button";
-  add.id = "group-new";
-  add.setAttribute("aria-current", current === "new" ? "true" : "false");
-  const top = el("span", "row-top");
-  top.append(el("span", "row-name", "新建监控组"));
-  add.append(top);
-  add.addEventListener("click", () => {  // 已经在新建页上就不问：问了也不跳，还会把「有没改的」清掉
-    if (location.hash !== "#inbox/new/settings" && leaveOk()) location.hash = "#inbox/new/settings";
-  });
-  const li = el("li");
-  li.append(add);
-  byId("folder-list").replaceChildren(...rows, li);
+  const lastCheck = (state.view.monitor?.last_check || "").slice(0, 5);
+  const activity = state.view.monitor?.activity ?? [];
+  const addBtn = byId("folder-add");
+  if (addBtn) addBtn.setAttribute("aria-current", current === "new" ? "true" : "false");
+
+  const sig = [
+    all.map((g) => [g.id, g.name, g.running, g.chats?.length ?? 0]),
+    box.unread,
+    current,
+    folderTerm,
+    lastCheck,
+    activity[0]?.time || "",
+  ];
+  if (!changed("folders", sig)) return;
+
+  const liveCount = all.filter((g) => g.running).length;
+  const allSub = !all.length ? "点右上角 + 新建监控组" : liveCount ? `${liveCount} 个组在监控` : `${all.length} 个监控组 · 已暂停`;
+  const rows = [];
+
+  if (!folderTerm || "全部".includes(folderTerm)) {
+    rows.push(folderRow({
+      gid: "",
+      name: "全部",
+      sub: allSub,
+      time: liveCount ? lastCheck : "",
+      running: liveCount > 0,
+      current: current === "",
+    }));
+  }
+
+  for (const g of all) {
+    if (folderTerm && !g.name.toLowerCase().includes(folderTerm) && g.id !== current) continue;
+    const latestAct = activity.find((a) => a.group === g.id);
+    const chatCount = g.chats?.length ?? 0;
+    const sub = latestAct?.detail
+      ? (latestAct.chat ? `${latestAct.chat}: ${latestAct.detail}` : latestAct.detail)
+      : `${chatCount} 个会话 · ${g.running ? "监控中" : "已暂停"}`;
+    const time = (latestAct?.time || (g.running ? lastCheck : "")).slice(0, 5);
+    rows.push(folderRow({
+      gid: g.id,
+      name: g.name,
+      sub,
+      time,
+      running: Boolean(g.running),
+      current: current === g.id,
+    }));
+  }
+
+  byId("folder-list").replaceChildren(...rows);
 }
 
-function folderRow(gid, name, running, current) {
+function folderRow({gid, name, sub, time, running, current}) {
   const button = el("button", "row-button folder");
   button.type = "button";
   button.dataset.group = gid;
   button.setAttribute("aria-current", current ? "true" : "false");
-  const top = el("span", "row-top");
+
+  const n = box.unread[gid || "all"] ?? 0;
+  const avatar = avatarNode(name, gid ? "group" : "all", {unread: n});
+  if (n > 0) button.append(el("span", "sr-only", `${n} 条未读`));
+
+  const body = el("span", "wx-row-body");
+  const top = el("span", "wx-row-top");
   top.append(el("span", "row-name", name));
-  if (running) {
+  if (time) top.append(el("span", "wx-row-time", time));
+
+  const bottom = el("span", "wx-row-bottom");
+  bottom.append(el("span", "row-sub", sub));
+  if (running && gid) {
     const dot = el("i", "live-dot");
     dot.title = "在监控";
-    top.append(dot);
+    bottom.append(dot);
   }
-  const n = box.unread[gid || "all"] ?? 0;
-  if (n) {
-    const count = el("span", "row-count", String(n));
-    count.setAttribute("aria-label", `${n} 条未读`);
-    top.append(count);
-  }
-  button.append(top);
+  body.append(top, bottom);
+
+  button.append(avatar, body);
   // 已经在这个组的消息里就不动；在编辑页里点它是回到消息（改了没保存先问）
   button.addEventListener("click", () => { if (leaveOk()) location.hash = gid ? "#inbox/" + gid : "#inbox"; });
   const li = el("li");
@@ -232,12 +283,12 @@ function renderHead() {
   run.hidden = byId("inbox-settings").hidden = byId("inbox-backfill").hidden = !g;
   run.textContent = g?.running ? "暂停" : "开始";
   run.disabled = runBusy;
-  // 顶栏变红的那个错误是这个组的：在这里写明
+  // 窄栏状态变红的那个错误是这个组的：在这里写明
   const err = recentError();
   const alert = byId("inbox-alert");
   alert.hidden = !g || err?.group !== g.id;
   const reason = alert.hidden ? "" : `出错了（${err.time}）：` + (err.chat ? `${err.chat} · ` : "") + err.detail;
-  if (alert.textContent !== reason) alert.textContent = reason;  // 只在变了时写，读屏不会每次轮询重念
+  if (alert.textContent !== reason) alert.textContent = reason;
   byId("inbox-read-all").disabled = !(box.unread[box.group || "all"] ?? 0);
 }
 
@@ -265,7 +316,7 @@ async function readAll() {
     box.unread = r.unread ?? box.unread;
     renderHead();
     renderFolders();
-    if (seq !== box.seq) return;  // 等的时候换了组或视图：新列表不归这次管
+    if (seq !== box.seq) return;
     for (const m of box.items) m.read = true;
     if (box.view === "unread") select(group, "unread");
     else renderList();
@@ -274,7 +325,7 @@ async function readAll() {
   }
 }
 
-/* ---------- 消息列表 ---------- */
+/* ---------- 消息列表（P7 Keyed DOM 对账 + 微信 4.x 聊天气泡与卡片） ---------- */
 // 同一个人连着发的（group.id 相同）合成一块，放在这块最新那条的位置；块里按发的先后排
 function toBlocks(items) {
   const byKey = new Map();
@@ -289,33 +340,135 @@ function toBlocks(items) {
   });
 }
 
-const listKey = () => [box.group, box.view, box.items, box.focus,
-  groups().map((g) => [g.id, g.name, g.destinations.length])];
+const blockContentSig = (b) => b.parts.map((m) =>
+  `${m.id}:${m.type || ""}:${m.channels_state || ""}:${Boolean(m.yuanbao?.answer)}:${m.yuanbao?.error || ""}:${m.media?.url || ""}:${m.media?.available ?? ""}`,
+).join("|");
+
+const blockDlvSig = (b, groupSig) => b.parts.flatMap((m) => m.deliveries ?? [])
+  .map((d) => `${d.id}:${d.state ?? d.ok}:${d.time || ""}:${d.detail || ""}:${d.name || ""}`)
+  .join("|") + "::" + groupSig;
+
+function reconcileChildren(container, desired) {
+  let cursor = container.firstChild;
+  for (const node of desired) {
+    if (cursor === node) {
+      cursor = cursor.nextSibling;
+    } else {
+      container.insertBefore(node, cursor);
+    }
+  }
+  while (cursor) {
+    const next = cursor.nextSibling;
+    cursor.remove();
+    cursor = next;
+  }
+}
 
 function renderList() {
+  const scope = `${box.group}\n${box.view}`;
+  if (scope !== renderedScope) {
+    renderedScope = scope;
+    blockCache.clear();
+    dayCache.clear();
+  }
+
   const blocks = toBlocks(box.items);
   const empty = byId("inbox-empty");
   empty.hidden = blocks.length > 0 || (!box.loaded && !box.error);
-  empty.textContent = emptyText();
+  const nextEmpty = empty.hidden ? "" : emptyText();
+  if (empty.textContent !== nextEmpty) empty.textContent = nextEmpty;
   syncMore();
-  if (!changed("inbox-list", listKey())) return;
-  const rows = [];
+
+  const groupSig = groups().map((g) => `${g.id}:${g.name}:${g.destinations.length}`).join("|");
+  const desired = [];
+  const seenBlocks = new Set();
+  const seenDays = new Set();
   let day = "";
+  let dayOccur = 0;
+
   for (const b of blocks) {
     const label = dayLabel(b.newest.timestamp);
     if (label !== day) {
       day = label;
-      rows.push(el("li", "day", label));
+      const dayKey = `${label}#${dayOccur++}`;
+      seenDays.add(dayKey);
+      let dayEl = dayCache.get(dayKey);
+      if (!dayEl) {
+        dayEl = el("li", "day", label);
+        dayCache.set(dayKey, dayEl);
+      } else if (dayEl.textContent !== label) {
+        dayEl.textContent = label;
+      }
+      desired.push(dayEl);
     }
-    rows.push(blockRow(b));
+
+    seenBlocks.add(b.key);
+    const contentSig = blockContentSig(b);
+    const dlvSig = blockDlvSig(b, groupSig);
+    const unread = b.parts.some((m) => !m.read);
+    const starred = b.parts.some((m) => Boolean(m.starred));
+    const focused = Boolean(box.focus && b.parts.some((m) => m.id === box.focus));
+    const groupIds = [...new Set(b.parts.flatMap((m) => m.groups ?? []))].join(" ");
+
+    let entry = blockCache.get(b.key);
+    if (!entry || entry.contentSig !== contentSig) {
+      entry = {block: b, contentSig, dlvSig, groupSig, groupIds, unread, starred, focused, li: null};
+      entry.li = buildBlockRow(entry);
+      blockCache.set(b.key, entry);
+    } else {
+      entry.block = b;
+      if (entry.unread !== unread) {
+        entry.unread = unread;
+        syncUnreadDom(entry.li, unread);
+      }
+      if (entry.focused !== focused) {
+        entry.focused = focused;
+        entry.li.classList.toggle("focus", focused);
+      }
+      if (entry.starred !== starred) {
+        entry.starred = starred;
+        const starBtn = entry.li.querySelector(".act-star");
+        if (starBtn) starBtn.textContent = starred ? "取消收藏" : "收藏";
+      }
+      if (entry.groupIds !== groupIds || (!box.group && entry.groupSig !== groupSig)) {
+        entry.groupIds = groupIds;
+        entry.li.dataset.groups = groupIds;
+        const oldMeta = entry.li.querySelector(".msg-meta");
+        const nextMeta = metaLine(b.parts[0], groupIds);
+        if (unread) nextMeta.prepend(el("span", "sr-only unread-flag", "未读"));
+        oldMeta?.replaceWith(nextMeta);
+      }
+      if (entry.dlvSig !== dlvSig) {
+        entry.dlvSig = dlvSig;
+        entry.li.querySelector(".dlvs")?.replaceWith(deliveries(b));
+      }
+      entry.groupSig = groupSig;
+    }
+    desired.push(entry.li);
   }
-  byId("inbox-list").replaceChildren(...rows);
+
+  for (const key of blockCache.keys()) {
+    if (!seenBlocks.has(key)) blockCache.delete(key);
+  }
+  for (const key of dayCache.keys()) {
+    if (!seenDays.has(key)) dayCache.delete(key);
+  }
+
+  reconcileChildren(byId("inbox-list"), desired);
+}
+
+function syncUnreadDom(li, unread) {
+  li.dataset.unread = String(unread);
+  const meta = li.querySelector(".msg-meta");
+  const flag = meta?.querySelector(".unread-flag");
+  if (unread && meta && !flag) meta.prepend(el("span", "sr-only unread-flag", "未读"));
+  else if (!unread && flag) flag.remove();
 }
 
 function emptyText() {
   if (box.error) return `读不到收件箱：${box.error}`;
-  if (!groups().length) return "还没有监控组。点「新建监控组」，选要盯的会话；之后抓到的消息都在这里。";
-  if (box.view === "unread") return "没有未读消息。点「全部」看已经读过的。";
+  if (!groups().length) return "还没有监控组。点左栏右上角「+」新建监控组，选要盯的会话；之后抓到的消息都在这里。";
+  if (box.view === "unread") return "没有未读消息。点右上角「全部」查看已读消息。";
   if (box.view === "starred") return "还没有收藏的消息。在消息下面点「收藏」，就会出现在这里。";
   return box.group ? "这个组还没有抓到消息。开始监控后，过了过滤的新消息会出现在这里。" : "还没有抓到消息。开始监控后，新消息会出现在这里。";
 }
@@ -333,35 +486,53 @@ function dayLabel(ts) {
   return date === taipei(now).date ? "今天" : date === taipei(now - 86400).date ? "昨天" : date;
 }
 
-function blockRow(b) {
+function buildBlockRow(entry) {
+  const {block: b} = entry;
   const {parts} = b;
-  const li = el("li", "msg");
+  const m0 = parts[0];
+  const isOut = m0.sender?.name === "我";
+  const li = el("li", "msg wx-msg");
   const ids = parts.map((m) => m.id);
   li.dataset.ids = ids.join(" ");
   li.dataset.ts = String(b.newest.timestamp);
-  li.dataset.groups = [...new Set(parts.flatMap((m) => m.groups ?? []))].join(" ");
-  li.dataset.unread = String(parts.some((m) => !m.read));
-  if (box.focus && ids.includes(box.focus)) li.classList.add("focus");
-  const main = el("div", "msg-main");
-  const meta = metaLine(parts[0], li.dataset.groups);
-  if (li.dataset.unread === "true") meta.prepend(el("span", "sr-only unread-flag", "未读"));  // 未读的点读屏念不出来
-  main.append(meta);
-  for (const m of parts) main.append(partNode(m));
-  main.append(actions(b));
-  li.append(main, deliveries(b));
+  li.dataset.groups = entry.groupIds;
+  li.dataset.unread = String(entry.unread);
+  li.dataset.side = isOut ? "out" : "in";
+  if (entry.focused) li.classList.add("focus");
+
+  const senderLabel = isOut ? "我" : (m0.sender?.name || m0.chat?.name || m0.chat?.id || "微");
+  const avatarKind = isOut ? "self" : (m0.chat?.kind === "filehelper" ? "filehelper" : "");
+  const avatar = avatarNode(senderLabel, avatarKind, {small: true});
+
+  const col = el("div", "wx-msg-col msg-main");
+  const meta = metaLine(m0, entry.groupIds);
+  if (entry.unread) meta.prepend(el("span", "sr-only unread-flag", "未读"));
+  col.append(meta);
+
+  const partsWrap = el("div", "wx-parts");
+  for (const m of parts) partsWrap.append(partNode(m));
+  col.append(partsWrap);
+
+  const foot = el("div", "wx-msg-foot");
+  foot.append(actions(entry), deliveries(b));
+  col.append(foot);
+
+  li.append(avatar, col);
   // 点开这一块（包括打开原文、看上下文、点图）都算读过
-  li.addEventListener("click", () => markRead(b, li));
+  li.addEventListener("click", () => markRead(entry));
   return li;
 }
 
-// 时间 · 会话 · 发送者；「全部」里标上属于哪些组
+// 会话 · 发送者 · 时间；「全部」里标上属于哪些组
 function metaLine(m, groupIds) {
   const meta = el("div", "msg-meta");
+  const chatTitle = m.chat?.name || m.chat?.id || "";
+  if (chatTitle) meta.append(el("b", "", chatTitle));
+  const sender = m.sender?.name || "";
+  if (sender && sender !== "我" && sender !== chatTitle) meta.append(el("span", "msg-sender", sender));
   const time = el("time", "", taipei(m.timestamp).time);
   time.dateTime = m.time || "";
-  meta.append(time, el("b", "", m.chat?.name || m.chat?.id || ""));
-  const sender = m.sender?.name || "";
-  if (sender && sender !== m.chat?.name) meta.append(el("span", "msg-sender", sender));
+  meta.append(time);
   if (!box.group && groupIds) {
     const names = groupIds.split(" ").map((id) => groups().find((g) => g.id === id)?.name).filter(Boolean);
     if (names.length) {
@@ -373,32 +544,94 @@ function metaLine(m, groupIds) {
   return meta;
 }
 
-const CARDS = new Set(["link", "music", "card", "miniprogram", "note"]);  // 有标题的卡片：标题、摘要、来源
-const THUMB_ONLY = new Set(["image", "video", "emoji"]);  // 有缩略图就不再写「[图片]」这行字
+const CARDS = new Set(["link", "music", "card", "miniprogram", "note"]);
+const THUMB_ONLY = new Set(["image", "video", "emoji"]);
+const FILE_TEXT_RE = /^\[文件\]\s*(.+?)(?:（(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB))）)?\s*$/s;
+
+function parseFileFallback(text) {
+  const m = FILE_TEXT_RE.exec(text || "");
+  if (!m) return {name: (text || "").replace(/^\[文件\]\s*/, "").trim(), sizeText: ""};
+  return {
+    name: m[1].trim(),
+    sizeText: (m[2] || "").replace(/\s*KB$/i, "K").replace(/\s*MB$/i, "M").replace(/\s*GB$/i, "G"),
+  };
+}
 
 function partNode(m) {
   const part = el("div", "part");
   part.dataset.id = m.id;
-  const text = textNode(m);
-  const media = mediaFor(m, text);
-  if (m.yuanbao) part.append(yuanbaoNode(m));
-  else if (m.type === "channels" || m.type === "channels_live") part.append(...channelsCard(m, media));
-  else if (CARDS.has(m.type) && m[m.type]?.title) part.append(linkCard(m));
-  else part.append(text);
-  if (media && m.type !== "channels") part.append(media);
+
+  if (m.yuanbao) {
+    const bare = el("div", "wx-bubble bare");
+    bare.append(yuanbaoNode(m));
+    part.append(bare);
+  } else if (m.type === "file") {
+    const fb = parseFileFallback(m.text);
+    const name = m.file?.name || fb.name || "微信文件";
+    const sizeText = fmtBytes(m.file?.size) || fb.sizeText;
+    const ext = m.file?.ext || "";
+    const q = new URLSearchParams((m.media?.url || "").split("?")[1] || "");
+    const href = q.get("k") === "file" && q.get("p") ? m.media.url : "";
+    const bare = el("div", "wx-bubble bare");
+    bare.append(fileCardNode({name, sizeText, href, ext}));
+    part.append(bare);
+    if (!href && m.media?.available === false) {
+      const absent = mediaNode("absent", "file");
+      if (absent) part.append(absent);
+    }
+  } else if (m.type === "channels" || m.type === "channels_live") {
+    const cover = mediaFor(m, null);
+    const [card, note] = channelsCard(m, cover);
+    const bare = el("div", "wx-bubble bare");
+    bare.append(card);
+    part.append(bare);
+    if (note) part.append(note);
+  } else if (CARDS.has(m.type) && m[m.type]?.title) {
+    const bare = el("div", "wx-bubble bare");
+    bare.append(linkCard(m));
+    part.append(bare);
+  } else if (m.type === "quote" && m.quote) {
+    const replyText = m.quote.reply || (m.text || "").split("\n  ↳ ")[0] || "";
+    const bubble = el("div", "wx-bubble");
+    bubble.append(richTextNode(replyText, "text:" + m.id));
+    part.append(bubble);
+    const q = m.quote.quoted;
+    if (q?.text || q?.sender) {
+      part.append(el("div", "wx-quote", (q.sender ? `${q.sender}：` : "") + (q.text || "")));
+    }
+  } else if (THUMB_ONLY.has(m.type)) {
+    const fallbackBubble = el("div", "wx-bubble");
+    const text = textNode(m);
+    fallbackBubble.append(text);
+    const media = mediaFor(m, fallbackBubble);
+    if (media) {
+      const bare = el("div", "wx-bubble bare");
+      bare.append(media);
+      part.append(bare, fallbackBubble);
+    } else {
+      part.append(fallbackBubble);
+    }
+  } else {
+    const bubble = el("div", "wx-bubble");
+    const text = textNode(m);
+    bubble.append(text);
+    const media = mediaFor(m, text);
+    if (media) bubble.append(media);
+    part.append(bubble);
+  }
+
   // 正文里的视频号分享链接：下载状态，点进视频号页（要登录的直接去「设置 → 账号」）
   if (m.links?.some((l) => l.kind === "channels")) {
-    const state = el("a", "ch-state", "视频号下载：" + (m.channels_state || "未下载"));
-    state.href = m.channels_state === "要登录" ? "#settings/account" : "#channels";
-    state.dataset.state = m.channels_state || "";
-    part.append(state);
+    const st = el("a", "ch-state", "视频号下载：" + (m.channels_state || "未下载"));
+    st.href = m.channels_state === "要登录" ? "#settings/account" : "#channels";
+    st.dataset.state = m.channels_state || "";
+    part.append(st);
   }
   return part;
 }
 
-// 图片、视频、文件、语音、表情、视频号封面：控制台取文件的地址里带着种类和 token，交给查询历史那套缩略图。
-// 图片、视频、表情有缩略图就不再写「[图片]」这行字，缩略图取不到再把字露出来
-function mediaFor(m, text) {
+// 图片、视频、文件、语音、表情、视频号封面：控制台取文件的地址里带着种类和 token，交给查询历史那套缩略图
+function mediaFor(m, textContainer) {
   const media = m.media;
   if (!media) return null;
   const q = new URLSearchParams((media.url || "").split("?")[1] || "");
@@ -406,22 +639,25 @@ function mediaFor(m, text) {
     const absent = {image: "img", video: "video", file: "file"}[media.kind];
     return media.available === false && absent ? mediaNode("absent", absent) || null : null;
   }
-  const node = mediaNode(q.get("k"), q.get("p"), text) || null;
-  if (node && THUMB_ONLY.has(m.type)) {
-    text.hidden = true;
-    node.querySelector?.("img")?.addEventListener("error", () => { text.hidden = false; });
+  const node = mediaNode(q.get("k"), q.get("p"), textContainer) || null;
+  if (node && textContainer && THUMB_ONLY.has(m.type)) {
+    textContainer.hidden = true;
+    node.querySelector?.("img")?.addEventListener("error", () => { textContainer.hidden = false; });
   }
   return node;
 }
 
-function textNode(m) {
-  const text = m.text || "";
+function richTextNode(text, foldKey) {
   const body = el("p", "body");
   body.append(...linkify(text, ""));
   if (!isLong(text)) return body;
   const wrap = el("div", "fold");
-  wrap.append(body, foldToggle(wrap, "text:" + m.id, "fold-toggle", ["展开全文", "收起"]));
+  wrap.append(body, foldToggle(wrap, foldKey, "fold-toggle", ["展开全文", "收起"]));
   return wrap;
+}
+
+function textNode(m) {
+  return richTextNode(m.text || "", "text:" + m.id);
 }
 
 function linkCard(m) {
@@ -430,8 +666,10 @@ function linkCard(m) {
   const card = el(url ? "a" : "div", "card");
   if (url) Object.assign(card, {href: url, target: "_blank", rel: "noopener noreferrer"});
   card.append(el("span", "card-title", d.title));
-  if (d.description) card.append(el("span", "card-desc", d.description));
-  const source = d.source || d.app_name;
+  const mid = el("div", "card-mid");
+  mid.append(el("span", "card-desc", d.description || url || "点击查看详情"), linkGlyphSvg());
+  card.append(mid);
+  const source = d.source || d.app_name || (m.type === "miniprogram" ? "微信小程序" : m.type === "note" ? "笔记" : "网页链接");
   if (source) card.append(el("span", "card-source", source));
   return card;
 }
@@ -442,16 +680,18 @@ const duration = (sec) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2
 function channelsCard(m, cover) {
   const c = m[m.type] || {};
   const card = el("div", "card channels-card");
-  if (cover) card.append(cover);
+  const grid = el("div", "card-body-grid");
+  if (cover) grid.append(cover);
   const text = el("div", "card-text");
   text.append(el("span", "card-title", c.author || "视频号"));
   if (c.description) text.append(el("span", "card-desc", c.description));
+  grid.append(text);
+  card.append(grid);
   const bits = [m.type === "channels_live" ? "视频号直播" : "视频号"];
   if (c.duration) bits.push(duration(c.duration));
   else if (c.image_count) bits.push(`${c.image_count} 张图`);
-  text.append(el("span", "card-source", bits.join(" · ")));
-  card.append(text);
-  if (m.links?.some((l) => l.kind === "channels")) return [card];
+  card.append(el("span", "card-source", bits.join(" · ")));
+  if (m.links?.some((l) => l.kind === "channels")) return [card, null];
   return [card, el("p", "ch-note", "卡片没有分享链接，下载不了")];
 }
 
@@ -475,8 +715,6 @@ function yuanbaoNode(m) {
 }
 
 /* ---------- 投递结果 ---------- */
-// 每个目的地一行，状态跟着发件流：排队中 → 已发 / 已被取走（拉取口）/ 失败：原因（搁置了，到「设置 → 目的地」里重试）。
-// 老行没有 state，按 ok 补成已发 / 失败。块里几条状态不一样：有失败算失败，有在排队算排队中
 const DELIVERY = {failed: "失败", queued: "排队中", sent: "已发", taken: "已被取走"};
 const RANK = Object.keys(DELIVERY);
 function deliveries(b) {
@@ -496,18 +734,18 @@ function deliveries(b) {
     side.append(line);
   }
   if (!byDest.size) {
-    // 这条所在的组（组里只看当前组）一个目的地都没有
     const ids = box.group ? [box.group] : [...new Set(b.parts.flatMap((m) => m.groups ?? []))];
     const mine = groups().filter((g) => ids.includes(g.id));
-    if (mine.length && mine.every((g) => !g.destinations.length)) side.append(el("span", "dlv", "没有目的地"));
+    if (mine.length && mine.every((g) => !g.destinations.length)) side.append(el("span", "dlv", "仅收件箱"));
   }
   return side;
 }
 
 /* ---------- 操作 ---------- */
-function actions(b) {
+function actions(entry) {
+  const b0 = entry.block;
   const bar = el("div", "msg-actions");
-  const url = [...b.parts.flatMap((m) => (m.links ?? []).map((l) => l.url)), ...b.parts.map((m) => m[m.type]?.url)].map(webUrl).find(Boolean);
+  const url = [...b0.parts.flatMap((m) => (m.links ?? []).map((l) => l.url)), ...b0.parts.map((m) => m[m.type]?.url)].map(webUrl).find(Boolean);
   if (url) {
     const open = el("a", "btn link act-open", "打开原文");
     Object.assign(open, {href: url, target: "_blank", rel: "noopener noreferrer"});
@@ -520,22 +758,22 @@ function actions(b) {
     bar.append(button);
     return button;
   };
-  // 看上下文：查询历史打开这个会话、以这一块最新那条为止的那页，高亮它
   action("看上下文", "act-context", () => {
+    const b = entry.block;
     location.hash = `#history?chat=${encodeURIComponent(b.newest.chat?.name || b.newest.chat?.id || "")}&at=${b.newest.timestamp}`;
   });
-  const star = action(b.parts.some((m) => m.starred) ? "取消收藏" : "收藏", "act-star", () => setStar(b, star));
-  action("发到…", "act-send", () => openSend(b));
+  const star = action(entry.starred ? "取消收藏" : "收藏", "act-star", () => setStar(entry, star));
+  action("发到…", "act-send", () => openSend(entry.block));
   return bar;
 }
 
-async function markRead(b, li) {
+async function markRead(entry) {
+  const b = entry.block;
   const ids = b.parts.filter((m) => !m.read).map((m) => m.id);
   if (!ids.length) return;
   for (const m of b.parts) m.read = true;
-  li.dataset.unread = "false";
-  li.querySelector(".unread-flag")?.remove();
-  changed("inbox-list", listKey());  // 只改了这一行，不整个重画
+  entry.unread = false;
+  syncUnreadDom(entry.li, false);
   try {
     const r = await mutate(() => api("inbox-read", {ids}));
     box.unread = r.unread ?? box.unread;
@@ -546,15 +784,16 @@ async function markRead(b, li) {
   }
 }
 
-async function setStar(b, button) {
+async function setStar(entry, button) {
+  const b = entry.block;
   const on = !b.parts.some((m) => m.starred);
   try {
     await mutate(async () => {
       for (const m of b.parts) await api("inbox-star", {id: m.id, on});
     });
     for (const m of b.parts) m.starred = on;
+    entry.starred = on;
     button.textContent = on ? "取消收藏" : "收藏";
-    changed("inbox-list", listKey());
     toast(on ? "已收藏，「收藏」里能找到。收件箱不会自动清掉它（存下的 JSON 照样按日期清）。" : "已取消收藏。");
   } catch (error) {
     toast(error.message, "error");
@@ -565,15 +804,14 @@ async function setStar(b, button) {
 function focusPending() {
   const id = box.focus;
   if (!id) return;
-  const li = [...byId("inbox-list").children].find((x) => x.dataset.ids?.split(" ").includes(id));
-  if (!li) {
+  const entry = [...blockCache.values()].find((e) => e.block.parts.some((m) => m.id === id));
+  if (!entry) {
     box.focus = "";
     toast(box.hasMore ? "这条消息比已加载的更早：往下点「加载更早」找。" : "这条消息不在收件箱里了（可能已经清理掉）。");
     return;
   }
-  centerIn(byId("inbox-scroll"), li);
-  const b = toBlocks(box.items).find((x) => x.parts.some((m) => m.id === id));
-  markRead(b, li);
+  centerIn(byId("inbox-scroll"), entry.li);
+  markRead(entry);
 }
 
 /* ---------- 发到…（对话框） ---------- */
@@ -630,6 +868,18 @@ export function init() {
   for (const radio of document.querySelectorAll("input[name=inbox-view]")) {
     radio.addEventListener("change", () => select(box.group, radio.value));
   }
+  byId("folder-search").addEventListener("input", (event) => {
+    const val = event.target.value.trim().toLowerCase();
+    if (folderRaf) cancelAnimationFrame(folderRaf);
+    folderRaf = requestAnimationFrame(() => {
+      folderRaf = 0;
+      folderTerm = val;
+      renderFolders();
+    });
+  });
+  byId("folder-add").addEventListener("click", () => {
+    if (location.hash !== "#inbox/new/settings" && leaveOk()) location.hash = "#inbox/new/settings";
+  });
   byId("inbox-more").addEventListener("click", () => load(true));
   byId("inbox-read-all").addEventListener("click", readAll);
   byId("inbox-run").addEventListener("click", toggleRun);

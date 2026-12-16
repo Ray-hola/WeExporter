@@ -20,9 +20,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from datetime import timedelta
+import json
 import math
+import os
 from pathlib import Path
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
 
@@ -62,6 +66,16 @@ class Backfill:
         self._lock = threading.Lock()  # 任务换状态（开始、确认、取消、做完）排队：取消和做完同时来，先到的算
         self._threads = {}  # 任务号 → 正在做它的线程
         self._stops = {}  # 任务号 → 取消信号
+        self._spool_root = Path(tempfile.gettempdir()) / f"weexporter-spool-{os.getuid()}"
+
+    def _spool_path(self, job_id: int) -> Path:
+        self._spool_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.lstat(self._spool_root)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise OSError("临时暂存目录不可用")
+        if (st.st_mode & 0o777) != 0o700:
+            os.chmod(self._spool_root, 0o700)
+        return self._spool_root / f"bf-{id(self)}-{job_id}.jsonl"
 
     # —— 对外 ——
 
@@ -116,6 +130,10 @@ class Backfill:
         已经结束的原样给回。正在做的线程在下一窗前停。"""
         self._must(job_id)
         self._move(job_id, "cancelled")
+        try:
+            self._spool_path(job_id).unlink(missing_ok=True)
+        except OSError:
+            pass
         return self._view(self._load(job_id))
 
     def get_for_group(self, gid: str) -> dict | None:
@@ -179,52 +197,94 @@ class Backfill:
         gid = job["group_id"]
         if job["cursor_to"] is not None:  # 开始时组没在跑：游标挪到开始那一秒，之后监控从那接着（重启后再挪一次也不碍事）
             self.monitor.move_marks(gid, [c["id"] for c in job["chats"]], job["cursor_to"])
-        for chat in job["chats"]:
-            if chat["error"] or chat["done_until"] >= chat["end_ts"]:
-                continue
-            last, began = None, time.monotonic()
+        base_start = int(job["start_ts"] or 0)
+        can_spool = all(c["done_until"] == base_start for c in job["chats"] if not c["error"])
+        spool_file = None
+        spool_fp = None
+        if can_spool:
             try:
-                for page in self._pages(chat, chat["done_until"]):
-                    if stop.is_set():
-                        return
-                    group = self._group(gid)
-                    if group is None:  # 组在回填中被删了
-                        return self._move(job["id"], "cancelled")
-                    _check(group, chat, page)
-                    last, n = self._window(group, page, last)
-                    # 这一窗是台北的一整天：做到那天的末尾（最后一天到终点）
-                    chat["done_until"] = min(taipei_midnight(taipei_day(page[-1]["timestamp"])) + 86400, chat["end_ts"])
-                    job["queued"] += n
-                    self._progress(job)
-                    self._run_log(chat, len(page), began, "")
-                    began = time.monotonic()
-                chat["done_until"] = chat["end_ts"]
-            except Exception as e:  # 一个会话读不出来、写不进去，标这个会话失败，别的照做
-                chat["error"] = _reason(e)
-                self._run_log(chat, 0, began, chat["error"])
-                self._log("error", "%s · %s：提取历史失败：%s" % ((self._group(gid) or {}).get("name", gid), chat["name"], chat["error"]))
-            self._progress(job)
-        group = self._group(gid)
-        if group is None:
-            return self._move(job["id"], "cancelled")
-        job["zip"], job["zip_error"] = self._zip(job, group, stop)
-        if stop.is_set():
-            return
-        if self._move(job["id"], "done", chats=_meta(job), queued=job["queued"], zip=job["zip"]):
-            failed = [c["name"] for c in job["chats"] if c["error"]]
-            self._log("captured", "%s · 提取历史完成：%d 条放进了发件流" % (group["name"], job["queued"])
-                      + ("；%d 个会话没读到（%s）" % (len(failed), "、".join(failed)) if failed else ""))
-            if failed:
-                self._alert("%s · 提取历史：%d 个会话没读到（%s）" % (group["name"], len(failed), "、".join(failed)), job)
+                spool_file = self._spool_path(job["id"])
+                fd = os.open(spool_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                spool_fp = os.fdopen(fd, "w", encoding="utf-8")
+            except OSError:
+                spool_file, spool_fp = None, None
+        try:
+            for chat in job["chats"]:
+                if chat["error"] or chat["done_until"] >= chat["end_ts"]:
+                    continue
+                last, began = None, time.monotonic()
+                try:
+                    for page in self._pages(chat, chat["done_until"]):
+                        if stop.is_set():
+                            return
+                        group = self._group(gid)
+                        if group is None:  # 组在回填中被删了
+                            return self._move(job["id"], "cancelled")
+                        _check(group, chat, page)
+                        last, n, kept = self._window(group, page, last)
+                        if spool_fp is not None and kept:
+                            try:
+                                spool_fp.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept))
+                            except (OSError, TypeError, ValueError):
+                                try:
+                                    spool_fp.close()
+                                except OSError:
+                                    pass
+                                spool_fp = None
+                                if spool_file is not None:
+                                    spool_file.unlink(missing_ok=True)
+                                    spool_file = None
+                        # 这一窗是台北的一整天：做到那天的末尾（最后一天到终点）
+                        chat["done_until"] = min(taipei_midnight(taipei_day(page[-1]["timestamp"])) + 86400, chat["end_ts"])
+                        job["queued"] += n
+                        self._progress(job)
+                        self._run_log(chat, len(page), began, "")
+                        began = time.monotonic()
+                    chat["done_until"] = chat["end_ts"]
+                except Exception as e:  # 一个会话读不出来、写不进去，标这个会话失败，别的照做
+                    chat["error"] = _reason(e)
+                    self._run_log(chat, 0, began, chat["error"])
+                    self._log("error", "%s · %s：提取历史失败：%s" % ((self._group(gid) or {}).get("name", gid), chat["name"], chat["error"]))
+                self._progress(job)
+            if spool_fp is not None:
+                try:
+                    spool_fp.flush()
+                    spool_fp.close()
+                except OSError:
+                    if spool_file is not None:
+                        spool_file.unlink(missing_ok=True)
+                        spool_file = None
+                spool_fp = None
+            group = self._group(gid)
+            if group is None:
+                return self._move(job["id"], "cancelled")
+            job["zip"], job["zip_error"] = self._zip(job, group, stop, spool_file)
+            if stop.is_set():
+                return
+            if self._move(job["id"], "done", chats=_meta(job), queued=job["queued"], zip=job["zip"]):
+                failed = [c["name"] for c in job["chats"] if c["error"]]
+                self._log("captured", "%s · 提取历史完成：%d 条放进了发件流" % (group["name"], job["queued"])
+                          + ("；%d 个会话没读到（%s）" % (len(failed), "、".join(failed)) if failed else ""))
+                if failed:
+                    self._alert("%s · 提取历史：%d 个会话没读到（%s）" % (group["name"], len(failed), "、".join(failed)), job)
+        finally:
+            if spool_fp is not None:
+                try:
+                    spool_fp.close()
+                except OSError:
+                    pass
+            if spool_file is not None:
+                try:
+                    spool_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _window(self, group: dict, page: list, last):
         """一窗：过滤 → 存 JSON（这个组收件箱里还没有的）→ 收件箱（直接已读，不发事件）→ 每个目的地的发件流，收件箱记排队中。
-        返回 (分组状态, 新放进发件流的条数：至少有一个目的地之前没入过队的)。先存再进收件箱：存的时候控制台退出，重启后这一窗重来，
-        还没进收件箱的照样再存，不丢。存 JSON 写不进去停这个会话（ChatStopped）：这一窗不进收件箱、不入队，修好后再提取一次就补上
-        （进了收件箱就当存过了，再提取也不会补）。别的写不进去往外抛。"""
+        返回 (分组状态, 新放进发件流的条数：至少有一个目的地之前没入过队的, 过了过滤的记录列表)。"""
         last, kept = _keep(group, page, last)
         if not kept:
-            return last, 0
+            return last, 0, []
         wechat_records.add_yuanbao(kept)
         if group.get("archive") and self.archive_for:
             have = self.inbox.members(group["id"], [r["id"] for r in kept])
@@ -244,22 +304,41 @@ class Backfill:
             if ids:  # 只记这次新入队的：之前入过队的可能已经发走、记了结果
                 self.inbox.record_delivery(ids, group["id"], [{"id": dest["id"], "name": dest.get("name", ""), "ok": False, "detail": "已排进发件流",
                                                                "time": datetime.fromtimestamp(now, TAIPEI).strftime(TIME_FMT), "state": "queued"}])
-        return last, len({r["id"] for rs in todo.values() for r in rs})
+        return last, len({r["id"] for rs in todo.values() for r in rs}), kept
 
-    def _zip(self, job: dict, group: dict, stop: threading.Event) -> tuple:
-        """全部推完再读一遍同样的区间（出错的会话不算），打成 <组名>-历史-<起>_<止> 的 zip（台北的日子）。
-        返回 (路径, 出错原因)；一条都没有、或中途取消了都是 ("", "")。"""
+    def _zip(self, job: dict, group: dict, stop: threading.Event, spool_file: Path | None = None) -> tuple:
+        """优先从 _run 阶段落好的 0600 暂存 JSONL 直接流式读取（免去第 3 遍全量扫描微信历史）；
+        进程中途重启恢复没有暂存文件时回退 _pages 重读。出错的会话不算，打成 <组名>-历史-<起>_<止> 的 zip。"""
         records = []
+        ok_chats = {c["id"] for c in job["chats"] if not c["error"]}
         try:
-            for chat in job["chats"]:
-                if chat["error"]:
-                    continue
-                last = None
-                for page in self._pages(chat, job["start_ts"] or 0):
-                    if stop.is_set():
-                        return "", ""
-                    last, kept = _keep(group, page, last)
-                    records += kept
+            used_spool = False
+            if spool_file is not None and spool_file.is_file():
+                try:
+                    with open(spool_file, encoding="utf-8") as f:
+                        for line in f:
+                            if stop.is_set():
+                                return "", ""
+                            line = line.strip()
+                            if not line:
+                                continue
+                            rec = json.loads(line)
+                            if (rec.get("chat") or {}).get("id") in ok_chats:
+                                records.append(rec)
+                    used_spool = True
+                except (OSError, ValueError):
+                    records.clear()
+                    used_spool = False
+            if not used_spool:
+                for chat in job["chats"]:
+                    if chat["error"]:
+                        continue
+                    last = None
+                    for page in self._pages(chat, job["start_ts"] or 0):
+                        if stop.is_set():
+                            return "", ""
+                        last, kept = _keep(group, page, last)
+                        records += kept
             if not records:
                 return "", ""
             records.sort(key=lambda r: (r["timestamp"], r["id"]))

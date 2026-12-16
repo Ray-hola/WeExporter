@@ -1,17 +1,20 @@
 #!/bin/bash
-# 提取微信数据库密钥：运行上游的 sudo wechat-cli init，再把 ~/.wechat-cli 交还给当前用户。
-# 额外参数原样传给 wechat-cli init，例如 ./init.sh --force
+# 提取微信数据库密钥（支持微信 4.1.8+/4.2.x）：经 wechat_keys.py extract 读取内存中的异或掩码密钥并交还 ~/.wechat-cli。
 set -euo pipefail
-cd "$(dirname "$0")"
-[ -x .venv/bin/wechat-cli ] || { echo "先运行 ./install.sh"; exit 1; }
-pgrep -x WeChat >/dev/null || { echo "请先打开并登录微信"; exit 1; }
+ROOT="$(CDPATH= cd "$(dirname "$0")" && pwd -P)"
+cd "$ROOT"
+PY="$ROOT/.venv/bin/python"
+[ -x "$PY" ] || { echo "先运行 ./install.sh"; exit 1; }
+pgrep -x WeChat >/dev/null || { echo "请先打开并登录微信（如尚未重签微信，建议运行 ./start.sh 按设置向导完成重签与提取）"; exit 1; }
 
-sudo .venv/bin/wechat-cli init "$@"
+DB_DIR="$("$PY" -c 'import sys, wechat_wxapp as wx; a = wx.current_account(); print(a / "db_storage" if a else ""); sys.exit(0 if a else 1)')" \
+  || { echo "找不到微信数据目录：请确认终端已有「完全磁盘访问权限」，且微信已登录"; exit 1; }
 
-STATE="$HOME/.wechat-cli"
-[ -f "$STATE/all_keys.json" ] || { echo "没有在 $STATE 里找到密钥文件，请看上面 wechat-cli init 的输出"; exit 1; }
-# sudo 生成的文件属于 root；改回当前用户，密钥只允许自己读
-sudo chown -R "$(id -un)" "$STATE"
-chmod 700 "$STATE"
-chmod 600 "$STATE"/*.json
-.venv/bin/wechat-cli sessions --limit 1 --format text >/dev/null && echo "初始化完成，wechat-cli 已能读取微信数据。下一步运行 ./start.sh"
+if ! "$PY" -c 'import sys, wechat_wxapp as wx; sys.exit(0 if wx.signature().get("task_allow") else 1)'; then
+  echo "提示：当前微信尚未重签（缺少 get-task-allow），直接扫描内存可能被系统拦截；建议运行 ./start.sh 按设置向导完成重签。"
+fi
+
+sudo "$PY" -IB "$ROOT/wechat_keys.py" extract "$ROOT/vendor/weflow-dbkey" "$DB_DIR" "$(id -un)"
+
+"$PY" "$ROOT/wechat_cli_plus.py" sessions --limit 1 --format text >/dev/null \
+  && echo "初始化完成，已能读取微信数据。下一步运行 ./start.sh"

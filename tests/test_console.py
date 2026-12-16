@@ -2,17 +2,18 @@
 
 用法：python3 tests/test_console.py（用同目录的 stub-wechat-cli 假装微信数据）
 """
-import hashlib, hmac, json, os, socket, sqlite3, sys, tempfile, threading, time
+import hashlib, hmac, json, os, socket, sqlite3, sys, threading, time
 from pathlib import Path
+from checks import tmpdir  # 临时目录都建在本次运行的总目录下，进程退出时整个删掉（$TMPDIR 也指过去了）
 
 HERE = Path(__file__).resolve().parent
 PROJ, STUB = str(HERE.parent), str(HERE / "stub-wechat-cli")
-STATE = str(Path(tempfile.mkdtemp()) / "stub-state.json")
+STATE = str(tmpdir() / "stub-state.json")
 sys.path.insert(0, PROJ)
 os.environ["WECHAT_CLI_BIN"] = STUB
 os.environ["STUB_STATE"] = STATE
 # 家目录、配置目录指到临时目录：来源 id 读 ~/.wechat-cli/config.json，别碰真实数据（要在导入模块之前设）
-FAKE_HOME = Path(tempfile.mkdtemp())
+FAKE_HOME = tmpdir()
 os.environ.update({"HOME": str(FAKE_HOME), "XDG_CONFIG_HOME": str(FAKE_HOME / ".config")})
 os.environ.pop("WEEXPORTER_APP", None)  # 发行版靠它认出自己（pipeline.bundled、设置向导的 translocated）：从 app 里跑测试也按开发版算
 
@@ -22,7 +23,7 @@ import wechat_monitor as monitor
 import wechat_sources
 import weexporter_web as web
 import wechat_records as wr
-wr.ARCHIVE_DIR, wr.EXPORT_DIR = Path(tempfile.mkdtemp()) / "微信消息", Path(tempfile.mkdtemp())  # 不碰真的「下载」
+wr.ARCHIVE_DIR, wr.EXPORT_DIR = tmpdir() / "微信消息", tmpdir()  # 不碰真的「下载」
 
 fails = 0
 def check(label, ok, got=None):
@@ -45,10 +46,6 @@ def set_state(obj):
     argv = Path(STATE + ".argv")
     if argv.exists():
         argv.unlink()
-
-def tmpdir():
-    d = tempfile.mkdtemp(dir="/tmp" if False else None)
-    return Path(d)
 
 # ---------- pipeline ----------
 p = pipeline.parse_line("[2026-12-01 09:03] 张三: 看看 https://x.com")
@@ -1248,16 +1245,24 @@ cfg.with_name("settings.json").write_text(json.dumps({"archive_dir": str(ARCHIVE
 server, app = web.make_server(cfg, 0)
 Handler = server.RequestHandlerClass
 PORT = server.server_port
-check("启动：发件流在 config 同级（600），发送线程起来了，拉取口默认关着", app.outbox.path == cfg.with_name("outbox.db")
+check("启动：发件流在 config 同级（600），发送线程与自更新线程起来了，拉取口默认关着", app.outbox.path == cfg.with_name("outbox.db")
       and oct(app.outbox.path.stat().st_mode & 0o777) == "0o600" and app.outbox_error == ""
-      and app.sender._thread is not None and app.sender._thread.is_alive() and app.feed is None, app.outbox_error)
+      and app.sender._thread is not None and app.sender._thread.is_alive()
+      and app.updater._loop_thread is not None and app.updater._loop_thread.is_alive() and app.feed is None, app.outbox_error)
 check("启动：监控、回填用同一个来源和同一个发件流", app.monitor.source is app.source is app.backfill.source and app.monitor.outbox is app.outbox is app.backfill.outbox
       and app.sender.outbox is app.outbox, None)
 app.sender.stop()  # 下面要发的都手动 send_now / step，不让后台线程插进来
+app.updater.stop()  # 自更新定时检查也先停下，保持各阶段缓存状态确定
+
+def _serve_once(handler_cls, sock, srv):
+    try:
+        handler_cls(sock, ("test", 0), srv)
+    finally:
+        sock.close()
 
 def http(method, path, body=None, csrf=None, origin=True, host=True):
     a, b = socket.socketpair()
-    t = threading.Thread(target=Handler, args=(b, ("test", 0), server)); t.start()
+    t = threading.Thread(target=_serve_once, args=(Handler, b, server)); t.start()
     data = json.dumps(body).encode() if body is not None else b""
     head = "%s %s HTTP/1.1\r\n" % (method, path)
     head += "Host: %s\r\n" % ("127.0.0.1:%d" % PORT if host else "evil.example")
@@ -1268,11 +1273,11 @@ def http(method, path, body=None, csrf=None, origin=True, host=True):
     if csrf:
         head += "X-Console-Token: %s\r\n" % csrf
     a.sendall(head.encode() + b"\r\n" + data)
-    t.join(); b.close()
     raw = b""
     while chunk := a.recv(65536):
         raw += chunk
     a.close()
+    t.join()
     status = int(raw.split(b" ", 2)[1])
     return status, json.loads(raw.split(b"\r\n\r\n", 1)[1])
 
@@ -1284,16 +1289,25 @@ set_state({"sessions": [{"chat": "群A", "username": "a@chatroom", "is_group": T
 s, d = http("GET", "/api/state")
 TOKEN = d["csrf"]
 check("state 返回 setup+monitor+csrf", s == 200 and "setup" in d and "monitor" in d and TOKEN, d)
+IDLE_APP = {
+    "version": "1.0.0", "latest": None, "url": None,
+    "bundled": False, "can_update": False, "updated_from": None,
+    "update": {"state": "idle", "checked_at": None, "size": None, "notes": "", "progress": None, "error": "", "error_action": ""},
+}
 check("首轮现查前 /api/state：setup.done 是 None（未知）、app 只看缓存不联网",
       d["setup"].get("done") is None and d["setup"].get("attention") is False
-      and d.get("app") == {"version": "1.0.0", "latest": None, "url": None}, (d.get("setup"), d.get("app")))
+      and d.get("app") == IDLE_APP, (d.get("setup"), d.get("app")))
 s, d = http("GET", "/api/state", host=False)
 check("错误 Host 403", s == 403, (s, d))
 
 # ---------- 设置向导：/api/setup*、/api/state 里的 setup 和 app ----------
 SETUP_KEYS = {"key", "title", "state", "summary", "cause", "next", "action", "action_label", "blocked_by", "run_id"}
 SETUP_RUN_KEYS = {"run_id", "step", "action", "state", "started", "ended", "code", "progress", "cause", "next", "tail"}
-NEWER = {"version": "1.0.0", "latest": "1.1.0", "url": "https://github.com/Ray-hola/WeExporter/releases/tag/v1.1.0"}
+NEWER = {
+    "version": "1.0.0", "latest": "1.1.0", "url": "https://github.com/Ray-hola/WeExporter/releases/tag/v1.1.0",
+    "bundled": False, "can_update": False, "updated_from": None,
+    "update": {"state": "available", "checked_at": None, "size": None, "notes": "", "progress": None, "error": "", "error_action": ""},
+}
 
 
 def setup_wait(timeout=5):
@@ -1330,21 +1344,22 @@ real_update = app.setup.app_update
 app.setup.app_update = lambda cached_only=False: None  # 没有新版本
 s, d = http("GET", "/api/state")
 app.setup.app_update = real_update
-check("/api/state：没有新版本时 app 是 {version, latest: null, url: null}", s == 200 and d.get("app") == {"version": "1.0.0", "latest": None, "url": None}, d.get("app"))
+check("/api/state：没有新版本时 app 是 {version, latest: null, url: null, ...}", s == 200 and d.get("app") == IDLE_APP, d.get("app"))
 def update_unwritable(cached_only=False):
     raise OSError("状态文件写不进去")
 app.setup.app_update = update_unwritable  # 查到了新版本但存不进状态文件
 s, d = http("GET", "/api/state")
 s2, d2 = http("GET", "/api/setup")
 app.setup.app_update = real_update
-check("app 新版本存不进状态文件（OSError）：/api/state、/api/setup 照常返回，只是没有 latest", s == 200 and d.get("app") == {"version": "1.0.0", "latest": None, "url": None}
+check("app 新版本存不进状态文件（OSError）：/api/state、/api/setup 照常返回，只是没有 latest", s == 200 and d.get("app") == IDLE_APP
       and s2 == 200 and d2["app"]["latest"] is None and len(d2["steps"]) == 7, (s, d.get("app"), s2))
 os.environ["WEEXPORTER_APP"] = "/private/var/folders/x/AppTranslocation/y/d/WeExporter.app"  # 从「下载」里直接打开的 app（被 macOS 挪到随机位置）
 s, d = http("GET", "/api/state")
 s2, d2 = http("GET", "/api/setup")
 os.environ.pop("WEEXPORTER_APP")
-check("app 被 macOS 挪了位置（AppTranslocation）：state.setup 和 /api/setup 都说 translocated", s == 200 and d["setup"]["translocated"] is True
-      and s2 == 200 and d2["translocated"] is True, (d.get("setup"), d2.get("translocated")))
+check("app 被 macOS 挪了位置（AppTranslocation）：state.setup 和 /api/setup 都说 translocated，且 can_update 为 False",
+      s == 200 and d["setup"]["translocated"] is True and d["app"]["bundled"] is True and d["app"]["can_update"] is False
+      and s2 == 200 and d2["translocated"] is True, (d.get("setup"), d.get("app"), d2.get("translocated")))
 
 # 不带令牌、操作不对、参数不对
 s, d = http("POST", "/api/setup-run", {"step": "read", "action": "check"})
@@ -1893,15 +1908,15 @@ check("settings-save 开拉取口：回完整设置带 feed；state.feed 在运�
 check("settings-save 回应的 feed_state 是保存后拉取口实际的状态（在运行），页面按它说", d.get("feed_state") == st["feed"], (d.get("feed_state"), st.get("feed")))
 def feed_call(method, path, token, body=None):
     a, b = socket.socketpair()
-    t = threading.Thread(target=app.feed.httpd.RequestHandlerClass, args=(b, ("test", 0), app.feed.httpd)); t.start()
+    t = threading.Thread(target=_serve_once, args=(app.feed.httpd.RequestHandlerClass, b, app.feed.httpd)); t.start()
     data = json.dumps(body).encode() if body is not None else b""
     a.sendall(("%s %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
                % (method, path, token, len(data))).encode() + data)
-    t.join(); b.close()
     raw = b""
     while chunk := a.recv(65536):
         raw += chunk
     a.close()
+    t.join()
     return int(raw.split(b" ", 2)[1]), json.loads(raw.split(b"\r\n\r\n", 1)[1])
 s, d = feed_call("GET", "/v1/feed/next?after=0", PULL_TOKEN)
 check("拉取口：拉取令牌取得到这个目的地的批次（手动发的那条）", s == 200 and [r["id"] for b in d["batches"] for r in b["records"]] == ["a@chatroom:7"]
@@ -2270,7 +2285,9 @@ check("启动时拉取口起不来（端口被占）：控制台照常起来、�
       and late_up and app7.feed_state()["running"] is True and app7.feed_state()["error"] == "", (first, app7.feed_state()))
 app7.monitor.request_stop(remember=False)
 app7.close()
-check("……控制台退出时（close）重试线程停下、拉取口放开端口", not app7.feed_thread.is_alive() and app7.feed is None, (app7.feed_thread.is_alive(), app7.feed))
+check("……控制台退出时（close）重试线程和自更新线程停下、拉取口放开端口",
+      not app7.feed_thread.is_alive() and app7.updater._loop_thread is None and app7.feed is None,
+      (app7.feed_thread.is_alive(), app7.updater._loop_thread, app7.feed))
 # 发件流打不开（outbox.db 坏了）：控制台照常起来，活动里说原因；发送线程、拉取口不起；提取历史、发件流操作、手动发送回 400 说原因；
 # 监控照「发件流写不进去」处理（进收件箱、存 JSON 照做，有目的地的组游标不动，下一轮重来）
 bad_dir = tmpdir()
@@ -2302,8 +2319,11 @@ try:
 finally:
     Handler, server, PORT = saved_http
     srv6.server_close()
-check("……/api/outbox、/api/backfill 回 500 说原因；/api/state 带 outbox_error", s_o == 500 and "发件流" in d_o["error"] and s_b == 500 and "发件流" in d_b["error"]
-      and s_st == 200 and d_st.get("outbox_error") == app6.outbox_error, (s_o, d_o, s_b, d_b, d_st.get("outbox_error")))
+check("……/api/outbox、/api/backfill 回 500 说原因；/api/state 带 outbox_error 且 outbox_ver 为 0",
+      s_o == 500 and "发件流" in d_o["error"] and s_b == 500 and "发件流" in d_b["error"]
+      and s_st == 200 and d_st.get("outbox_error") == app6.outbox_error and d_st.get("outbox_ver") == 0,
+      (s_o, d_o, s_b, d_b, d_st.get("outbox_error"), d_st.get("outbox_ver")))
+app6.close()
 check("……开拉取口：设置照存，拉取口不起，feed.error 说发件流打不开", d_f["feed"]["on"] is True and d_f["feed"]["running"] is False
       and "发件流" in d_f["feed"]["error"] and app6.feed is None, d_f.get("feed"))
 check("……建组、删组、删目的地照常", s_g == 200 and s_gd == 200 and s_dd == 200, (s_g, s_gd, s_dd))
@@ -2367,24 +2387,20 @@ del web.ASSETS["/js/nope.js"]
 check("登记了但文件不在的静态资源：404 JSON，不是异常", s == 404 and d == {"error": "页面不存在。"}, (s, d))
 check("inbox.js、group-editor.js 登记了（text/javascript）", web.ASSETS.get("/js/inbox.js") == ("js/inbox.js", "text/javascript")
       and web.ASSETS.get("/js/group-editor.js") == ("js/group-editor.js", "text/javascript"), None)
-for asset in ("/", "/app.js", "/style.css", "/icon.svg", "/js/core.js", "/js/sessions.js", "/js/history.js", "/js/channels.js", "/js/destinations.js", "/js/inbox.js", "/js/group-editor.js", "/js/settings.js", "/js/backfill.js", "/js/setup.js"):
-    a, b = socket.socketpair()
-    t = threading.Thread(target=Handler, args=(b, ("test", 0), server)); t.start()
-    a.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" % (asset, PORT)).encode())
-    t.join(); b.close()
-    head = a.recv(64); a.close()
-    check("静态资源 %s 200" % asset, head.startswith(b"HTTP/1.0 200") or head.startswith(b"HTTP/1.1 200"), head)
 def raw_get(path, extra=""):
     a, b = socket.socketpair()
-    t = threading.Thread(target=Handler, args=(b, ("test", 0), server)); t.start()
+    t = threading.Thread(target=_serve_once, args=(Handler, b, server)); t.start()
     a.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n%s\r\n" % (path, PORT, extra)).encode())
-    t.join(); b.close()
     raw = b""
     while chunk := a.recv(65536):
         raw += chunk
     a.close()
+    t.join()
     head, body = raw.split(b"\r\n\r\n", 1)
     return int(head.split(b" ", 2)[1]), head.decode("latin-1"), body
+for asset in ("/", "/app.js", "/style.css", "/icon.svg", "/js/core.js", "/js/sessions.js", "/js/history.js", "/js/channels.js", "/js/destinations.js", "/js/inbox.js", "/js/group-editor.js", "/js/settings.js", "/js/backfill.js", "/js/setup.js"):
+    st_a, head_a, body_a = raw_get(asset)
+    check("静态资源 %s 200" % asset, st_a == 200 and len(body_a) > 0, (st_a, head_a[:64]))
 
 argv_log = Path(STATE + ".argv")
 s, d = http("POST", "/api/history", {"chat": "群A"}, csrf=TOKEN)
@@ -2669,6 +2685,62 @@ s, d = http("POST", "/api/monitor-start", {}, csrf=TOKEN)
 check("没有组时 monitor-start 说清楚", s == 400 and "监控组" in d["error"], (s, d))
 s, d = http("POST", "/api/nope", {}, csrf=TOKEN)
 check("未知 action 404", s == 404, (s, d))
+
+# ---------- 自更新接口与状态版本号（/api/app-update-*、/api/state 里的 app / inbox_ver / outbox_ver） ----------
+s_st0, d_st0 = http("GET", "/api/state")
+v_in0, v_out0 = d_st0.get("inbox_ver"), d_st0.get("outbox_ver")
+app.inbox.add("g-ver", [mrec(901, 90100)])
+app.outbox.enqueue(app.destinations.get(PULL), {"id": "g-ver", "name": "版本组"}, [mrec(901, 90100)], "live", app.source.source_id, time.time())
+s_st1, d_st1 = http("GET", "/api/state")
+check("/api/state 带单调递增的 inbox_ver 和 outbox_ver",
+      isinstance(v_in0, int) and isinstance(v_out0, int)
+      and d_st1.get("inbox_ver", 0) > v_in0 and d_st1.get("outbox_ver", 0) > v_out0,
+      (v_in0, v_out0, d_st1.get("inbox_ver"), d_st1.get("outbox_ver")))
+
+for act in ("app-update-check", "app-update-start", "app-update-apply", "app-update-cancel"):
+    s_no_tok, _ = http("POST", "/api/" + act, {})
+    s_bad_org, _ = http("POST", "/api/" + act, {}, csrf=TOKEN, origin=False)
+    check(act + "：缺 CSRF 或 Origin 不对一律 403", s_no_tok == 403 and s_bad_org == 403, (act, s_no_tok, s_bad_org))
+
+s_chk, d_chk = http("POST", "/api/app-update-check", {}, csrf=TOKEN)
+check("POST /api/app-update-check：同步查新版本，返回丰富的 app 快照并写 checked_at",
+      s_chk == 200 and d_chk.get("version") == "1.0.0" and d_chk.get("latest") == "1.1.0"
+      and d_chk.get("bundled") is False and d_chk.get("can_update") is False
+      and d_chk.get("update", {}).get("state") == "available"
+      and isinstance(d_chk.get("update", {}).get("checked_at"), int), (s_chk, d_chk))
+
+s_st2, d_st2 = http("GET", "/api/state")
+check("/api/state 同步反映 Updater 的 checked_at 与完整 update 字段",
+      s_st2 == 200 and set(d_st2.get("app", {})) == {"version", "latest", "url", "bundled", "can_update", "updated_from", "update"}
+      and set(d_st2["app"]["update"]) == {"state", "checked_at", "size", "notes", "progress", "error", "error_action"}
+      and d_st2["app"]["update"]["checked_at"] == d_chk["update"]["checked_at"], d_st2.get("app"))
+
+app.updater._worker_busy = True
+try:
+    s_busy, d_busy = http("POST", "/api/app-update-check", {}, csrf=TOKEN)
+finally:
+    app.updater._worker_busy = False
+check("POST /api/app-update-check：已有更新任务在跑时回 409（UpdateBusy）", s_busy == 409 and "进行中" in d_busy.get("error", ""), (s_busy, d_busy))
+
+s_bad_arg, d_bad_arg = http("POST", "/api/app-update-start", {"install": "yes"}, csrf=TOKEN)
+check("POST /api/app-update-start：install 不是布尔值 400", s_bad_arg == 400, (s_bad_arg, d_bad_arg))
+s_dev, d_dev = http("POST", "/api/app-update-start", {"install": True}, csrf=TOKEN)
+check("POST /api/app-update-start：源码/开发模式下拒绝自更新（400 带说明）",
+      s_dev == 400 and "源码或开发模式" in d_dev.get("error", ""), (s_dev, d_dev))
+os.environ["WEEXPORTER_APP"] = "/private/var/folders/x/AppTranslocation/y/d/微信监控转发.app"
+try:
+    s_tl, d_tl = http("POST", "/api/app-update-start", {"install": False}, csrf=TOKEN)
+finally:
+    os.environ.pop("WEEXPORTER_APP", None)
+check("POST /api/app-update-start：AppTranslocation 下拒绝自更新（400 提示拖进应用程序）",
+      s_tl == 400 and "AppTranslocation" in d_tl.get("error", ""), (s_tl, d_tl))
+
+s_app_dev, d_app_dev = http("POST", "/api/app-update-apply", {}, csrf=TOKEN)
+check("POST /api/app-update-apply：源码/开发模式下回 400", s_app_dev == 400 and "源码或开发模式" in d_app_dev.get("error", ""), (s_app_dev, d_app_dev))
+s_can, d_can = http("POST", "/api/app-update-cancel", {}, csrf=TOKEN)
+check("POST /api/app-update-cancel：回 200 和当前 app 快照", s_can == 200 and d_can.get("version") == "1.0.0", (s_can, d_can))
+
+app.close()
 server.server_close()
 
 # 端口被占（旧控制台没停）时要说清楚，不能报成笼统的「读取本地文件、钥匙串或连接关口失败」

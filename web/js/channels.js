@@ -24,7 +24,7 @@ export function leaveChannels() {
   clearTimeout(channelsTimer);
 }
 
-export function renderChannels(data) {
+function renderChannels(data) {
   const {logged_in: loggedIn, expired} = data.yuanbao;
   const hint = byId("channels-login");
   hint.hidden = loggedIn && !expired;

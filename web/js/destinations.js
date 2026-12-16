@@ -39,7 +39,7 @@ const watching = () => (!byId("settings-view").hidden && !byId("set-destinations
   || (!byId("inbox-view").hidden && !byId("group-editor").hidden);
 
 // 拉取口的地址（「设置 → 数据接口」里设的；监听 0.0.0.0 时本机用 127.0.0.1 连）
-export function feedAddress() {
+function feedAddress() {
   const feed = state.view.settings?.feed ?? {host: "127.0.0.1", port: 8766};
   return `${feed.host === "0.0.0.0" ? "127.0.0.1" : feed.host}:${feed.port}`;
 }

@@ -44,7 +44,7 @@ async function load() {
 }
 
 // 取一次。已经有一次在路上：它回来后再取一遍（点按钮之后要的是点了之后的状态，在路上的那份可能是点之前的）
-export function refresh() {
+function refresh() {
   if (inflight) {
     again = true;
     return inflight;
@@ -88,12 +88,31 @@ function paint() {
   put(byId("setup-lead"), done ? "能用了。下面几步以后出问题时回来看，哪一步不行都会写清原因。"
     : "一步一步来：打开页面就把每一步查一遍，只有你点按钮才会改动东西。");
   fix(byId("setup-start"), !done);
-  fillUpdate(byId("setup-update"), data?.app ?? state.view.app);
+  const appInfo = data?.app ?? state.view.app;
+  fillUpdate(byId("setup-update"), appInfo, () => refresh());
   fix(byId("setup-loading"), Boolean(data) || !byId("setup-error").hidden);
   fix(byId("setup-report"), !data);
-  if (!data) return;
+  if (!data) {
+    fix(byId("setup-post-update"), true);
+    return;
+  }
 
   const steps = Array.isArray(data.steps) ? data.steps : [];
+  const diskStep = steps.find((s) => s.key === "disk");
+  const keysStep = steps.find((s) => s.key === "keys");
+  const postBox = byId("setup-post-update");
+  const showPostUpdate = Boolean(appInfo?.updated_from && diskStep && diskStep.state !== "ok" && keysStep?.state === "ok");
+  fix(postBox, !showPostUpdate);
+  if (showPostUpdate) {
+    const postKey = `${appInfo.updated_from}->${appInfo.version || ""}`;
+    if (postBox.dataset.key !== postKey) {
+      postBox.dataset.key = postKey;
+      postBox.replaceChildren(
+        el("strong", "", `已从 ${appInfo.updated_from} 更新到 ${appInfo.version || "新版本"}`),
+        " — 你的数据库密钥、收件箱和监控组都已保留。因 macOS 按每次构建识别权限，只需在下方第 1 步「完全磁盘访问权限」打开设置，重新勾选「微信监控转发」（若列表里已有旧条目，先点「-」删掉再点「+」加入）即可恢复监控，无需重签微信或重提密钥。",
+      );
+    }
+  }
   const number = new Map(steps.map((s, i) => [s.key, i + 1]));
   const list = byId("setup-steps");
   const items = steps.map((s) => {

@@ -20,7 +20,7 @@ DEFAULTS = {
     "poll_sec": 30, "retention_days": 30,
     "archive_dir": "~/Downloads/微信消息", "channels_dir": "~/Downloads/视频号",
     "quiet": {"on": False, "from": "23:00", "to": "08:00"},
-    "badge": True, "notify_errors": True, "launch_at_login": False,
+    "badge": True, "notify_errors": True, "launch_at_login": False, "auto_download_update": True,
     "feed": {"on": False, "host": "127.0.0.1", "port": 8766},  # 拉取口：默认关，只听本机
 }
 TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
@@ -107,18 +107,25 @@ CHECKS = {
     "poll_sec": _poll, "retention_days": _retention,
     "archive_dir": _folder("archive_dir"), "channels_dir": _folder("channels_dir"),
     "quiet": _quiet,
-    "badge": _flag("菜单栏未读数"), "notify_errors": _flag("出错通知"), "launch_at_login": _flag("开机自动启动"),
+    "badge": _flag("菜单栏未读数"), "notify_errors": _flag("出错通知"),
+    "launch_at_login": _flag("开机自动启动"), "auto_download_update": _flag("自动下载更新"),
     "feed": _feed,
 }
 
 
 class Settings:
-    """settings.json 的读写。线程安全；每次 get 都重新读文件，手改后不用重启。
+    """settings.json 的读写。线程安全；按 (st_mtime_ns, st_size, st_ino) 缓存，外部手改文件 stat 一变即重读。
     save 只改传进来的项，没传的保持现在的值。"""
 
     def __init__(self, path: Path):
         self.path = Path(path)
         self.lock = Lock()
+        self._cache_lock = Lock()
+        self._cache: tuple[tuple[int, int, int] | None, dict, bool] | None = None
+
+    @staticmethod
+    def _stat_key(st: os.stat_result) -> tuple[int, int, int]:
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
 
     def get(self) -> dict:
         return self.read()[0]
@@ -131,21 +138,52 @@ class Settings:
     def read(self) -> tuple:
         """(设置, 坏没坏)，只读一次文件（清理用：两次读之间文件可能正被改）。缺的、不合法的项用默认值。"""
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            st_before = self.path.stat()
         except FileNotFoundError:
-            raw = {}
-        except (ValueError, OSError):
+            with self._cache_lock:
+                self._cache = (None, copy.deepcopy(DEFAULTS), False)
+            return copy.deepcopy(DEFAULTS), False
+        except OSError:
+            with self._cache_lock:
+                self._cache = None
+            return copy.deepcopy(DEFAULTS), True
+        key = self._stat_key(st_before)
+        if os.access(self.path, os.R_OK):
+            with self._cache_lock:
+                cached = self._cache
+                if cached is not None and cached[0] == key:
+                    return copy.deepcopy(cached[1]), cached[2]
+        try:
+            raw_text = self.path.read_text(encoding="utf-8")
+            st_after = self.path.stat()
+        except FileNotFoundError:
+            with self._cache_lock:
+                self._cache = (None, copy.deepcopy(DEFAULTS), False)
+            return copy.deepcopy(DEFAULTS), False
+        except OSError:
+            with self._cache_lock:
+                self._cache = None
+            return copy.deepcopy(DEFAULTS), True
+        try:
+            raw = json.loads(raw_text)
+        except ValueError:
+            if self._stat_key(st_after) == key:
+                with self._cache_lock:
+                    self._cache = (key, copy.deepcopy(DEFAULTS), True)
             return copy.deepcopy(DEFAULTS), True
         bad = not isinstance(raw, dict)
         if bad:
             raw = {}
         out = {}
-        for key, check in CHECKS.items():
+        for k, check in CHECKS.items():
             try:
-                out[key] = check(raw[key]) if key in raw else copy.deepcopy(DEFAULTS[key])
+                out[k] = check(raw[k]) if k in raw else copy.deepcopy(DEFAULTS[k])
             except ValueError:
-                out[key], bad = copy.deepcopy(DEFAULTS[key]), True
-        return out, bad
+                out[k], bad = copy.deepcopy(DEFAULTS[k]), True
+        if self._stat_key(st_after) == key:
+            with self._cache_lock:
+                self._cache = (key, copy.deepcopy(out), bad)
+        return copy.deepcopy(out), bad
 
     def save(self, data: dict, console_port: int | None = None) -> dict:
         """data 里给了的项盖在现在的设置上（没给的保持原样，免打扰、拉取口里没给的也一样），整体校验后才写。
@@ -174,7 +212,14 @@ class Settings:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(out, f, ensure_ascii=False, indent=2)
             os.replace(tmp, self.path)
-        return out
+            try:
+                st = self.path.stat()
+                with self._cache_lock:
+                    self._cache = (self._stat_key(st), copy.deepcopy(out), False)
+            except OSError:
+                with self._cache_lock:
+                    self._cache = None
+        return copy.deepcopy(out)
 
     def archive_dir(self) -> Path:
         return Path(self.get()["archive_dir"]).expanduser()

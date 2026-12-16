@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import copy
 from datetime import datetime
 import html
 import json
@@ -289,6 +290,40 @@ def folder_name(meta: dict) -> str:
     return f"{day}_{author}_{meta['id']}"
 
 
+_DOWNLOADS_LOCK = threading.Lock()
+_DOWNLOADS_CACHE: dict[Path, tuple[tuple, list[dict]]] = {}
+
+
+def invalidate_downloads_cache(out_dir: Path | None = None) -> None:
+    """下载完成或目录变更时主动清掉 downloads 缓存。"""
+    with _DOWNLOADS_LOCK:
+        if out_dir is None:
+            _DOWNLOADS_CACHE.clear()
+        else:
+            _DOWNLOADS_CACHE.pop(Path(out_dir), None)
+
+
+def _downloads_sig(out_dir: Path) -> tuple | None:
+    try:
+        top = os.stat(out_dir)
+    except OSError:
+        return None
+    subs = []
+    try:
+        with os.scandir(out_dir) as it:
+            for e in it:
+                if e.is_dir():
+                    try:
+                        mst = os.stat(os.path.join(e.path, "meta.json"))
+                        subs.append((e.name, e.stat().st_mtime_ns, mst.st_mtime_ns, mst.st_size))
+                    except OSError:
+                        continue
+    except OSError:
+        return None
+    subs.sort()
+    return (top.st_mtime_ns, tuple(subs))
+
+
 def fetch(short_id: str, out_dir: Path, cookie: str, progress=lambda stage, done=0, total=0: None) -> Path:
     """解析、下载视频和封面，存进 out_dir/<日期_作者_短码>/。已经下过的不重下，也不再找元宝。"""
     progress("读取视频信息")
@@ -310,11 +345,20 @@ def fetch(short_id: str, out_dir: Path, cookie: str, progress=lambda stage, done
             pass
     meta.update(size=video.stat().st_size, downloaded_at=old.get("downloaded_at") or int(time.time()))
     meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    invalidate_downloads_cache(out_dir)
     return folder
 
 
 def downloads(out_dir: Path) -> list:
-    """下载过的视频号，新的在前。"""
+    """下载过的视频号，新的在前（按目录与各子项 meta.json 的 mtime_ns 缓存）。"""
+    out_dir = Path(out_dir)
+    sig = _downloads_sig(out_dir)
+    if sig is None:
+        return []
+    with _DOWNLOADS_LOCK:
+        cached = _DOWNLOADS_CACHE.get(out_dir)
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
     items = []
     for meta_file in out_dir.glob("*/meta.json"):
         try:
@@ -327,7 +371,12 @@ def downloads(out_dir: Path) -> list:
                       "create_time": meta.get("create_time", 0), "downloaded_at": meta.get("downloaded_at", 0),
                       "size": meta.get("size", 0),
                       "video": (folder / "video.mp4").is_file(), "cover": (folder / "cover.jpg").is_file()})
-    return sorted(items, key=lambda x: x["downloaded_at"], reverse=True)
+    res = sorted(items, key=lambda x: x["downloaded_at"], reverse=True)
+    with _DOWNLOADS_LOCK:
+        if len(_DOWNLOADS_CACHE) >= 16:
+            _DOWNLOADS_CACHE.clear()
+        _DOWNLOADS_CACHE[out_dir] = (sig, copy.deepcopy(res))
+    return res
 
 
 def file_in(out_dir: Path, folder: str, name: str) -> Path:
@@ -392,8 +441,10 @@ class Jobs:
             def progress(stage, done=0, total=0):
                 job.update(stage=stage, done=done, total=total)
             try:
-                job["folder"] = self._fetch(job["id"], self.out_dir, self._cookie(), progress).name
+                target_dir = self.out_dir
+                job["folder"] = self._fetch(job["id"], target_dir, self._cookie(), progress).name
                 job["state"] = "完成"
+                invalidate_downloads_cache(target_dir)
             except LoginRequired as e:
                 with self.lock:
                     self.expired = True

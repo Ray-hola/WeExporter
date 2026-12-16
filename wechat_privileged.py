@@ -1,10 +1,11 @@
-"""以 root 跑的管理员脚本：对微信重新签名、用新的 WeChat.app 替换旧的。
+"""以 root 跑的管理员脚本：对微信重新签名、用新的 WeChat.app 替换旧的、或自更新替换微信监控转发.app。
 
 控制台经系统密码框（wechat_pipeline.run_privileged：osascript … with administrator privileges）以 root 运行它，
-只接受这两种子命令和固定位置的参数（路径一律是绝对路径，owner 是本机用户名），不经 shell 拼命令：
+只接受这三种子命令和固定位置的参数（路径一律是绝对路径，owner 是本机用户名），不经 shell 拼命令：
 
     <python> -I wechat_privileged.py resign <app>
     <python> -I wechat_privileged.py replace <new_app> <dest> <trash> <owner>
+    <python> -I wechat_privileged.py replace-self <new_app> <dest> <trash> <owner>
 
 输出逐行写 stdout（run_privileged 把它连同退出码写进这一次运行的日志）；失败退出码非 0，参数不对退出码 2。
 只用标准库：-I 把脚本所在目录移出了 sys.path，导入不了项目里的模块。
@@ -27,11 +28,16 @@ from xml.parsers.expat import ExpatError
 TAIPEI = timezone(timedelta(hours=8), "Asia/Taipei")  # 同 wechat_records.TAIPEI（这里导入不了项目模块）
 TASK_ALLOW = "com.apple.security.get-task-allow"
 STAGING_PREFIX = ".WeChat.app."  # 暂存目录名的前缀，后面是 mkdtemp 的随机字符
+SELF_STAGING_PREFIX = ".WeExporter.app."
+SELF_APP_NAME = "微信监控转发.app"
+SELF_BUNDLE_ID = "io.github.Ray-hola.weexporter".lower()
 STAGING_BASE = "/private/var/tmp"  # root 独占、带 sticky 位的暂存处，通常和「应用程序」同卷；测试指到临时目录
 CODESIGN = "/usr/bin/codesign"
+XATTR = "/usr/bin/xattr"
 OWNER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")  # macOS 的用户短名；不许 - 开头，免得 chown 当成选项
 USAGE = ("用法：wechat_privileged.py resign <app>\n"
-         "      wechat_privileged.py replace <new_app> <dest> <trash> <owner>")
+         "      wechat_privileged.py replace <new_app> <dest> <trash> <owner>\n"
+         "      wechat_privileged.py replace-self <new_app> <dest> <trash> <owner>")
 
 
 def say(text: str) -> None:
@@ -160,19 +166,20 @@ def _owner_uid(owner: str) -> int | None:
         return None
 
 
-def _check_old_dest(dest: Path, owner_uid: int | None) -> bool:
-    """用 os.lstat 遍历旧 dest（绝不跟随符号链接）：拒绝 dest 本身是符号链接，或里面含非 owner 所有的硬链接文件。"""
+def check_bundle_tree(dest: Path, owner_uid: int | None, label: str = "旧微信", verb: str = "替换微信") -> bool:
+    """用 os.lstat 遍历旧 dest（绝不跟随符号链接）：拒绝 dest 本身是符号链接，或里面含非 owner 所有的硬链接文件。
+    不合法时抛 ValueError（供进程内调用方接住）；命令行入口见 _check_old_dest。"""
     try:
         st = os.lstat(dest)
     except FileNotFoundError:
         return False
     except OSError as e:
-        fail(f"检查旧微信失败（{dest}）：{e}")
+        raise ValueError(f"检查{label}失败（{dest}）：{e}") from e
     if stat.S_ISLNK(st.st_mode):
-        fail(f"替换微信失败：旧微信路径是符号链接，拒绝操作：{dest}")
+        raise ValueError(f"{verb}失败：{label}路径是符号链接，拒绝操作：{dest}")
     if not stat.S_ISDIR(st.st_mode):
         if st.st_nlink > 1 and st.st_uid != owner_uid:
-            fail(f"替换微信失败：旧微信路径存在非本用户的硬链接，拒绝操作：{dest}")
+            raise ValueError(f"{verb}失败：{label}路径存在非本用户的硬链接，拒绝操作：{dest}")
         return True
     stack = [dest]
     while stack:
@@ -181,17 +188,24 @@ def _check_old_dest(dest: Path, owner_uid: int | None) -> bool:
             with os.scandir(cur) as it:
                 entries = list(it)
         except OSError as e:
-            fail(f"检查旧微信目录失败（{cur}）：{e}")
+            raise ValueError(f"检查{label}目录失败（{cur}）：{e}") from e
         for entry in entries:
             try:
                 est = os.lstat(entry.path)
             except OSError as e:
-                fail(f"检查旧微信文件失败（{entry.path}）：{e}")
+                raise ValueError(f"检查{label}文件失败（{entry.path}）：{e}") from e
             if stat.S_ISDIR(est.st_mode):  # lstat 下符号链接的 S_ISDIR 为 False，不会递归进入
                 stack.append(Path(entry.path))
             elif est.st_nlink > 1 and est.st_uid != owner_uid:
-                fail(f"替换微信失败：旧微信中存在非本用户的硬链接文件，拒绝操作：{entry.path}")
+                raise ValueError(f"{verb}失败：{label}中存在非本用户的硬链接文件，拒绝操作：{entry.path}")
     return True
+
+
+def _check_old_dest(dest: Path, owner_uid: int | None, label: str = "旧微信", verb: str = "替换微信") -> bool:
+    try:
+        return check_bundle_tree(dest, owner_uid, label=label, verb=verb)
+    except ValueError as e:
+        fail(str(e))
 
 
 def replace(new_app: Path, dest: Path, trash: Path, owner: str, run=subprocess.run) -> None:
@@ -241,6 +255,118 @@ def replace(new_app: Path, dest: Path, trash: Path, owner: str, run=subprocess.r
     say(f"新微信装好了：{dest}（版本 {app_version(dest)}）")
 
 
+def _verify_self_plist(app: Path) -> str:
+    """核对微信监控转发.app 的 Info.plist：不能是符号链接，CFBundleIdentifier 精确匹配，版本号合法。"""
+    try:
+        ast = os.lstat(app)
+    except OSError as e:
+        fail(f"替换失败：读不到安装包（{app}）：{e}")
+    if stat.S_ISLNK(ast.st_mode) or not stat.S_ISDIR(ast.st_mode):
+        fail(f"替换失败：安装包不是真实目录：{app}")
+    plist_path = app / "Contents" / "Info.plist"
+    try:
+        pst = os.lstat(plist_path)
+    except OSError as e:
+        fail(f"替换失败：缺少 Info.plist（{plist_path}）：{e}")
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISREG(pst.st_mode):
+        fail(f"替换失败：Info.plist 不是普通文件：{plist_path}")
+    try:
+        with open(plist_path, "rb") as f:
+            info = plistlib.load(f)
+    except (OSError, ValueError, ExpatError) as e:
+        fail(f"替换失败：读不懂 Info.plist：{e}")
+    if not isinstance(info, dict):
+        fail("替换失败：Info.plist 不是字典")
+    bid = info.get("CFBundleIdentifier")
+    if bid != SELF_BUNDLE_ID:
+        fail(f"替换失败：CFBundleIdentifier 不匹配（{bid!r} != {SELF_BUNDLE_ID!r}）")
+    ver = info.get("CFBundleShortVersionString")
+    if not isinstance(ver, str) or not re.fullmatch(r"[\w.]+", ver):
+        fail(f"替换失败：版本号不合法：{ver!r}")
+    return ver
+
+
+def _unique_trash_target(trash: Path, stem: str) -> Path:
+    target = trash / f"{stem}.app"
+    n = 2
+    while os.path.lexists(target):
+        target = trash / f"{stem}-{n}.app"
+        n += 1
+    return target
+
+
+def replace_self(new_app: Path, dest: Path, trash: Path, owner: str, run=subprocess.run) -> None:
+    """提权自更新：把 new_app 拷进 dest.parent 下的 0700 暂存目录，清 quarantine、复查 Info.plist 与 codesign --deep --strict，
+    在 dest.parent 内做两次原子 rename 互换（第 2 次失败当场回滚），最后把旧版移进废纸篓。"""
+    if dest.name != SELF_APP_NAME:
+        fail(f"替换失败：目标文件名必须是 {SELF_APP_NAME}：{dest}")
+    try:
+        pst = os.lstat(dest.parent)
+    except OSError as e:
+        fail(f"替换失败：目标父目录不可用（{dest.parent}）：{e}")
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        fail(f"替换失败：目标父目录不是真实目录：{dest.parent}")
+    _verify_self_plist(new_app)
+    owner_uid = _owner_uid(owner)
+    _check_old_dest(dest, owner_uid, label="旧应用", verb="替换")
+    try:
+        holder = Path(tempfile.mkdtemp(prefix=SELF_STAGING_PREFIX, dir=str(dest.parent)))
+    except OSError as e:
+        fail(f"替换失败：建不了暂存目录：{e}")
+    staging = holder / SELF_APP_NAME
+    backup = holder / "old.app"
+    had_old = False
+    moved_old = False
+    try:
+        call(run, ["/usr/bin/ditto", str(new_app), str(staging)], "复制新版本")
+        call(run, [XATTR, "-drs", "com.apple.quarantine", str(staging)], "清除隔离属性")
+        _verify_self_plist(staging)
+        call(run, [CODESIGN, "--verify", "--deep", "--strict", str(staging)], "校验新版本签名")
+        call(run, ["/usr/sbin/chown", "-RP", f"{owner}:admin", str(staging)], "设置新版本的所有者")
+        had_old = _check_old_dest(dest, owner_uid, label="旧应用", verb="替换")
+        old_ver = app_version(dest) if had_old else "未知"
+        if had_old:
+            os.rename(dest, backup)
+            moved_old = True
+        os.rename(staging, dest)
+    except BaseException as e:
+        restored = False
+        if moved_old and not os.path.lexists(dest) and os.path.lexists(backup):  # 先回滚，后说话
+            try:
+                os.rename(backup, dest)
+                restored = True
+            except OSError:
+                pass
+        shutil.rmtree(holder, ignore_errors=True)
+        if isinstance(e, OSError):
+            say(f"替换失败：{e}")
+        if moved_old:
+            say("旧应用已放回原处" if restored else f"旧应用没能放回原处：{dest}")
+        if isinstance(e, (OSError, SystemExit)):
+            raise SystemExit(1)
+        raise
+
+    trashed = None
+    if had_old and os.path.lexists(backup):
+        try:
+            tst = os.lstat(trash)
+            if stat.S_ISLNK(tst.st_mode) or not stat.S_ISDIR(tst.st_mode):
+                raise OSError(f"废纸篓不是真实目录：{trash}")
+            proc = run(["/usr/sbin/chown", "-RP", owner, str(backup)], capture_output=True)
+            if proc.returncode != 0:
+                raise OSError((_text(proc.stderr) or _text(proc.stdout)).strip() or f"chown 退出码 {proc.returncode}")
+            stamp = datetime.now(TAIPEI).strftime("%Y-%m-%d %H%M%S")
+            target = _unique_trash_target(trash, f"微信监控转发 {old_ver} {stamp}")
+            os.rename(backup, target)
+            trashed = target
+        except (OSError, subprocess.SubprocessError):
+            shutil.rmtree(backup, ignore_errors=True)
+    shutil.rmtree(holder, ignore_errors=True)
+    if trashed is not None:
+        say(f"旧应用移进了废纸篓：{trashed.name}")
+    say(f"新版本装好了：{dest}（版本 {app_version(dest)}）")
+
+
 def main(argv: list) -> int:
     if len(argv) == 2 and argv[0] == "resign" and os.path.isabs(argv[1]):
         resign(Path(argv[1]))
@@ -248,6 +374,10 @@ def main(argv: list) -> int:
     if (len(argv) == 5 and argv[0] == "replace" and all(os.path.isabs(a) for a in argv[1:4])
             and OWNER.fullmatch(argv[4])):
         replace(Path(argv[1]), Path(argv[2]), Path(argv[3]), argv[4])
+        return 0
+    if (len(argv) == 5 and argv[0] == "replace-self" and all(os.path.isabs(a) for a in argv[1:4])
+            and OWNER.fullmatch(argv[4])):
+        replace_self(Path(argv[1]), Path(argv[2]), Path(argv[3]), argv[4])
         return 0
     print(USAGE, file=sys.stderr)
     return 2

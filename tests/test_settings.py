@@ -16,7 +16,7 @@ from wechat_settings import Settings, DEFAULTS, POLL_CHOICES, RETENTION_CHOICES
 
 check("默认值逐字照抄", DEFAULTS == {"poll_sec": 30, "retention_days": 30, "archive_dir": "~/Downloads/微信消息",
       "channels_dir": "~/Downloads/视频号", "quiet": {"on": False, "from": "23:00", "to": "08:00"},
-      "badge": True, "notify_errors": True, "launch_at_login": False,
+      "badge": True, "notify_errors": True, "launch_at_login": False, "auto_download_update": True,
       "feed": {"on": False, "host": "127.0.0.1", "port": 8766}}, DEFAULTS)
 check("可选的间隔和保留天数", POLL_CHOICES == (10, 30, 60, 120, 300, 600, 1800) and RETENTION_CHOICES == (7, 30, 90, 365, 0), None)
 
@@ -46,7 +46,8 @@ blocker.write_text("x")
 check("存放位置建不了报错并带路径", raises(lambda: s.save({**DEFAULTS, "archive_dir": str(blocker / "sub")}), ValueError, "存放位置建不了：" + str(blocker / "sub")))
 check("开关项不是布尔报错", raises(lambda: s.save({**DEFAULTS, "badge": 1}), ValueError, "未读数")
       and raises(lambda: s.save({**DEFAULTS, "notify_errors": "on"}), ValueError, "通知")
-      and raises(lambda: s.save({**DEFAULTS, "launch_at_login": None}), ValueError, "开机"))
+      and raises(lambda: s.save({**DEFAULTS, "launch_at_login": None}), ValueError, "开机")
+      and raises(lambda: s.save({**DEFAULTS, "auto_download_update": "yes"}), ValueError, "自动下载更新"))
 before = s.path.read_bytes()
 raises(lambda: s.save({**DEFAULTS, "poll_sec": 7}), ValueError)
 check("不合法的保存不落盘", s.path.read_bytes() == before)
@@ -163,5 +164,63 @@ check("文件里拉取口写坏算坏", broken(write_json({"feed": {"port": 80}}
       and broken(write_json({"feed": {"on": "yes"}})) is True)
 check("文件里拉取口缺几项：补默认值、不算坏", Settings(write_json({"feed": {"on": True}})).get()["feed"] == {"on": True, "host": "127.0.0.1", "port": 8766}
       and broken(write_json({"feed": {"on": True}})) is False and broken(write_json({"poll_sec": 10})) is False)
+
+# ---------- auto_download_update + (st_mtime_ns, st_size, st_ino) 内存缓存 ----------
+cs = Settings(tmpdir() / "settings.json")
+check("auto_download_update 默认 True，可保存为 False 再改回 True",
+      cs.get()["auto_download_update"] is True
+      and cs.save({"auto_download_update": False})["auto_download_update"] is False
+      and cs.get()["auto_download_update"] is False
+      and cs.save({"auto_download_update": True})["auto_download_update"] is True)
+check("文件里 auto_download_update 写坏算坏，读回用默认 True",
+      broken(write_json({"auto_download_update": 1})) is True
+      and Settings(write_json({"auto_download_update": 1, "poll_sec": 60})).get()["auto_download_update"] is True)
+
+read_calls = [0]
+orig_read_text = Path.read_text
+def counting_read_text(self_path, *a, **kw):
+    if self_path == cs.path:
+        read_calls[0] += 1
+    return orig_read_text(self_path, *a, **kw)
+
+Path.read_text = counting_read_text
+try:
+    cs._cache = None
+    first = cs.get()
+    second = cs.get()
+    check("文件未变时连续 get() 命中内存缓存，只读盘一次",
+          read_calls[0] == 1 and first == second, read_calls)
+    first["quiet"]["on"] = True
+    first["feed"]["port"] = 9999
+    check("get() 返回 deepcopy 副本，原地改嵌套字典不污染缓存",
+          cs.get()["quiet"]["on"] is False and cs.get()["feed"]["port"] == 8766 and read_calls[0] == 1)
+    # 外部手改磁盘文件（哪怕强制恢复旧 mtime，只要 size 或 inode 变了也能立刻察觉）
+    old_st = cs.path.stat()
+    cs.path.write_text('{"poll_sec": 120, "auto_download_update": false}\n', encoding="utf-8")
+    os.utime(cs.path, ns=(old_st.st_atime_ns, old_st.st_mtime_ns))
+    after_ext = cs.get()
+    check("外部改盘（mtime 相同但 size 变化）立刻失效缓存并重读",
+          read_calls[0] == 2 and after_ext["poll_sec"] == 120 and after_ext["auto_download_update"] is False,
+          (read_calls, after_ext))
+    # save() 直接刷新缓存：紧接着 get() 不用再读盘，且返回的新值也是 deepcopy
+    saved_ret = cs.save({"poll_sec": 300})
+    saved_ret["quiet"]["on"] = True
+    calls_after_save = read_calls[0]
+    after_save = cs.get()
+    check("save() 同步刷新缓存并返回 deepcopy，紧接 get() 零读盘拿到最新值",
+          after_save["poll_sec"] == 300 and after_save["quiet"]["on"] is False and read_calls[0] == calls_after_save,
+          (read_calls, after_save))
+    # 权限被外部改成不可读时也能立刻报 broken()
+    os.chmod(cs.path, 0)
+    try:
+        check("已缓存文件被 chmod 0 后 broken() 仍立刻为 True", cs.broken() is True)
+    finally:
+        os.chmod(cs.path, 0o600)
+    # 文件被外部删掉后回退到 DEFAULTS
+    cs.path.unlink()
+    check("已缓存文件被外部删除后立刻回退 DEFAULTS、broken=False",
+          cs.get() == DEFAULTS and cs.broken() is False)
+finally:
+    Path.read_text = orig_read_text
 
 summary()

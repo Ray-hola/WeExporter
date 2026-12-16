@@ -126,14 +126,35 @@ def assign_groups(records: list, last: dict | None = None) -> dict | None:
 
 
 def add_yuanbao(records: list) -> None:
-    """元宝在微信里的回复（链接卡片）：打开回复页，把元宝的回答和被问的视频号放进这条记录的 yuanbao 字段。"""
+    """元宝在微信里的回复（链接卡片）：打开回复页，把元宝的回答和被问的视频号放进这条记录的 yuanbao 字段。
+    多条不同的元宝链接时走最多 4 并发拉取。"""
+    targets: dict[str, list[dict]] = {}
     for record in records:
+        if "yuanbao" in record:
+            continue
         url = next((x["url"] for x in record.get("links") or [] if x.get("kind") == "yuanbao"), "")
-        if url and "yuanbao" not in record:
-            try:
-                record["yuanbao"] = wechat_yuanbao.reply_page(url)
-            except wechat_yuanbao.YuanbaoError as e:
-                record["yuanbao"] = {"url": url, "error": str(e)}
+        if url:
+            targets.setdefault(url, []).append(record)
+    if not targets:
+        return
+
+    def fetch_one(url: str) -> tuple[str, dict]:
+        try:
+            return url, wechat_yuanbao.reply_page(url)
+        except wechat_yuanbao.YuanbaoError as e:
+            return url, {"url": url, "error": str(e)}
+
+    if len(targets) == 1:
+        url = next(iter(targets))
+        _, val = fetch_one(url)
+        for rec in targets[url]:
+            rec["yuanbao"] = copy.deepcopy(val)
+        return
+
+    with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+        for url, val in pool.map(fetch_one, list(targets)):
+            for rec in targets[url]:
+                rec["yuanbao"] = copy.deepcopy(val)
 
 
 def _fetch(record: dict, cli_bin: str):
@@ -186,9 +207,10 @@ class Archive:
     def add(self, records: list) -> int:
         def write(record, name, data):
             folder = self.root / self.day(record)
-            folder.mkdir(mode=0o700, exist_ok=True)
-            target = _unique(folder / name)
-            os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))  # 先按 600 建出来，再写（不改权限）
+            with self.lock:
+                folder.mkdir(mode=0o700, exist_ok=True)
+                target = _unique(folder / name)
+                os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))  # 先按 600 建出来，再写（不改权限）
             if isinstance(data, Path):
                 shutil.copyfile(data, target)
             else:
@@ -197,10 +219,15 @@ class Archive:
 
         with self.lock:
             make_group_dir(self.root)
-            for record, out in copy_all(records, self.cli_bin(), write):
-                fd = os.open(self.root / f"{self.day(record)}.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-                with open(fd, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(out, ensure_ascii=False) + "\n")
+        by_day: dict[str, list[str]] = {}
+        for record, out in copy_all(records, self.cli_bin(), write):
+            by_day.setdefault(self.day(record), []).append(json.dumps(out, ensure_ascii=False) + "\n")
+        if by_day:
+            with self.lock:
+                for day, lines in by_day.items():
+                    fd = os.open(self.root / f"{day}.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                    with open(fd, "a", encoding="utf-8") as f:
+                        f.write("".join(lines))
         return len(records)
 
 

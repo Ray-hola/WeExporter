@@ -87,11 +87,13 @@ final class Server {
                            "web", "--port", String(port)]
             for key in ["PYTHONHOME", "PYTHONPATH", "__PYVENV_LAUNCHER__"] { env.removeValue(forKey: key) }
             env["WEEXPORTER_APP"] = Bundle.main.bundlePath  // 控制台靠它认出自己是发行版
+            env["WEEXPORTER_APP_PID"] = String(ProcessInfo.processInfo.processIdentifier)
             env["PYTHONDONTWRITEBYTECODE"] = "1"  // 别往签过名的 app 包里写 .pyc
             env["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"  // python.org 的 Python 不读系统钥匙串，不指过去所有 HTTPS 都验不过证书
             extra.insert(bin.path, at: 0)
         } else {
             env.removeValue(forKey: "WEEXPORTER_APP")
+            env.removeValue(forKey: "WEEXPORTER_APP_PID")
             let venv = project.appendingPathComponent(".venv/bin/python").path
             let fallback = Bundle.main.object(forInfoDictionaryKey: "WCPython") as? String ?? "/usr/bin/python3"
             python = FileManager.default.isExecutableFile(atPath: venv) ? venv : fallback
@@ -147,8 +149,12 @@ struct Status {
     var groupNames: [String: String] = [:]  // 组 id → 组名，通知标题用
     var setupDone: Bool? = true  // 设置向导走完没有；首次检查未完（null）是 nil，控制台没给（旧版）就当走完
     var attention = false  // 设置里有要处理的地方
-    var latest = ""  // 有新版本时的版本号，和下面只认官方发行页的链接一起有才算
+    var version = ""  // 当前运行的版本号
+    var latest = ""  // 有新版本时的版本号，和下面只认官方发行页的链接一起有（或发行版自更新开启）才算
     var updateURL: URL?
+    var canUpdate = false
+    var updateState = ""
+    var updatePercent: Int?
 
     init(_ phase: Phase = .starting, error: String = "") {
         self.phase = phase
@@ -168,10 +174,22 @@ struct Status {
         setupDone = setup.keys.contains("done") ? (setup["done"] as? Bool) : true
         attention = setup["attention"] as? Bool ?? false
         let app = obj["app"] as? [String: Any] ?? [:]
-        if let version = app["latest"] as? String, !version.isEmpty,
-           let link = app["url"] as? String, link.hasPrefix(releasesPrefix), let url = URL(string: link) {
-            latest = version
-            updateURL = url
+        version = app["version"] as? String ?? ""
+        canUpdate = app["can_update"] as? Bool ?? false
+        let upd = app["update"] as? [String: Any] ?? [:]
+        updateState = upd["state"] as? String ?? ""
+        if let progress = upd["progress"] as? [String: Any],
+           let done = (progress["done"] as? NSNumber)?.doubleValue,
+           let total = (progress["total"] as? NSNumber)?.doubleValue, total > 0 {
+            updatePercent = min(100, max(0, Int((done / total * 100).rounded())))
+        }
+        if let ver = app["latest"] as? String, !ver.isEmpty {
+            if let link = app["url"] as? String, link.hasPrefix(releasesPrefix), let url = URL(string: link) {
+                latest = ver
+                updateURL = url
+            } else if canUpdate {
+                latest = ver
+            }
         }
         error = obj["error"] as? String ?? ""
         csrf = obj["csrf"] as? String ?? ""
@@ -253,6 +271,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var probed = false
     var triedStart = false
     var quitting = false
+    var updating = false  // 自更新替换完成、准备重启退出：不弹「退出后监控会停止」确认框
+    var checkingUpdate = false
+    var sigtermSource: DispatchSourceSignal?
     var atLogin = false
     var eventCursor: Int?  // /api/events 读到哪了；nil = 还没拿过游标（第一次只记游标不弹）
     var fetchingEvents = false
@@ -275,6 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     lazy var diskItem = item("授予完全磁盘访问权限…", #selector(openFullDisk))
     lazy var recheckItem = item("重新检查", #selector(recheck))
     lazy var updateItem = item("", #selector(openUpdate))
+    lazy var checkUpdateItem = item("检查更新…", #selector(checkUpdate))
     lazy var loginItem = item("登录时自动打开", #selector(toggleLogin))
     lazy var logItem = item("查看日志", #selector(openLog))
     lazy var console: ConsoleWindow = {
@@ -284,6 +306,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             case "yuanbao-login": self?.openYuanbaoLogin()
             case "pick-folder": self?.pickFolder(key: body["key"] as? String ?? "")
             case "quit-wechat": self?.quitWeChat()
+            case "window-drag":
+                if let event = NSApp.currentEvent { self?.console.window.performDrag(with: event) }
+            case "window-zoom":
+                self?.console.window.performZoom(nil)
+            case "app-updating":
+                self?.updating = true
             default: break
             }
         }
@@ -309,12 +337,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func applicationDidFinishLaunching(_ notification: Notification) {
         rotateLog()
         note("启动" + (atLogin ? "（登录时自动打开）" : ""))
+        signal(SIGTERM, SIG_IGN)
+        let sig = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sig.setEventHandler { [weak self] in
+            note("收到 SIGTERM，进入更新重启退出")
+            self?.updating = true
+            NSApp.terminate(nil)
+        }
+        sig.resume()
+        sigtermSource = sig
         buildMainMenu()
         lineItem.isEnabled = false
         let quit = NSMenuItem(title: "退出微信监控转发", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
         for i in [lineItem, .separator(), openItem, toggleItem, startItem, diskItem, recheckItem, updateItem, .separator(),
-                  loginItem, logItem, .separator(), quit] {
+                  loginItem, checkUpdateItem, logItem, .separator(), quit] {
             menu.addItem(i)
         }
         menu.delegate = self
@@ -382,6 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let was = status.phase
         if let fresh = parsed {
             status = fresh
+            if fresh.updateState == "relaunching" { updating = true }
             syncLogin()
             pollEvents()
             if !probed { probeSessions() }
@@ -631,8 +669,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         startItem.isHidden = status.phase != .down || server == nil
         diskItem.isHidden = !needsDisk
         recheckItem.isHidden = status.phase != .ready || problem.isEmpty
-        updateItem.title = "有新版本 \(String(status.latest.prefix(20)))…"
-        updateItem.isHidden = status.phase != .ready || status.updateURL == nil
+        let ver = String(status.latest.prefix(20))
+        switch status.updateState {
+        case "downloading" where status.canUpdate:
+            if let pct = status.updatePercent {
+                updateItem.title = "正在下载新版本 \(ver) (\(pct)%)…"
+            } else {
+                updateItem.title = "正在下载新版本 \(ver)…"
+            }
+        case "verifying" where status.canUpdate:
+            updateItem.title = "正在校验新版本 \(ver)…"
+        case "installing", "relaunching":
+            updateItem.title = "正在更新到 \(ver)…"
+        case "ready" where status.canUpdate:
+            updateItem.title = "重启并更新到 \(ver)…"
+        default:
+            updateItem.title = "有新版本 \(ver)…"
+        }
+        let hasUpdate = !status.latest.isEmpty && (status.canUpdate || status.updateURL != nil)
+        updateItem.isHidden = status.phase != .ready || !hasUpdate
+        checkUpdateItem.isEnabled = !checkingUpdate
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         if line != lastLine {
             note("状态：" + line)
@@ -648,8 +704,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc func openConsole() { console.open(hash: status.attention ? "#setup" : nil) }
 
     @objc func openUpdate() {
+        if status.canUpdate {
+            if status.updateState == "ready" {
+                let a = NSAlert()
+                a.messageText = "重启并更新到 \(status.latest)？"
+                a.informativeText = "新版本已下载并校验就绪。替换并重启后你的密钥、收件箱和监控组都会保留；重启后若提示需要磁盘权限，在向导第 1 步重新勾选一次即可。"
+                a.addButton(withTitle: "立即重启并更新")
+                a.addButton(withTitle: "查看更新设置")
+                a.addButton(withTitle: "取消")
+                NSApp.activate(ignoringOtherApps: true)
+                let choice = a.runModal()
+                if choice == .alertFirstButtonReturn {
+                    updating = true
+                    post("app-update-apply") { [weak self] error in
+                        if let error {
+                            self?.updating = false
+                            self?.console.open(hash: "#settings/general")
+                            self?.alert("更新没能完成", error)
+                        }
+                        self?.poll()
+                    }
+                } else if choice == .alertSecondButtonReturn {
+                    console.open(hash: "#settings/general")
+                }
+                return
+            }
+            console.open(hash: "#settings/general")
+            return
+        }
         guard let url = status.updateURL else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    @objc func checkUpdate() {
+        guard status.phase == .ready else {
+            alert("没能检查更新", "控制台还没连上，等启动好再试。")
+            return
+        }
+        guard !checkingUpdate else { return }
+        checkingUpdate = true
+        render()
+        postJSON("app-update-check") { [weak self] body, error in
+            guard let self else { return }
+            self.checkingUpdate = false
+            self.render()
+            self.poll()
+            if let error {
+                self.alert("检查更新失败", error)
+                return
+            }
+            let appObj = (body?["app"] as? [String: Any]) ?? body ?? [:]
+            let curVer = appObj["version"] as? String ?? self.status.version
+            let latest = appObj["latest"] as? String ?? ""
+            let canUpdate = appObj["can_update"] as? Bool ?? self.status.canUpdate
+            let upd = appObj["update"] as? [String: Any] ?? [:]
+            let updState = upd["state"] as? String ?? ""
+            let updErr = upd["error"] as? String ?? ""
+            let link = appObj["url"] as? String ?? ""
+            let releaseURL = link.hasPrefix(releasesPrefix) ? URL(string: link) : self.status.updateURL
+            if updState == "failed", !updErr.isEmpty {
+                self.alert("检查更新失败", updErr)
+                return
+            }
+            if !latest.isEmpty {
+                if canUpdate {
+                    self.console.open(hash: "#settings/general")
+                } else {
+                    let a = NSAlert()
+                    a.messageText = "发现新版本 \(latest)"
+                    a.informativeText = (curVer.isEmpty ? "" : "当前版本 \(curVer)。")
+                        + "当前从源码目录或开发版外壳运行，不自动替换文件；请在终端用 git pull 更新源码，或打开 GitHub Release 页查看发行版。"
+                    if releaseURL != nil { a.addButton(withTitle: "打开 Release 页") }
+                    a.addButton(withTitle: "好")
+                    NSApp.activate(ignoringOtherApps: true)
+                    if a.runModal() == .alertFirstButtonReturn, let url = releaseURL {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                return
+            }
+            self.alert("已是最新版本", curVer.isEmpty ? "当前运行的已是最新版本。" : "当前版本 \(curVer) 已是最新。")
+        }
     }
 
     /// 页面「退出微信」：按正常退出来（terminate，不是强杀），微信有没存的东西会自己问
@@ -679,7 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func serverExited(_ code: Int32) {
         note("控制台进程退出，退出码 \(code)")
-        guard !quitting else { return }
+        guard !quitting && !updating else { return }
         status = Status(.down, error: code == 0 ? "" : "控制台退出了，看日志找原因")
         probed = false
         render()
@@ -697,6 +832,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     /// 和页面一样带 Origin 和令牌，控制台才认
     func post(_ action: String, _ payload: [String: Any] = [:], done: @escaping (String?) -> Void) {
+        postJSON(action, payload) { _, error in done(error) }
+    }
+
+    func postJSON(_ action: String, _ payload: [String: Any] = [:], done: @escaping ([String: Any]?, String?) -> Void) {
         var request = URLRequest(url: base.appendingPathComponent("api/" + action), timeoutInterval: 30)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -709,7 +848,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let message = code == 200 ? nil : (body?["error"] as? String ?? error?.localizedDescription ?? "控制台没有响应")
             DispatchQueue.main.async {
                 note("\(action)：" + (message ?? "成功"))
-                done(message)
+                done(body, message)
             }
         }.resume()
     }
@@ -858,7 +997,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if server?.owned == true && status.running {
+        if !updating && server?.owned == true && status.running {
             let a = NSAlert()
             a.messageText = "退出后监控会停止"
             a.informativeText = "控制台是这个 app 开的，退出会一起关掉，新消息不再转发。"
@@ -889,11 +1028,17 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
         let bridge = Bridge()
         config.userContentController.add(bridge, name: "wechatMonitor")
         web = WKWebView(frame: .zero, configuration: config)
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 820),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 740),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
         super.init()
         window.title = "微信监控转发"
-        window.minSize = NSSize(width: 720, height: 520)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.backgroundColor = NSColor(srgbRed: 0.961, green: 0.961, blue: 0.961, alpha: 1.0)
+        window.minSize = NSSize(width: 820, height: 560)
         window.isReleasedWhenClosed = false
         window.contentView = web
         window.center()
@@ -941,8 +1086,8 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
 
     private func placeholder() {
         web.loadHTMLString("""
-            <meta charset="utf-8"><style>:root{color-scheme:light dark}body{font:15px -apple-system,sans-serif;display:grid;
-            place-items:center;height:90vh;margin:0;color:#888}</style><p>控制台启动中…稍等几秒会自动打开。</p>
+            <meta charset="utf-8"><style>:root{color-scheme:light}body{font:14px -apple-system,sans-serif;display:grid;
+            place-items:center;height:90vh;margin:0;background:#F5F5F5;color:#999999}</style><p>控制台启动中…稍等几秒会自动打开。</p>
             """, baseURL: nil)
     }
 

@@ -1,19 +1,19 @@
-// 查询历史：左边选会话，右边查消息、搜关键词、导出。收件箱的「看上下文」走 #history?chat=…&at=…（见 openContext）。
-// 链接化、媒体缩略图也给收件箱用（linkify、mediaNode）
-import {byId, el, toast, api, state, setupFlags, centerIn} from "./core.js";
+// 查询历史：左边选会话（200 行分块渐进加载 + rAF 搜索合并），右边微信 4.x 气泡画布（增量 DocumentFragment 前插）、搜关键词、导出。
+// 收件箱的「看上下文」走 #history?chat=…&at=…（见 openContext）。链接化、媒体缩略图也给收件箱用（linkify、mediaNode）
+import {byId, el, svgEl, toast, api, state, setupFlags, centerIn, avatarNode, fileCardNode, webUrl} from "./core.js";
+import {sessionInfo} from "./sessions.js";
 
 const PAGE = 50;  // 与后端 PAGE_SIZE 一致
+const PICKER_CHUNK = 200;
 let historyChat = "";  // 空串 = 全部会话（只能配关键词）
 // focusFromEnd：要高亮的那条是倒数第几条（从 0 起，-1 = 没有）；加载更早往前加，倒着数不变。
 // seq：每次新查询加一，回来时不是最新的那次就不用（慢的旧查询不会盖掉「看上下文」刚发的）
 const hist = {query: null, next: 0, items: [], title: "", search: false, hasMore: false, loading: false, focusFromEnd: -1, seq: 0};
 
-export function openHistory(chat) {
-  historyChat = chat;
-  renderPicker();
-  location.hash = "#history";
-  runHistory();
-}
+let pickerRows = [];
+let pickerRendered = 0;
+let pickerRaf = 0;
+let pickerObserver = null;
 
 // 收件箱的「看上下文」：打开这个会话、以 at（Unix 秒）这一秒为止的那页，高亮那条。筛选条件清掉
 export function openContext(chat, at) {
@@ -24,30 +24,99 @@ export function openContext(chat, at) {
   runHistory(false, at ? {at} : {});
 }
 
+function makePickRow(r) {
+  const li = el("li");
+  const label = el("label", "pick" + (r.chat ? "" : " pick-all"));
+  const radio = el("input");
+  radio.type = "radio";
+  radio.name = "history-chat";
+  radio.value = r.chat;
+  radio.checked = r.chat === historyChat;
+  radio.addEventListener("change", () => {
+    historyChat = r.chat;
+    if (historyChat || byId("q-keyword").value.trim()) runHistory();
+    else showHistoryHint("输入关键词，在全部会话里搜索。");
+  });
+  const kind = !r.chat ? "all" : r.username === "filehelper" ? "filehelper" : r.is_group ? "group" : "";
+  const avatar = avatarNode(r.label, kind, {unread: r.unread});
+  const body = el("span", "wx-row-body");
+  const top = el("span", "wx-row-top");
+  top.append(el("span", "pick-name", r.label));
+  if (r.time) top.append(el("span", "pick-time", r.time));
+  body.append(top);
+  const bottom = el("span", "wx-row-bottom");
+  bottom.append(el("span", "pick-sub", r.sub || " "));
+  body.append(bottom);
+  label.append(radio, avatar, body);
+  li.append(label);
+  return li;
+}
+
+function appendNextPickerChunk() {
+  const list = byId("picker-list");
+  list.querySelector(".list-sentinel")?.remove();
+  if (pickerRendered >= pickerRows.length) return;
+  const end = Math.min(pickerRows.length, pickerRendered + PICKER_CHUNK);
+  const frag = document.createDocumentFragment();
+  for (let i = pickerRendered; i < end; i++) {
+    frag.append(makePickRow(pickerRows[i]));
+  }
+  pickerRendered = end;
+  if (pickerRendered < pickerRows.length) {
+    const sentinel = el("li", "list-sentinel", `继续下滑加载其余 ${pickerRows.length - pickerRendered} 个会话…`);
+    frag.append(sentinel);
+    list.append(frag);
+    ensurePickerObserver().observe(sentinel);
+  } else {
+    list.append(frag);
+  }
+}
+
+function ensurePickerObserver() {
+  if (!pickerObserver) {
+    pickerObserver = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) appendNextPickerChunk();
+    }, {root: byId("picker-list"), rootMargin: "260px"});
+  }
+  return pickerObserver;
+}
+
 export function renderPicker() {
   const term = byId("picker-search").value.trim().toLowerCase();
-  const rows = [{chat: "", label: "全部会话", sub: "只用于关键词搜索"}]
-    .concat(state.sessions.filter((s) => !s.missing).map((s) => ({chat: s.chat || s.username, label: s.chat || s.username,
-      sub: s.last_message, time: s.time, username: s.username})))
-    .filter((r) => !r.chat || !term || (r.label + " " + r.username).toLowerCase().includes(term));
-  byId("picker-list").replaceChildren(...rows.map((r) => {
-    const li = el("li");
-    const label = el("label", "pick" + (r.chat ? "" : " pick-all"));
-    const radio = el("input");
-    radio.type = "radio";
-    radio.name = "history-chat";
-    radio.value = r.chat;
-    radio.checked = r.chat === historyChat;
-    radio.addEventListener("change", () => {
-      historyChat = r.chat;
-      if (historyChat || byId("q-keyword").value.trim()) runHistory();
-      else showHistoryHint("输入关键词，在全部会话里搜索。");
-    });
-    label.append(radio, el("span", "pick-name", r.label), el("span", "pick-time", r.time || ""));
-    if (r.sub) label.append(el("span", "pick-sub", r.sub));
-    li.append(label);
-    return li;
-  }));
+  const base = [{chat: "", label: "全部会话", sub: "用于跨会话关键词搜索", time: "", username: "", unread: 0, is_group: false}];
+  for (const s of state.sessions) {
+    if (s.missing) continue;
+    const label = s.chat || s.username;
+    const q = s._q ?? `${label} ${s.username || ""}`.toLowerCase();
+    if (!term || q.includes(term) || label === historyChat) {
+      base.push({
+        chat: label,
+        label,
+        sub: s.last_message || "",
+        time: s.time || "",
+        username: s.username || "",
+        unread: s.unread || 0,
+        is_group: Boolean(s.is_group),
+      });
+    }
+  }
+  if (historyChat && !base.some((r) => r.chat === historyChat)) {
+    base.splice(1, 0, {chat: historyChat, label: historyChat, sub: "当前选中的会话", time: "", username: historyChat, unread: 0, is_group: false});
+  }
+  pickerRows = base;
+  pickerObserver?.disconnect();
+  const list = byId("picker-list");
+  list.replaceChildren();
+  pickerRendered = 0;
+  appendNextPickerChunk();
+}
+
+function schedulePickerRender() {
+  if (pickerRaf) return;
+  pickerRaf = requestAnimationFrame(() => {
+    pickerRaf = 0;
+    renderPicker();
+  });
 }
 
 function historyQuery() {
@@ -84,10 +153,17 @@ async function runHistory(more = false, extra = {}) {
   try {
     const r = await api("history", {...query, offset});
     if (seq !== hist.seq) return;
-    Object.assign(hist, {query, title: r.title, search: r.search, hasMore: r.has_more, next: offset + r.messages.length,
-      items: more ? [...r.messages, ...hist.items] : r.messages,
-      focusFromEnd: more ? hist.focusFromEnd : Number.isInteger(r.focus) ? r.messages.length - 1 - r.focus : -1});
-    renderHistory(more);
+    const added = Array.isArray(r.messages) ? r.messages : [];
+    Object.assign(hist, {
+      query,
+      title: r.title,
+      search: r.search,
+      hasMore: r.has_more,
+      next: offset + added.length,
+      items: more ? [...added, ...hist.items] : added,
+      focusFromEnd: more ? hist.focusFromEnd : Number.isInteger(r.focus) ? added.length - 1 - r.focus : -1,
+    });
+    renderHistory(more, added);
   } catch (error) {
     if (seq !== hist.seq) return;
     if (!more) byId("history-count").textContent = "";
@@ -106,9 +182,7 @@ function settle(seq) {
   syncExport();
 }
 
-function renderHistory(keepScroll) {
-  const box = byId("results-scroll");
-  const before = box.scrollHeight - box.scrollTop;
+function updateHistoryHeader() {
   const {query, items} = hist;
   byId("history-title").textContent = hist.search ? `「${query.keyword}」· ${query.chat || "全部会话"}` : hist.title;
   byId("history-count").textContent = `已显示 ${items.length} 条` + (hist.hasMore ? "" : items.length ? " · 已到最早" : "")
@@ -116,36 +190,245 @@ function renderHistory(keepScroll) {
   byId("history-empty").hidden = items.length > 0;
   byId("history-empty").textContent = "没有符合条件的消息。";
   byId("history-more").hidden = !hist.hasMore;
-  const rows = [];
-  const focus = hist.focusFromEnd >= 0 ? items.length - 1 - hist.focusFromEnd : -1;
+}
+
+const FILE_LINE_RE = /^\[文件\]\s*(.+?)(?:（(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB))）)?\s*$/s;
+const LINK_HEAD_RE = /^\[(链接|音乐|视频|卡片)\]\s*(.+)$/;
+const MINI_LINE_RE = /^\[小程序\]\s*(.+?)(?:（([^（）]+)）)?\s*$/;
+const CHANNELS_LINE_RE = /^\[(视频号|直播)\]\s*(.+)$/;
+const SYS_LINE_RE = /^\[(?:系统|系统消息|撤回|拍一拍)\](?:\s*(.*))?$/s;
+
+export function linkGlyphSvg() {
+  const wrap = el("span", "card-glyph");
+  wrap.setAttribute("aria-hidden", "true");
+  const svg = svgEl("svg", {viewBox: "0 0 20 20", width: "18", height: "18"});
+  svg.append(svgEl("path", {
+    d: "M8.3 11.7a3.2 3.2 0 0 0 4.5 0l2.3-2.3a3.2 3.2 0 0 0-4.5-4.5L9.3 6.2m2.4 2.1a3.2 3.2 0 0 0-4.5 0l-2.3 2.3a3.2 3.2 0 0 0 4.5 4.5l1.3-1.3",
+    fill: "none", stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round",
+  }));
+  wrap.append(svg);
+  return wrap;
+}
+
+function buildParsedLinkCard(titleText, urlText, descText, sourceText, keyword) {
+  const safeUrl = webUrl(urlText);
+  const card = el(safeUrl ? "a" : "div", "card");
+  if (safeUrl) Object.assign(card, {href: safeUrl, target: "_blank", rel: "noopener noreferrer"});
+  const title = el("span", "card-title");
+  title.append(...highlight(titleText, keyword));
+  card.append(title);
+  const mid = el("div", "card-mid");
+  const desc = el("span", "card-desc");
+  desc.append(...highlight(descText || safeUrl || sourceText || "微信卡片", keyword));
+  mid.append(desc, linkGlyphSvg());
+  card.append(mid);
+  if (sourceText) card.append(el("span", "card-source", sourceText));
+  return card;
+}
+
+function buildHistoryMessageNodes(rawText, mediaMatch, keyword) {
+  const kind = mediaMatch?.[1] || "";
+  const token = mediaMatch?.[2] || "";
+
+  // 1. 微信文件卡片：[文件] 文件名.pdf（346.1 KB）
+  const fileMatch = FILE_LINE_RE.exec(rawText);
+  if (fileMatch || kind === "file") {
+    const fileName = fileMatch ? fileMatch[1].trim() : (rawText.replace(/^\[文件\]\s*/, "").trim() || "微信文件");
+    const sizeText = fileMatch?.[2] ? fileMatch[2].replace(/\s*KB$/i, "K").replace(/\s*MB$/i, "M").replace(/\s*GB$/i, "G") : "";
+    const href = kind === "file" && token ? mediaSrc("file", token) : "";
+    const wrap = el("div", "wx-bubble bare");
+    wrap.append(fileCardNode({name: fileName, sizeText, href}));
+    const out = [wrap];
+    if (kind === "absent") {
+      const note = mediaNode("absent", token);
+      if (note) out.push(note);
+    }
+    return out;
+  }
+
+  // 2. 链接 / 音乐 / 视频 / 卡片
+  const lines = rawText.split("\n");
+  const linkHead = LINK_HEAD_RE.exec(lines[0] || "");
+  if (linkHead) {
+    let headRest = linkHead[2].trim();
+    let source = linkHead[1] === "链接" ? "网页链接" : linkHead[1];
+    const srcMatch = /^(.*)（([^（）]+)）$/.exec(headRest);
+    if (srcMatch && srcMatch[1].trim()) {
+      headRest = srcMatch[1].trim();
+      source = srcMatch[2].trim();
+    }
+    const secondIsUrl = /^https?:\/\//i.test((lines[1] || "").trim());
+    const urlLine = secondIsUrl ? lines[1].trim() : "";
+    const descLine = lines.slice(secondIsUrl ? 2 : 1).join("\n").trim();
+    const wrap = el("div", "wx-bubble bare");
+    wrap.append(buildParsedLinkCard(headRest, urlLine, descLine, source, keyword));
+    return [wrap];
+  }
+
+  // 3. 小程序卡片
+  const miniMatch = MINI_LINE_RE.exec(rawText);
+  if (miniMatch) {
+    const wrap = el("div", "wx-bubble bare");
+    wrap.append(buildParsedLinkCard(miniMatch[1].trim(), "", "微信小程序", miniMatch[2]?.trim() || "小程序", keyword));
+    return [wrap];
+  }
+
+  // 4. 视频号 / 直播卡片
+  const chMatch = CHANNELS_LINE_RE.exec(lines[0] || "");
+  if (chMatch) {
+    const card = el("div", "card channels-card");
+    const grid = el("div", "card-body-grid");
+    if (kind === "finder" && token) {
+      const cover = mediaThumb("finder", token);
+      if (cover) grid.append(cover);
+    }
+    const textCol = el("div", "card-text");
+    const parts = chMatch[2].split("：");
+    const author = parts.length > 1 ? parts[0] : chMatch[1];
+    const desc = parts.length > 1 ? parts.slice(1).join("：") : chMatch[2];
+    const tNode = el("span", "card-title");
+    tNode.append(...highlight(author, keyword));
+    const dNode = el("span", "card-desc");
+    dNode.append(...highlight(desc, keyword));
+    textCol.append(tNode, dNode);
+    grid.append(textCol);
+    card.append(grid, el("span", "card-source", chMatch[1] === "直播" ? "视频号直播" : "视频号"));
+    const wrap = el("div", "wx-bubble bare");
+    wrap.append(card);
+    return [wrap];
+  }
+
+  // 5. 引用回复（正文 + \n  ↳ 回复 某人: ...）
+  const quoteIdx = rawText.indexOf("\n  ↳ ");
+  if (quoteIdx >= 0) {
+    const replyText = rawText.slice(0, quoteIdx);
+    const quoteText = rawText.slice(quoteIdx + 5).trim();
+    const bubble = el("div", "wx-bubble");
+    const body = el("p", "body");
+    body.append(...linkify(replyText, keyword));
+    bubble.append(body);
+    const quote = el("div", "wx-quote");
+    quote.append(...highlight(quoteText, keyword));
+    return [bubble, quote];
+  }
+
+  // 6. 纯表情包 / 纯图片 / 纯视频（无底框直出；若缩略图加载失败则回退气泡文字）
+  const pureMedia = (kind === "sticker" && rawText.trim() === "[表情]")
+    || (kind === "img" && /^\[图片\]/.test(rawText.trim()))
+    || (kind === "video" && /^\[视频\]/.test(rawText.trim()));
+  if (pureMedia) {
+    const fallbackBubble = el("div", "wx-bubble");
+    const fallbackBody = el("p", "body");
+    fallbackBody.append(...linkify(rawText, keyword));
+    fallbackBubble.append(fallbackBody);
+    fallbackBubble.hidden = true;
+    const mNode = kind === "sticker"
+      ? stickerImage(token, fallbackBubble, true)
+      : mediaThumb(kind, token, () => { fallbackBubble.hidden = false; });
+    const bare = el("div", "wx-bubble bare");
+    bare.append(mNode);
+    return [bare, fallbackBubble];
+  }
+
+  // 7. 常规文字气泡（可能附带语音条、缺媒体提示等）
+  const bubble = el("div", "wx-bubble");
+  const body = el("p", "body");
+  body.append(...linkify(rawText, keyword));
+  bubble.append(body);
+  if (kind) {
+    const extra = mediaNode(kind, token, body);
+    if (extra) bubble.append(extra);
+  }
+  return [bubble];
+}
+
+function historyRowNode(m, query, isSearch, isFocused) {
+  const media = MEDIA_RE.exec(m.text || "");
+  const cleanText = media ? m.text.slice(0, media.index) : (m.text || "");
+  const keyword = isSearch ? query.keyword : "";
+
+  // 系统消息 / 撤回消息：居中灰字提示
+  if ((!m.sender || m.sender === "系统") && SYS_LINE_RE.test(cleanText)) {
+    const li = el("li", "wx-sys-msg" + (isFocused ? " focus" : ""));
+    const timePart = (m.time || "").slice(11, 16);
+    li.append(...highlight((timePart ? `${timePart}  ` : "") + cleanText, keyword));
+    return li;
+  }
+
+  const sInfo = query.chat ? sessionInfo(query.chat) : null;
+  const isFileHelper = query.chat === "文件传输助手" || sInfo?.username === "filehelper";
+  const isOut = m.sender === "我" || (!m.sender && isFileHelper);
+
+  const li = el("li", "wx-msg" + (isFocused ? " focus" : ""));
+  li.dataset.side = isOut ? "out" : "in";
+
+  const senderLabel = isOut ? "我" : (m.sender || m.chat || query.chat || "微");
+  const avatar = avatarNode(senderLabel, isOut ? "self" : (isFileHelper && !m.sender ? "filehelper" : ""), {small: true});
+
+  const col = el("div", "wx-msg-col");
+  const meta = el("div", "msg-meta");
+  const showSender = !isOut && m.sender && m.sender !== query.chat;
+  if (showSender) meta.append(el("b", "", m.sender));
+  if (isSearch && !query.chat && m.chat) meta.append(el("span", "chat-tag", m.chat));
+  const timeStr = (m.time || "").slice(11, 16) || (m.time || "").slice(11) || m.time || "";
+  if (timeStr) meta.append(el("time", "", timeStr));
+  if (meta.childNodes.length) col.append(meta);
+
+  const parts = el("div", "wx-parts");
+  parts.append(...buildHistoryMessageNodes(cleanText, media, keyword));
+  col.append(parts);
+
+  li.append(avatar, col);
+  return li;
+}
+
+function buildHistoryFragment(slice, focusIndex = -1) {
+  const frag = document.createDocumentFragment();
   let focusRow = null;
   let day = "";
-  for (const [i, m] of items.entries()) {
+  let lastDay = "";
+  for (let i = 0; i < slice.length; i++) {
+    const m = slice[i];
     const date = (m.time || "").slice(0, 10);
     if (date && date !== day) {
       day = date;
-      rows.push(el("li", "day", date));
+      lastDay = date;
+      const dayLi = el("li", "day", date);
+      dayLi.dataset.day = date;
+      frag.append(dayLi);
     }
-    const li = el("li");
-    const meta = el("div", "meta");
-    if (m.sender) meta.append(el("b", "", m.sender));
-    meta.append((m.time || "").slice(11) || m.time || "");
-    if (hist.search && !query.chat && m.chat) meta.append(el("span", "chat-tag", m.chat));
-    const media = MEDIA_RE.exec(m.text);
-    const body = el("p", "body");
-    body.append(...linkify(media ? m.text.slice(0, media.index) : m.text, hist.search ? query.keyword : ""));
-    li.append(meta, body);
-    if (media) li.append(mediaNode(media[1], media[2], body));
-    if (i === focus) {
-      li.classList.add("focus");
-      focusRow = li;
-    }
-    rows.push(li);
+    const li = historyRowNode(m, hist.query, hist.search, i === focusIndex);
+    if (i === focusIndex) focusRow = li;
+    frag.append(li);
   }
-  byId("history-list").replaceChildren(...rows);
-  // 新查询停在最新一条（从收件箱来的停在高亮那条，放到中间）；加载更早时保持当前看到的位置不跳
-  box.scrollTop = keepScroll ? box.scrollHeight - before : box.scrollHeight;
-  if (focusRow && !keepScroll) centerIn(box, focusRow);
+  return {frag, focusRow, lastDay};
+}
+
+function renderHistory(keepScroll, added = []) {
+  const box = byId("results-scroll");
+  const list = byId("history-list");
+  const before = box.scrollHeight - box.scrollTop;
+  updateHistoryHeader();
+
+  // P7 增量前插：「加载更早」只把新拿到的 added 放进 DocumentFragment prepend 到顶部，不动已有 DOM 节点
+  if (keepScroll && list.childElementCount > 0) {
+    if (added.length > 0) {
+      const firstEl = list.firstElementChild;
+      const {frag, lastDay} = buildHistoryFragment(added, -1);
+      if (lastDay && firstEl?.classList.contains("day") && firstEl.dataset.day === lastDay) {
+        firstEl.remove();
+      }
+      list.prepend(frag);
+    }
+    box.scrollTop = box.scrollHeight - before;
+    return;
+  }
+
+  const focus = hist.focusFromEnd >= 0 ? hist.items.length - 1 - hist.focusFromEnd : -1;
+  const {frag, focusRow} = buildHistoryFragment(hist.items, focus);
+  list.replaceChildren(frag);
+  box.scrollTop = box.scrollHeight;
+  if (focusRow) centerIn(box, focusRow);
 }
 
 // 图片、视频、表情消息末尾的 ⟦img:路径⟧ 之类标记换成缩略图（见 wechat_cli_plus.install_media）。
@@ -187,17 +470,21 @@ function fileLink(token) {
 }
 
 // 表情直接按原大小显示，不用点开；取到了就把「[表情]」这行字藏起来
-function stickerImage(token, body) {
+function stickerImage(token, body, alwaysShowOnErr = false) {
   const img = el("img", "sticker");
   img.alt = "[表情]";
   img.loading = "lazy";
   img.decoding = "async";
-  img.addEventListener("load", () => { if (body.textContent.trim() === "[表情]") body.hidden = true; });
-  img.addEventListener("error", () => { img.remove(); body.hidden = false; });
+  img.addEventListener("load", () => { if (body && body.textContent.trim() === "[表情]") body.hidden = true; });
+  img.addEventListener("error", () => {
+    img.remove();
+    if (body && (alwaysShowOnErr || body.textContent)) body.hidden = false;
+  });
   img.src = mediaSrc("sticker", token);
   return img;
 }
-function mediaThumb(kind, path) {
+
+function mediaThumb(kind, path, onError = null) {
   const src = (v) => mediaSrc(kind, path, v);
   const button = el("button", "media-thumb");
   button.type = "button";
@@ -207,7 +494,10 @@ function mediaThumb(kind, path) {
   img.alt = "";
   img.loading = "lazy";
   img.decoding = "async";
-  img.addEventListener("error", () => button.remove());
+  img.addEventListener("error", () => {
+    button.remove();
+    if (onError) onError();
+  });
   img.src = src("thumb");
   button.append(img);
   button.addEventListener("click", () => openMedia(kind, src("full")));
@@ -317,7 +607,7 @@ async function exportLinks() {
 }
 
 export function init() {
-  byId("picker-search").addEventListener("input", renderPicker);
+  byId("picker-search").addEventListener("input", schedulePickerRender);
   byId("media-dialog").addEventListener("close", () => byId("media-stage").replaceChildren());
   byId("history-form").addEventListener("submit", (event) => {
     event.preventDefault();

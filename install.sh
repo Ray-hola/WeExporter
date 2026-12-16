@@ -37,5 +37,5 @@ mkdir -p .local && chmod 700 .local
 echo
 echo "安装完成。下一步："
 echo "  1. 打开并登录微信"
-echo "  2. 运行 ./start.sh 打开控制台，在「① 初始化」里点「提取密钥」"
+echo "  2. 运行 ./start.sh 打开控制台，按设置向导完成授权和密钥提取"
 echo "     （也可以先在终端运行 ./init.sh 提取密钥，需要输入本机密码）"

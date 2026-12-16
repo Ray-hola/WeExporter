@@ -27,7 +27,7 @@
 3. 从「应用程序」里双击打开。**第一次会被 macOS 拦住**：先点掉提示（不要点「移到废纸篓」），
    再到「系统设置 → 隐私与安全性」，往下找到说「微信监控转发」被阻止的那一行，点「仍要打开」，输入开机密码，再按提示点「打开」。
    这是因为 app 没有 Apple 开发者账号的签名和公证（用的是 ad-hoc 签名），macOS 对这样的 app 第一次打开一律拦；放行一次之后正常打开。
-   每下载一个新版本，这一步要再做一遍。
+   这是首次从浏览器下载未公证 app 时的系统门禁；后续通过应用内自动更新升级时不会附加浏览器隔离标记，无需再走「仍要打开」。
 4. 打开后窗口里是**设置向导**，一步一步来，每步一个按钮：
    1. 完全磁盘访问权限：给「微信监控转发」，它才能读微信的数据目录。
    2. App 管理权限：给「微信监控转发」，它才能对微信重新签名、更新微信。macOS 事先查不了这一项，所以先显示「未确认」，重签或更新成功过一次才算通过。
@@ -38,7 +38,7 @@
    7. 读到消息：真读一次会话列表，成功就出现「开始使用」，进收件箱。
 5. **更新 app 之后，macOS 会忘掉它的权限**（完全磁盘访问权限、App 管理）：新版本的 ad-hoc 签名和旧的不是同一个。
    菜单栏图标会提示「设置需要处理」，点开窗口直接到向导，带着你重新授权；系统设置里已有旧的「微信监控转发」条目的话，先删掉再加。
-   设置、收件箱和密钥不在 app 里，更新不会丢。有新版本时菜单和「设置」里写「有新版本 x.y.z」，链到 Release 页，不会自动下载安装。
+   设置、收件箱和密钥不在 app 里，更新不会丢。发行版默认后台追踪 GitHub Release、自动下载并做 SHA-256 与签名五重核验（不会无人值守强行重启打断监控），就绪后在菜单栏或「设置 → 通用 → 版本与更新」点「重启并更新」（或「一键更新」）即可原子替换并重启；源码运行时只提示新版本和 Release 页，不覆盖本地代码。
 
 向导每一步怎么判、失败时怎么办，见下面「控制台」里的「设置向导」。想自己改代码、从源码跑，看下一节。
 
@@ -453,9 +453,11 @@ scripts/build_release.sh <版本>      # 出 dist/WeExporter-<版本>.zip 和 di
 - `wechat_monitor.py`：监控引擎（监控组、每组刷新间隔、轮询会话、取增量、放进每个目的地的发件流、写收件箱和提醒事件、定期清理、重启后接着监控）。
 - `wechat_settings.py`：全局设置（刷新间隔、保留多久、存放位置、提醒、开机启动），存 `.local/settings.json`，读写都校验。
 - `wechat_inbox.py`：收件箱的本地数据库（`.local/inbox.db`：消息、所属组、已读、收藏、投递结果、给菜单栏 app 拉的事件）。
-- `weexporter_web.py`：本机 HTTP 控制台。`web/`：前端，页面逻辑按页拆成 `web/js/` 里的 ES 模块（跟随系统浅色 / 深色）。
+- `wechat_fastdb.py`：CommonCrypto 批量页解密、APFS 零拷贝克隆与增量 WAL 帧补丁缓存（`FastDBCache`），以及进程内持久化只读查询引擎。
+- `wechat_updater.py`：追踪 GitHub Release 的自动更新状态机（`ETag` 轮询、后台流式下载、`.sha256` 与签名自检核验、同卷原子替换 / 管理员权限回退、等待旧进程退出后自动重启）。
+- `weexporter_web.py`：本机 HTTP 控制台。`web/`：前端，对齐 macOS 微信 4.x 三栏浅色界面，页面逻辑按页拆成 `web/js/` 里的 ES 模块。
 - `tests/test_console.py`：后端单测，用 `tests/stub-wechat-cli` 假装微信数据，不碰真实微信：`python3 tests/test_console.py`；
-  `tests/test_settings.py`、`tests/test_inbox.py` 分别测全局设置和收件箱，跑法相同；
+  `tests/test_settings.py`、`tests/test_inbox.py`、`tests/test_fastdb.py`、`tests/test_updater.py` 分别测全局设置、收件箱、增量解密缓存与自动更新，跑法相同；
   `tests/test_sources.py`、`test_outbox.py`、`test_destinations.py`、`test_feed.py`、`test_sender.py`、`test_backfill.py`、`test_monitor.py` 测来源层、发件流、推送、拉取口、发送线程、回填和监控，跑法相同。
   `tests/test_setup.py`、`test_wxapp.py`、`test_privileged.py`、`test_keys.py`、`test_diagnose.py`、`test_release_tools.py` 测设置向导、微信 app、管理员脚本、4.2.x 密钥提取、诊断去敏和发版小工具，跑法相同；都不碰真的微信、`~/.wechat-cli` 和 `/Applications/WeChat.app`，不联网，不跑 `sudo`。
 - `weexporter_cli.py`：命令行入口（`we-exporter`），以及前哨链接网关的请求、keychain 等（被 `wechat_destinations` 复用）。
@@ -466,7 +468,7 @@ scripts/build_release.sh <版本>      # 出 dist/WeExporter-<版本>.zip 和 di
 - `wechat_records.py`：消息 JSON 的出口：按天的 JSONL、`/api/messages`、导出 zip、推给目的地的记录，以及台北时间的工具（记录本身由 `wechat_cli_plus` 生成）。
 - `wechat_setup.py`：设置向导的核心：七步怎么判、动作怎么跑（一次一步，后台线程）、每次运行的日志、App 管理权限等的小状态文件；页面在 `web/js/setup.js`。
 - `wechat_wxapp.py`：微信这个 app 本身：已装版本和签名、腾讯官网的最新版本、下载和校验安装包（大小、bundle ID、签名和 Team ID、公证）、进程和账号目录、退出和打开。
-- `wechat_privileged.py`：以管理员身份跑的固定脚本：对微信重新签名、用新的 `WeChat.app` 替换旧的（经系统密码框，参数只有固定的路径）。
+- `wechat_privileged.py`：以管理员身份跑的固定脚本：对微信重新签名、用新的 `WeChat.app` 或新版本 `微信监控转发.app` 原子替换旧包（经系统密码框，参数只有固定的路径）。
 - `wechat_keys.py`：以管理员身份跑的提取密钥脚本：自动挑和编译器版本匹配的 macOS SDK，调用 `vendor/weflow-dbkey/` 扫描微信进程内存并转成 `~/.wechat-cli/all_keys.json`（明文密钥不进输出和日志）。
 - `wechat_diagnose.py`：把命令的输出认成「原因 + 下一步」，给文字去敏，拼出诊断报告。
 - `VERSION`：app 的版本号，发行版写进 `Info.plist`，tag 是 `v<版本>`。

@@ -129,13 +129,22 @@ class Setup:
         self._read = None  # 「读到消息」的缓存：(时间, 错误文字；None 是读到了)
         self._read_gen = 0  # 每次运行收尾加 1：在途的旧 _read_check 不能把过期结果写回缓存
         self._checked = None  # 最近一次 steps() 现查的结论 {key: state}（不叠 running），done() 用
+        had_state_file = self.state_file.exists()
         self._state = self._load()
         # 上次控制台退出时还在跑的（app 退出、密码框还开着）：不能一直挂在「进行中」
         stale = [r for r in self._state["runs"].values() if r.get("state") == "running"]
         for rec in stale:
             rec.update(state="failed", ended=_taipei(self.now()), cause=RESTARTED, next="需要的话再点一次")
             self._append(rec, f"结束 {rec['ended']} · {RESTARTED}")
-        if stale:
+        cur_ver = app_version()
+        prev_ver = self._state.get("last_app_version")
+        ver_changed = isinstance(prev_ver, str) and bool(prev_ver) and bool(cur_ver) and prev_ver != cur_ver
+        if ver_changed:
+            for k in ("appmgmt_ok", "appmgmt_ok_version", "appmgmt_failed", "appmgmt_run"):
+                self._state.pop(k, None)
+        if cur_ver:
+            self._state["last_app_version"] = cur_ver
+        if stale or ver_changed or (had_state_file and bool(cur_ver) and prev_ver != cur_ver):
             with self._lock:
                 try:
                     self._save()
@@ -189,11 +198,27 @@ class Setup:
         except OSError:
             put("disk", "unknown", "微信还没登录过，登录后再查", "open")
 
-        # 2 App 管理：事先查不了，看重签、更新的结果（同一时刻的两条按失败算）
-        ok_at, failed_at = _num(st.get("appmgmt_ok")), _num(st.get("appmgmt_failed"))
+        # 2 App 管理：事先查不了，看重签、更新的结果（同一时刻的两条按失败算）；ad-hoc 升级后 cdhash 变了要按当前版本复核
+        cur_ver = app_version()
+        with self._lock:
+            last_ver = st.get("last_app_version")
+            if isinstance(last_ver, str) and last_ver and cur_ver and last_ver != cur_ver:
+                for k in ("appmgmt_ok", "appmgmt_ok_version", "appmgmt_failed", "appmgmt_run"):
+                    st.pop(k, None)
+                st["last_app_version"] = cur_ver
+                try:
+                    self._save()
+                except OSError:
+                    pass
+                last_ver = cur_ver
+            ok_ver = st.get("appmgmt_ok_version")
+            raw_ok = _num(st.get("appmgmt_ok"))
+            ok_at = raw_ok if (ok_ver == cur_ver or (ok_ver is None and (not last_ver or last_ver == cur_ver))) else None
+            failed_at = _num(st.get("appmgmt_failed"))
+            failed_run = st.get("appmgmt_run") if st.get("appmgmt_run") in st["runs"] else None
         if failed_at is not None and (ok_at is None or failed_at >= ok_at):
             put("appmgmt", "failed", "macOS 不让改微信", "open", APPMGMT_CAUSE)
-            out["appmgmt"]["run_id"] = st.get("appmgmt_run") if st.get("appmgmt_run") in st["runs"] else None
+            out["appmgmt"]["run_id"] = failed_run
         elif ok_at is not None:
             put("appmgmt", "ok", "重签或更新微信成功过")
         else:
@@ -521,6 +546,34 @@ class Setup:
         finally:
             self._finish(rec, ok, code, fail)
 
+    def _note_appmgmt(self, ok: bool, ts: float | None = None, run_id: str | None = None) -> None:
+        """记下一次 App 管理权限结论（调用方拿着 self._lock）。成功时绑定当前 app_version()。"""
+        stamp = self.now() if ts is None else ts
+        cur_ver = app_version()
+        if cur_ver:
+            self._state["last_app_version"] = cur_ver
+        if ok:
+            self._state["appmgmt_ok"] = stamp
+            self._state["appmgmt_ok_version"] = cur_ver
+        else:
+            self._state["appmgmt_failed"], self._state["appmgmt_run"] = stamp, run_id
+
+    def clear_appmgmt(self) -> None:
+        """应用升级后 ad-hoc cdhash 变化导致旧的 App 管理授权失效，重置回未确认状态。"""
+        with self._lock:
+            changed = any(k in self._state for k in ("appmgmt_ok", "appmgmt_ok_version", "appmgmt_failed", "appmgmt_run"))
+            for k in ("appmgmt_ok", "appmgmt_ok_version", "appmgmt_failed", "appmgmt_run"):
+                self._state.pop(k, None)
+            cur_ver = app_version()
+            if cur_ver and self._state.get("last_app_version") != cur_ver:
+                self._state["last_app_version"] = cur_ver
+                changed = True
+            if changed:
+                try:
+                    self._save()
+                except OSError:
+                    pass
+
     def _finish(self, rec: dict, ok: bool, code: int, fail: _Fail | None) -> None:
         cause = nxt = tail = ""
         appmgmt = False
@@ -545,9 +598,9 @@ class Setup:
             with self._lock:
                 rec.update(state="ok" if ok else "failed", ended=_taipei(ended), code=code, cause=cause, next=nxt, tail=tail)
                 if ok and rec["action"] in ("update", "resign"):
-                    self._state["appmgmt_ok"] = ended
+                    self._note_appmgmt(True, ended)
                 if appmgmt:
-                    self._state["appmgmt_failed"], self._state["appmgmt_run"] = ended, rec["run_id"]
+                    self._note_appmgmt(False, ended, rec["run_id"])
                 self._running = None
                 self._read = None  # 跑完任何一步都重新读一次消息
                 self._read_gen += 1

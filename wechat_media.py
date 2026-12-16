@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import base64
-from collections import Counter
+from collections import Counter, OrderedDict
 import ctypes
 from datetime import datetime
 import hashlib
@@ -31,6 +31,8 @@ import re
 import struct
 import subprocess
 import sys
+import threading
+import time
 from urllib.parse import urlsplit
 import urllib.request
 import wave
@@ -137,34 +139,83 @@ def _xor_table(k: int | None) -> bytes:
     return bytes(i ^ (k or 0) for i in range(256))
 
 
-# ---------- 密钥 ----------
+# ---------- 密钥与目录/缩略图缓存 ----------
+
+_CACHE_LOCK = threading.Lock()
+_key_cache: tuple[tuple[Path, int, int], tuple[bytes, int | None] | None] | None = None
+_msg_dir_cache: tuple[tuple[Path, int, int], Path | None] | None = None
+
+DIR_TTL = 2.0
+_MONTH_DIRS_CACHE: dict[Path, tuple[float, int, list[str]]] = {}
+_DIR_FILES_CACHE: dict[Path, tuple[float, int, frozenset[str]]] = {}
+
+THUMB_LRU_MAX = 64
+THUMB_LRU_BYTES = 16 * 1024 * 1024
+_THUMB_LOCK = threading.Lock()
+_THUMB_LRU: OrderedDict[tuple, tuple[bytes, str]] = OrderedDict()
+_thumb_bytes = 0
+
 
 def load_key() -> tuple[bytes, int | None] | None:
+    global _key_cache
+    kf = KEY_FILE
     try:
-        data = json.loads(KEY_FILE.read_text())
+        st = kf.stat()
+    except OSError:
+        return None
+    sig = (kf, st.st_mtime_ns, st.st_ino)
+    with _CACHE_LOCK:
+        if _key_cache is not None and _key_cache[0] == sig:
+            return _key_cache[1]
+    try:
+        data = json.loads(kf.read_text())
         aes, xor = data["aes"].encode("ascii"), data.get("xor")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
-    if len(aes) != 16 or not (xor is None or type(xor) is int and 0 <= xor <= 255):
-        return None
-    return aes, xor
+        res = None
+    else:
+        if len(aes) != 16 or not (xor is None or type(xor) is int and 0 <= xor <= 255):
+            res = None
+        else:
+            res = (aes, xor)
+    with _CACHE_LOCK:
+        _key_cache = (sig, res)
+    return res
 
 
 def save_key(aes: bytes, xor: int | None) -> None:
+    global _key_cache
     STATE_DIR.mkdir(mode=0o700, exist_ok=True)
     tmp = KEY_FILE.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump({"aes": aes.decode("ascii"), "xor": xor}, f)
     os.replace(tmp, KEY_FILE)
+    with _CACHE_LOCK:
+        _key_cache = None
 
 
 def msg_dir(db_dir: str = "") -> Path | None:
+    global _msg_dir_cache
     if not db_dir:
+        cf = CONFIG_FILE
         try:
-            db_dir = json.loads(CONFIG_FILE.read_text())["db_dir"]
-        except (OSError, ValueError, KeyError, TypeError):
+            st = cf.stat()
+        except OSError:
             return None
+        sig = (cf, st.st_mtime_ns, st.st_ino)
+        with _CACHE_LOCK:
+            if _msg_dir_cache is not None and _msg_dir_cache[0] == sig:
+                return _msg_dir_cache[1]
+        try:
+            db_dir = json.loads(cf.read_text())["db_dir"]
+        except (OSError, ValueError, KeyError, TypeError):
+            with _CACHE_LOCK:
+                _msg_dir_cache = (sig, None)
+            return None
+        res = Path(db_dir).parent / "msg"
+        with _CACHE_LOCK:
+            _msg_dir_cache = (sig, res)
+        return res
     return Path(db_dir).parent / "msg"
 
 
@@ -290,34 +341,88 @@ def months(ts: int) -> list:
 
 
 def month_dirs(base: Path) -> list:
-    """base 下所有「年-月」目录名，新的在前。"""
+    """base 下所有「年-月」目录名，新的在前（带 2s + mtime_ns 缓存）。"""
     try:
-        return sorted((d.name for d in base.iterdir() if MONTH.fullmatch(d.name)), reverse=True)
+        st = os.stat(base)
     except OSError:
         return []
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _MONTH_DIRS_CACHE.get(base)
+        if cached is not None and now < cached[0] and cached[1] == st.st_mtime_ns:
+            return cached[2]
+    try:
+        with os.scandir(base) as it:
+            res = sorted((e.name for e in it if MONTH.fullmatch(e.name) and e.is_dir()), reverse=True)
+    except OSError:
+        return []
+    with _CACHE_LOCK:
+        if len(_MONTH_DIRS_CACHE) >= 1024:
+            _MONTH_DIRS_CACHE.clear()
+        _MONTH_DIRS_CACHE[base] = (now + DIR_TTL, st.st_mtime_ns, res)
+    return res
+
+
+def _dir_files(folder: Path) -> frozenset[str]:
+    """folder 下普通文件名的集合（2s TTL + mtime_ns 校验），把大量逐后缀 stat 降为 O(1) 集合查找。"""
+    try:
+        st = os.stat(folder)
+    except OSError:
+        return frozenset()
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _DIR_FILES_CACHE.get(folder)
+        if cached is not None and now < cached[0] and cached[1] == st.st_mtime_ns:
+            return cached[2]
+    try:
+        with os.scandir(folder) as it:
+            names = frozenset(e.name for e in it if e.is_file())
+    except OSError:
+        return frozenset()
+    with _CACHE_LOCK:
+        if len(_DIR_FILES_CACHE) >= 2048:
+            _DIR_FILES_CACHE.clear()
+        _DIR_FILES_CACHE[folder] = (now + DIR_TTL, st.st_mtime_ns, names)
+    return names
 
 
 def locate(msg: Path, chat: str, ts: int, md5s, kind: str, all_months: bool = False) -> str | None:
     """消息 → 媒体文件不带后缀的相对路径；找不到返回 None。md5s 是候选文件名。
     all_months=True 时不限消息当月前后，找这个会话（视频是整个 video 目录）的所有月份。"""
+    unique_md5s = list(dict.fromkeys(md5s))
+    if not unique_md5s:
+        return None
     chat_hash = hashlib.md5(chat.encode()).hexdigest()
     base = msg / "attach" / chat_hash if kind == "img" else msg / "video"
-    for md5 in dict.fromkeys(md5s):
-        for month in month_dirs(base) if all_months else months(ts):
-            if kind == "img":
-                rel, suffixes = f"attach/{chat_hash}/{month}/Img/{md5}", THUMB_FIRST
-            else:
-                rel, suffixes = f"video/{month}/{md5}", (".mp4", "_thumb.jpg")
-            if any((msg / (rel + s)).is_file() for s in suffixes):
-                return rel
+    cand_months = month_dirs(base) if all_months else months(ts)
+    if not cand_months:
+        return None
+    suffixes = THUMB_FIRST if kind == "img" else (".mp4", "_thumb.jpg")
+    month_sets = {
+        m: _dir_files((base / m / "Img") if kind == "img" else (base / m))
+        for m in cand_months
+    }
+    for md5 in unique_md5s:
+        for month in cand_months:
+            files = month_sets[month]
+            if files and any((md5 + s) in files for s in suffixes):
+                return f"attach/{chat_hash}/{month}/Img/{md5}" if kind == "img" else f"video/{month}/{md5}"
     return None
 
 
 def image(msg: Path, rel: str, full: bool, key) -> tuple:
-    """解密后的图片 (字节, MIME)。浏览器显示不了的（如微信的 wxgf 格式）换下一个版本。"""
+    """解密后的图片 (字节, MIME)。浏览器显示不了的（如微信的 wxgf 格式）换下一个版本。缩略图走 64 项 / <=16 MB 的线程安全 LRU。"""
+    global _thumb_bytes
     if not IMG.fullmatch(rel):
         raise MediaError("路径不对")
     aes, xor = key or (None, None)
+    lru_key = (str(msg), rel, aes, xor) if not full else None
+    if lru_key is not None:
+        with _THUMB_LOCK:
+            hit = _THUMB_LRU.get(lru_key)
+            if hit is not None:
+                _THUMB_LRU.move_to_end(lru_key)
+                return hit
     for suffix in FULL_FIRST if full else THUMB_FIRST:
         path = msg / (rel + suffix)
         try:
@@ -328,6 +433,16 @@ def image(msg: Path, rel: str, full: bool, key) -> tuple:
             continue
         mime = sniff(raw)
         if mime:
+            if lru_key is not None and 0 < len(raw) <= THUMB_LRU_BYTES // 2:
+                with _THUMB_LOCK:
+                    old = _THUMB_LRU.pop(lru_key, None)
+                    if old is not None:
+                        _thumb_bytes -= len(old[0])
+                    while _THUMB_LRU and (len(_THUMB_LRU) >= THUMB_LRU_MAX or _thumb_bytes + len(raw) > THUMB_LRU_BYTES):
+                        _, evicted = _THUMB_LRU.popitem(last=False)
+                        _thumb_bytes -= len(evicted[0])
+                    _THUMB_LRU[lru_key] = (raw, mime)
+                    _thumb_bytes += len(raw)
             return raw, mime
     raise MediaError("图片不存在或解不开")
 
@@ -485,8 +600,9 @@ def file_token(msg: Path, ts: int, title: str, all_months: bool = False) -> str 
     name = (title or "").strip()
     if not _plain_name(name):
         return None
-    for month in month_dirs(msg / "file") if all_months else months(ts):
-        if (msg / "file" / month / name).is_file():
+    file_base = msg / "file"
+    for month in month_dirs(file_base) if all_months else months(ts):
+        if name in _dir_files(file_base / month):
             return f"{month}/{_b64(name)}"
     return None
 

@@ -106,6 +106,10 @@ class Outbox:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._lock = threading.Lock()
+        self._conn_lock = threading.Lock()
+        self._tls = threading.local()
+        self._conns: dict[int, tuple[tuple, sqlite3.Connection]] = {}
+        self.version = 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():  # 先按 600 建出空文件，WAL 的附属文件才不会比它宽松
             os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600))
@@ -118,21 +122,96 @@ class Outbox:
             db.execute("UPDATE batches SET status = 'pending' WHERE status = 'sending'")  # 上次发到一半就退出的，重发（batch_id 不变，接收端认得）
         os.chmod(self.path, 0o600)
 
+    def close(self) -> None:
+        """关掉当前实例各线程缓存的持久连接。"""
+        with self._conn_lock:
+            items = list(self._conns.values())
+            self._conns.clear()
+        self._tls = threading.local()
+        for _, conn in items:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def _file_ident(self, target: Path) -> tuple | None:
+        try:
+            st = os.stat(target)
+            return (str(target), st.st_dev, st.st_ino, id(sqlite3.connect))
+        except OSError:
+            return None
+
+    def _drop_thread_conn(self) -> None:
+        tid = threading.get_ident()
+        entry = getattr(self._tls, "entry", None)
+        self._tls.entry = None
+        with self._conn_lock:
+            popped = self._conns.pop(tid, None)
+        for item in (entry, popped):
+            if item is not None:
+                try:
+                    item[1].close()
+                except sqlite3.Error:
+                    pass
+
+    def _get_conn(self) -> sqlite3.Connection:
+        target = Path(self.path)
+        ident = self._file_ident(target)
+        entry = getattr(self._tls, "entry", None)
+        if entry is not None:
+            if ident is not None and entry[0] == ident:
+                return entry[1]
+            self._drop_thread_conn()
+        conn = sqlite3.connect(target, timeout=10, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            for pragma in (
+                "PRAGMA journal_mode=WAL",
+                "PRAGMA synchronous=NORMAL",
+                "PRAGMA temp_store=MEMORY",
+                "PRAGMA cache_size=-8000",
+            ):
+                try:
+                    conn.execute(pragma)
+                except sqlite3.OperationalError:
+                    pass
+        except BaseException:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            raise
+        new_ident = self._file_ident(target) or (str(target), -1, -1, id(sqlite3.connect))
+        pair = (new_ident, conn)
+        self._tls.entry = pair
+        with self._conn_lock:
+            old = self._conns.pop(threading.get_ident(), None)
+            self._conns[threading.get_ident()] = pair
+        if old is not None and old[1] is not conn:
+            try:
+                old[1].close()
+            except sqlite3.Error:
+                pass
+        return conn
+
     @contextmanager
     def _db(self, write: bool = False):
-        """新开一个连接；正常退出提交、出错回滚。写操作先拿锁、再 BEGIN IMMEDIATE：「先查有没有、再写」在一个事务里，
-        别的进程、别的 Outbox 对象同时写也不会插进中间。WAL 是存在库文件里的，写的连接设一次就够。"""
+        """线程本地持久连接；正常退出提交、出错回滚。写操作先拿锁、再 BEGIN IMMEDIATE：「先查有没有、再写」在一个事务里，
+        别的进程、别的 Outbox 对象同时写也不会插进中间。"""
         with self._lock if write else nullcontext():
-            conn = sqlite3.connect(self.path, timeout=5)
+            conn = self._get_conn()
             try:
-                conn.row_factory = sqlite3.Row
+                if conn.in_transaction:
+                    conn.rollback()
                 if write:
-                    conn.execute("PRAGMA journal_mode=WAL")
                     conn.execute("BEGIN IMMEDIATE")
                 with conn:
                     yield conn
-            finally:
-                conn.close()
+                if write:
+                    self.version += 1
+            except (sqlite3.DatabaseError, OSError):
+                self._drop_thread_conn()
+                raise
 
     # —— 入队 ——
 
@@ -146,14 +225,22 @@ class Outbox:
         if kind not in KINDS:
             raise ValueError("kind 只能是 " + " / ".join(KINDS))
         with self._db(write=True) as db:
-            fresh, seen = [], set()
+            candidates, seen = [], set()
             for r in records:
                 rid = r.get("id") if isinstance(r, dict) else None
                 if not isinstance(rid, str) or rid in seen:
                     continue
                 seen.add(rid)
-                if not db.execute("SELECT 1 FROM items WHERE dest_id = ? AND record_id = ?", (dest["id"], rid)).fetchone():
-                    fresh.append(r)
+                candidates.append(r)
+            existing = set()
+            for part, marks in _chunks([r["id"] for r in candidates]):
+                existing.update(
+                    row[0] for row in db.execute(
+                        f"SELECT record_id FROM items WHERE dest_id = ? AND record_id IN ({marks})",
+                        (dest["id"], *part),
+                    )
+                )
+            fresh = [r for r in candidates if r["id"] not in existing]
             if links_mode(dest):
                 return self._enqueue_links(db, dest, group, fresh, kind, now)
             return self._enqueue_records(db, dest, group, fresh, kind, source_id, now)
@@ -429,6 +516,43 @@ class Outbox:
                               (dest_id, time.time())).fetchone()
         return {"queued": queued, "parked": parked, "last_sent": None if last is None else datetime.fromtimestamp(last, TAIPEI).strftime(TIME_FMT),
                 "hold": None if hold is None else {"until": hold["until"], "reason": hold["reason"], "permanent": bool(hold["permanent"])}}
+
+    def statuses(self, dest_ids: list[str]) -> dict[str, dict]:
+        """单次连接、分组聚合查询多个目的地的发件状态（供 /api/outbox 用，消除 N+1 打开连接和查询）。"""
+        unique = list(dict.fromkeys(dest_ids))
+        out = {did: {"queued": 0, "parked": [], "last_sent": None, "hold": None} for did in unique}
+        if not unique:
+            return out
+        now = time.time()
+        with self._db() as db:
+            for part, marks in _chunks(unique):
+                for row in db.execute(
+                    f"SELECT dest_id, COUNT(*) AS n FROM batches WHERE dest_id IN ({marks}) AND status IN ('pending', 'sending') GROUP BY dest_id",
+                    part,
+                ):
+                    out[row["dest_id"]]["queued"] = row["n"]
+                for row in db.execute(
+                    f"SELECT dest_id, batch_id, seq, n, last_error, created FROM batches WHERE dest_id IN ({marks}) AND status = 'parked' ORDER BY seq",
+                    part,
+                ):
+                    out[row["dest_id"]]["parked"].append({
+                        "batch_id": row["batch_id"], "seq": row["seq"], "count": row["n"],
+                        "reason": row["last_error"], "created": row["created"],
+                    })
+                for row in db.execute(
+                    f"SELECT dest_id, MAX(done_at) AS last FROM batches WHERE dest_id IN ({marks}) AND status IN ('sent', 'acked') GROUP BY dest_id",
+                    part,
+                ):
+                    if row["last"] is not None:
+                        out[row["dest_id"]]["last_sent"] = datetime.fromtimestamp(row["last"], TAIPEI).strftime(TIME_FMT)
+                for row in db.execute(
+                    f"SELECT dest_id, until, reason, permanent FROM holds WHERE dest_id IN ({marks}) AND (permanent = 1 OR until > ?)",
+                    (*part, now),
+                ):
+                    out[row["dest_id"]]["hold"] = {
+                        "until": row["until"], "reason": row["reason"], "permanent": bool(row["permanent"]),
+                    }
+        return out
 
     # —— 清理 ——
 

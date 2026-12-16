@@ -374,14 +374,155 @@ check("replace 遇 BaseException（KeyboardInterrupt）→ 废纸篓回滚恢复
       (caught_kb, holder_seen, list(trash.iterdir())))
 
 
+# ---------- replace_self (微信监控转发.app 自更新) ----------
+SELF_ID = "io.github.Ray-hola.weexporter".lower()
+
+
+def fake_self_app(folder: Path, version: str, marker: str, bundle_id: str = SELF_ID, name: str = "微信监控转发.app") -> Path:
+    app_p = folder / name
+    (app_p / "Contents").mkdir(parents=True)
+    with open(app_p / "Contents" / "Info.plist", "wb") as f:
+        plistlib.dump({"CFBundleIdentifier": bundle_id, "CFBundleShortVersionString": version}, f)
+    (app_p / "Contents" / "marker").write_text(marker)
+    return app_p
+
+
+def fake_self_runner(codesign_rc=0, ditto_fail=False):
+    calls, modes = [], []
+
+    def run_fn(argv, **kw):
+        calls.append(list(argv))
+        if argv[0] == "/usr/bin/ditto":
+            modes.append(Path(argv[2]).parent.stat().st_mode & 0o777)
+            shutil.copytree(argv[1], argv[2])
+            if ditto_fail:
+                raise OSError("磁盘空间不足")
+            return done(argv)
+        if argv[:3] == ["/usr/bin/xattr", "-drs", "com.apple.quarantine"]:
+            return done(argv)
+        if argv[:4] == ["/usr/bin/codesign", "--verify", "--deep", "--strict"]:
+            return done(argv, codesign_rc, err=b"invalid signature\n" if codesign_rc else b"")
+        if argv[0] == "/usr/sbin/chown":
+            return done(argv)
+        raise AssertionError("replace_self 未预期的命令：%r" % (argv,))
+
+    return run_fn, calls, modes
+
+
+def setup_self_replace(with_old=True, new_bundle_id=SELF_ID, dest_name="微信监控转发.app"):
+    base = tmpdir()
+    apps, trash, mnt = base / "Applications", base / ".Trash", base / "stage"
+    for d in (apps, trash, mnt):
+        d.mkdir()
+    if with_old:
+        fake_self_app(apps, "1.0.0", "old-self", name=dest_name)
+    new_self = fake_self_app(mnt, "1.2.0", "new-self", bundle_id=new_bundle_id)
+    return new_self, apps / dest_name, trash
+
+
+new_s, dest_s, trash_s = setup_self_replace()
+run_s, calls_s, modes_s = fake_self_runner()
+code_s, out_s = quiet(lambda: priv.replace_self(new_s, dest_s, trash_s, my_name, run=run_s))
+trashed_s = list(trash_s.iterdir())
+staged_s = Path(calls_s[0][2])
+check("replace_self 成功：dest 换成 1.2.0，暂存建在 dest.parent 下（0700）并已清理",
+      code_s is None and (dest_s / "Contents" / "marker").read_text() == "new-self"
+      and staged_s.parent.parent == dest_s.parent and staged_s.parent.name.startswith(".WeExporter.app.")
+      and not staged_s.parent.exists() and modes_s == [0o700]
+      and [p.name for p in dest_s.parent.iterdir()] == ["微信监控转发.app"],
+      (code_s, out_s, calls_s, modes_s))
+check("replace_self 依次执行 ditto、xattr 清 quarantine、codesign --deep --strict、chown，旧版移入废纸篓",
+      ["/usr/bin/xattr", "-drs", "com.apple.quarantine", str(staged_s)] in calls_s
+      and ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(staged_s)] in calls_s
+      and ["/usr/sbin/chown", "-RP", f"{my_name}:admin", str(staged_s)] in calls_s
+      and len(trashed_s) == 1
+      and re.fullmatch(r"微信监控转发 1\.0\.0 \d{4}-\d{2}-\d{2} \d{6}\.app", trashed_s[0].name)
+      and (trashed_s[0] / "Contents" / "marker").read_text() == "old-self",
+      (calls_s, trashed_s))
+
+# dest.name 不是 微信监控转发.app → 拒绝
+new_w, dest_w, trash_w = setup_self_replace(dest_name="WeChat.app")
+run_w, calls_w, _ = fake_self_runner()
+code_w, out_w = quiet(lambda: priv.replace_self(new_w, dest_w, trash_w, my_name, run=run_w))
+check("replace_self 目标名不是 微信监控转发.app → 非 0 拒绝，不调任何命令、不改旧文件",
+      code_w not in (None, 0) and calls_w == [] and (dest_w / "Contents" / "marker").read_text() == "old-self",
+      (code_w, out_w, calls_w))
+
+# Info.plist CFBundleIdentifier 不对 → 拒绝
+new_b, dest_b, trash_b = setup_self_replace(new_bundle_id="com.example.other")
+run_b, calls_b, _ = fake_self_runner()
+code_b, out_b = quiet(lambda: priv.replace_self(new_b, dest_b, trash_b, my_name, run=run_b))
+check("replace_self CFBundleIdentifier 不匹配 → 非 0 拒绝，旧应用完好",
+      code_b not in (None, 0) and calls_b == [] and (dest_b / "Contents" / "marker").read_text() == "old-self",
+      (code_b, out_b))
+
+# codesign --verify --deep --strict 失败 → 拒绝，不碰旧 dest，清理暂存
+new_c, dest_c, trash_c = setup_self_replace()
+run_c, calls_c, _ = fake_self_runner(codesign_rc=1)
+code_c, out_c = quiet(lambda: priv.replace_self(new_c, dest_c, trash_c, my_name, run=run_c))
+check("replace_self codesign 校验失败 → 非 0 退出，旧应用原封不动、暂存已清",
+      code_c not in (None, 0) and (dest_c / "Contents" / "marker").read_text() == "old-self"
+      and [p.name for p in dest_c.parent.iterdir()] == ["微信监控转发.app"] and list(trash_c.iterdir()) == [],
+      (code_c, out_c))
+
+# 旧 dest 是符号链接或含非 owner 硬链接 → 拒绝
+new_sl, dest_sl, trash_sl = setup_self_replace(with_old=False)
+other_dir = tmpdir()
+dest_sl.symlink_to(other_dir)
+run_sl, calls_sl, _ = fake_self_runner()
+code_sl, out_sl = quiet(lambda: priv.replace_self(new_sl, dest_sl, trash_sl, my_name, run=run_sl))
+check("replace_self 旧 dest 是符号链接 → 非 0 拒绝，不调 ditto/chown",
+      code_sl not in (None, 0) and calls_sl == [] and dest_sl.is_symlink(), (code_sl, out_sl))
+
+new_hl, dest_hl, trash_hl = setup_self_replace()
+hl_src = tmpdir() / "ext"
+hl_src.write_text("x")
+os.link(hl_src, dest_hl / "Contents" / "hardlinked")
+run_hl, calls_hl, _ = fake_self_runner()
+code_hl, out_hl = quiet(lambda: priv.replace_self(new_hl, dest_hl, trash_hl, "nobody", run=run_hl))
+check("replace_self 旧 dest 含非 owner 硬链接 → 非 0 拒绝，不调 ditto/chown",
+      code_hl not in (None, 0) and calls_hl == [], (code_hl, out_hl))
+
+# 第 2 次 rename 失败（OSError）→ 立刻从 holder/old.app 回滚恢复旧 dest 并清理暂存目录
+new_r, dest_r, trash_r = setup_self_replace()
+run_r, _, _ = fake_self_runner()
+orig_rename = os.rename
+def fail_second_self_rename(src, dst, *a, **kw):
+    if Path(src).name == "微信监控转发.app" and Path(src).parent.name.startswith(".WeExporter.app."):
+        raise OSError("模拟第二次 rename 失败")
+    return orig_rename(src, dst, *a, **kw)
+
+os.rename = fail_second_self_rename
+try:
+    code_r, out_r = quiet(lambda: priv.replace_self(new_r, dest_r, trash_r, my_name, run=run_r))
+finally:
+    os.rename = orig_rename
+check("replace_self 第二次 rename 失败 → 瞬间回滚恢复旧应用、暂存已清、废纸篓为空",
+      code_r == 1 and (dest_r / "Contents" / "marker").read_text() == "old-self"
+      and [p.name for p in dest_r.parent.iterdir()] == ["微信监控转发.app"]
+      and list(trash_r.iterdir()) == [],
+      (code_r, out_r, [p.name for p in dest_r.parent.iterdir()]))
+
+
 # ---------- main ----------
 for argv in ([], ["resign"], ["resign", "/a", "/b"], ["replace", "/a", "/b", "/c"], ["replace", "/a", "/b", "/c", "ray", "x"],
+             ["replace-self", "/a", "/b", "/c"], ["replace-self", "/a", "b", "/c", my_name], ["replace-self", "/a", "/b", "/c", "-bad"],
              ["bogus", "/a"], ["resign", "WeChat.app"], ["replace", "/a", "b", "/c", "ray"], ["replace", "/a", "/b", "/c", "-x"]):
     got = []
     quiet(lambda argv=argv: got.append(priv.main(argv)))
     check("main 参数不对退出码 2：%r" % argv, got == [2], got)
 r = subprocess.run([sys.executable, "-I", str(PROJ / "wechat_privileged.py")], capture_output=True, text=True, timeout=30)
 check("python -I 直接跑得起来（只用标准库），不带参数退出码 2", r.returncode == 2 and "Traceback" not in r.stderr, r)
+dispatched_self = []
+orig_replace_self = priv.replace_self
+priv.replace_self = lambda *a: dispatched_self.append(a)
+try:
+    rc_main_self = priv.main(["replace-self", "/a/new.app", "/Applications/微信监控转发.app", "/c/.Trash", my_name])
+finally:
+    priv.replace_self = orig_replace_self
+check("main replace-self 合法参数分发到 replace_self 并返回 0",
+      rc_main_self == 0 and dispatched_self == [(Path("/a/new.app"), Path("/Applications/微信监控转发.app"), Path("/c/.Trash"), my_name)],
+      (rc_main_self, dispatched_self))
 
 
 # ---------- privileged_script / run_privileged ----------
@@ -622,10 +763,12 @@ check("发行版 init_command 用 init_argv", pipeline.init_command(sys.executab
 check("发行版 voice_ready 看包内 Python 能不能 import pysilk", pipeline.voice_ready("/没有/wechat-cli") == (importlib.util.find_spec("pysilk") is not None), None)
 find_spec = importlib.util.find_spec
 importlib.util.find_spec = lambda name, *a: None if name == "pysilk" else find_spec(name, *a)
+getattr(pipeline, "_voice_cache", {}).clear()
 try:
     no_silk = pipeline.voice_ready(sys.executable)
 finally:
     importlib.util.find_spec = find_spec
+    getattr(pipeline, "_voice_cache", {}).clear()
 check("发行版 没有 pysilk → 语音未就绪", no_silk is False, no_silk)
 del os.environ["WEEXPORTER_APP"]
 
