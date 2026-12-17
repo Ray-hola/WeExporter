@@ -1,12 +1,13 @@
-// 设置页：左栏六个栏目（通用 · 提醒 · 目的地 · 账号 · 微信数据 · 数据接口），右栏是选中的那一栏。地址 #settings/<栏目>。
-// 目的地那一栏的列表和对话框在 destinations.js；提取密钥、重新签名这些在设置向导里（js/setup.js，#setup）
+// 设置页：左栏五个栏目（通用 · 提醒 · 账号 · 微信数据 · 数据接口），右栏是选中的那一栏。地址 #settings/<栏目>。
+// 目的地独立成了一页（#destinations，列表和对话框在 destinations.js），拉取口的开关、地址也在那一页，但读、存设置还在这里（loadFeedSettings）；
+// 提取密钥、重新签名这些在设置向导里（js/setup.js，#setup）
 import {
   byId, el, toast, api, changed, state, groups, setupFlags, appBridge, pill,
   releaseUrl, releasesHome, isRelaunching, markRelaunching, fmtMb, taipei,
   POLL_CHOICES, fmtPoll, render, setLocal,
 } from "./core.js";
 
-const SECTIONS = ["general", "alerts", "destinations", "account", "wechat", "api"];
+const SECTIONS = ["general", "alerts", "account", "wechat", "api"];
 const FOLDERS = ["archive_dir", "channels_dir"];  // 存放位置：消息 JSON、视频号下载
 // 存放位置改了的提示：先是这句原话，再说换了哪个文件夹会怎样（视频号页、清理都只看现在的文件夹）
 const NOTICE = "只影响以后的新文件，已有的不搬";
@@ -29,14 +30,19 @@ export function renderSettings(section, moveFocus = false) {
   for (const pane of byId("settings-view").querySelectorAll("[data-section-pane]")) pane.hidden = pane.dataset.sectionPane !== section;
   for (const a of byId("settings-nav").querySelectorAll("a")) a.setAttribute("aria-current", a.dataset.section === section ? "page" : "false");
   // 每次打开都重新读：开机自动启动在菜单栏 app 的菜单里也能改（app 直接存进设置）。读回来之前先用轮询带来的（renderSettingsLive），免得下拉框先显示第一项
-  if (section === "general" || section === "alerts" || section === "api") loadSettings(true);
+  if (section === "general" || section === "alerts") loadSettings(true);
   if (section === "account") loadAccount();
   if (section === "api") loadSources();
   renderSettingsLive();
   if (moveFocus) byId("set-" + section).querySelector("h2").focus();
 }
 
-// 每次轮询后：微信数据各项、版本与更新、各组的提醒开关、JSON 文件夹；还没读到过设置就先用轮询带来的填上
+// 目的地页（#destinations）里的拉取口开关、地址：进那一页时重读，读回来之前先用轮询带来的（renderSettingsLive）
+export function loadFeedSettings() {
+  return loadSettings(true);
+}
+
+// 每次轮询后：微信数据各项、版本与更新、各组的提醒开关、JSON 文件夹、拉取口状态；还没读到过设置就先用轮询带来的填上
 export function renderSettingsLive() {
   if (!current && state.view.settings) fill(state.view.settings, true);
   renderEnv();
@@ -120,7 +126,7 @@ function renderUpdateCard(app) {
     showPill = true;
     pillMode = "running";
     pillText = `新版本 ${latest} 已下载就绪`;
-    descText = "安装包已下载并校验通过。重启后若提示需要磁盘权限，在设置向导第 1 步重新勾选一次即可，数据库密钥和收件箱都会保留。";
+    descText = "安装包已下载并校验通过。重启后若提示需要磁盘权限，在设置向导第 1 步重新勾选一次即可，数据库密钥和记录都会保留。";
     pLabel = "重启并更新";
     pMode = "apply";
     showLink = Boolean(url);
@@ -325,7 +331,7 @@ async function saveRetention(select) {
   const days = Number(select.value);
   const now = current?.retention_days;
   if (days && !(now && days >= now) && !window.confirm(`保留改成 ${days} 天：下一次清理（控制台启动时，和有组在监控时每天一次）`
-    + `会删掉 ${days} 天前的收件箱消息和存下的 JSON。收件箱里收藏的消息会留着。继续？`)) {
+    + `会删掉 ${days} 天前的记录消息和存下的 JSON。记录里收藏的消息会留着。继续？`)) {
     select.value = String(now ?? 30);
     return;
   }
@@ -384,7 +390,7 @@ async function setNotify(gid, box) {
   }
 }
 
-/* ---------- 数据接口：拉取口、来源 ---------- */
+/* ---------- 拉取口（在目的地页）、数据接口里的来源 ---------- */
 const FEED = {on: false, host: "127.0.0.1", port: 8766};
 const feedNow = () => current?.feed ?? FEED;
 
@@ -513,8 +519,8 @@ const ENV_TIPS = {
   wechat: ["正在运行", "没在运行：提取密钥时才需要"],
   keys: ["已提取", "到「设置向导」里提取"],
   cards: ["链接、文件、合并转发等卡片还原成完整内容", "当前 wechat-cli 不支持；运行 ./install.sh 后重启控制台"],
-  images: ["收件箱、查询历史里能看图片", "点下面「获取图片密钥」；视频不需要"],
-  voice: ["收件箱、查询历史里能播语音", "运行 ./install.sh 装语音解码库，再重启控制台"],
+  images: ["记录、联系人里能看图片", "点下面「获取图片密钥」；视频不需要"],
+  voice: ["记录、联系人里能播语音", "运行 ./install.sh 装语音解码库，再重启控制台"],
 };
 
 function renderEnv() {
@@ -630,7 +636,7 @@ export function init() {
   byId("image-key").addEventListener("click", getImageKey);
   byId("archive-open").addEventListener("click", () => api("archive-reveal", {}).catch((e) => toast(e.message, "error")));
 
-  // 数据接口：拉取口开关、地址、复制 curl
+  // 目的地页：拉取口开关、地址、复制 curl
   byId("s-feed-on").addEventListener("change", async (event) => {
     const saved = await saveFeed({on: event.target.checked});
     if (saved) feedToast(saved);

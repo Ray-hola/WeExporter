@@ -1,4 +1,4 @@
-// 设置：目的地（监控组里勾选发到哪儿）——列表（发件流状态：排队、暂停、搁置的批次，全部重试 / 全部丢弃）、测试、更新令牌、删除、
+// 目的地页（#destinations；监控组里勾选发到哪儿）——列表（发件流状态：排队、暂停、搁置的批次，全部重试 / 全部丢弃）、测试、更新令牌、删除、
 // 添加对话框、更新令牌对话框、webhook 密钥 / 拉取令牌对话框
 import {byId, el, toast, api, changed, state, groups, render, setLocal, taipei} from "./core.js";
 
@@ -13,11 +13,24 @@ let hooks = {listChanged() {}, added(id) {}};
 
 /* ---------- 发件流状态（/api/outbox） ---------- */
 // 目的地 id → {queued, parked: [{batch_id, seq, count, reason, created}], last_sent, hold: null | {until, reason, permanent}}；还没读到是 null。
-// 看着「设置 → 目的地」或组设置时，每次轮询读一次（at 是上次读的时刻）
+// 每个页面都读（侧栏红点要看它）：看着「目的地」页或组设置时每次轮询读一次（至少隔 1.5 秒），别处隔 15 秒读一次（at 是上次读的时刻）
 let outbox = null;
 let outboxBusy = false;
 let outboxAt = -Infinity;
+const OUTBOX_WATCH_MS = 1500;
+const OUTBOX_IDLE_MS = 15000;
 export const queueOf = (id) => outbox && (outbox[id] ?? {queued: 0, parked: [], last_sent: null, hold: null});
+
+// 侧栏「目的地」图标的红点：往目的地发送出了问题。发件流打不开；某个目的地最近一次手动「测试」失败；
+// 发件流里某个目的地暂停发送（hold：永久的是要人处理，不永久的是失败后退避到 until——接口只给没到期的；状态行也都按失败画）；某个目的地有搁置的批次。
+// 真的推送失败不写进目的地的 last（只有「测试」会写），只在发件流里看得到；发件流还没读到时只看前两项
+export function destAlert() {
+  const list = state.view.destinations ?? [];
+  return Boolean(state.view.outbox_error) || list.some((d) => {
+    const s = queueOf(d.id);
+    return d.last?.ok === false || Boolean(s?.hold) || (s?.parked.length ?? 0) > 0;
+  });
+}
 
 async function loadOutbox() {
   outboxBusy = true;
@@ -35,10 +48,10 @@ async function loadOutbox() {
   }
 }
 
-const watching = () => (!byId("settings-view").hidden && !byId("set-destinations").hidden)
-  || (!byId("inbox-view").hidden && !byId("group-editor").hidden);
+const watching = () => !byId("destinations-view").hidden
+  || (!byId("monitor-view").hidden && !byId("group-editor").hidden);
 
-// 拉取口的地址（「设置 → 数据接口」里设的；监听 0.0.0.0 时本机用 127.0.0.1 连）
+// 拉取口的地址（这一页的「拉取口」里设的；监听 0.0.0.0 时本机用 127.0.0.1 连）
 function feedAddress() {
   const feed = state.view.settings?.feed ?? {host: "127.0.0.1", port: 8766};
   return `${feed.host === "0.0.0.0" ? "127.0.0.1" : feed.host}:${feed.port}`;
@@ -62,7 +75,7 @@ function smallButton(text, label, onClick, tone = "") {
 // 发件流的状态（排队数、暂停、搁置的批次）跟着轮询变，只就地换每个目的地的状态块：排队数一变就重画勾选框会丢焦点
 export function renderDestinations() {
   const broken = state.view.outbox_error ?? "";
-  if (state.connected && watching() && !broken && !outboxBusy && performance.now() - outboxAt >= 1500) loadOutbox();
+  if (state.connected && !broken && !outboxBusy && performance.now() - outboxAt >= (watching() ? OUTBOX_WATCH_MS : OUTBOX_IDLE_MS)) loadOutbox();
   const list = state.view.destinations ?? [];
   byId("dest-empty").hidden = list.length > 0;
   // 发件流打不开（outbox.db 坏了）：状态读不到，顶上写原因
@@ -168,7 +181,7 @@ function parkedList(d, parked, days) {
 }
 
 // 丢弃 = 这些消息不会再发到这个目的地（入过队的登记留着，「发到…」也不会再发；Ruling 11）
-const discardNote = (d) => `这些消息不会再发到「${d.name}」（「发到…」也不会再发）；收件箱里的消息还在。`;
+const discardNote = (d) => `这些消息不会再发到「${d.name}」（「发到…」也不会再发）；记录里的消息还在。`;
 
 async function parkedAction(action, d, b, button) {
   const discard = action === "outbox-discard";

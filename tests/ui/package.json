@@ -1,0 +1,8 @@
+{
+  "name": "weexporter-ui-tests",
+  "private": true,
+  "description": "控制台页面检查（只用于开发，不进发行包）",
+  "dependencies": {
+    "playwright-core": "1.62.1"
+  }
+}

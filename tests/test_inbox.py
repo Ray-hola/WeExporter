@@ -343,4 +343,68 @@ many = ["g@chatroom:%d" % i for i in range(1200)]
 box.add("D", [R(i, i) for i in range(1200)])
 check("members：一次超过 500 个也行", box.members("D", many) == set(many), len(box.members("D", many)))
 
+# 按会话：筛、汇总（最新一条、未读数、所属组）、标回未读、按会话标已读
+box = Inbox(tmpdir() / "inbox.db")
+CH = lambda cid, i, ts, name=None, kind="group", **kw: {"id": f"{cid}:{i}", "timestamp": ts, "type": "text", "text": f"第{i}条",
+                                                       "chat": {"id": cid, "name": cid if name is None else name, "kind": kind},
+                                                       "sender": {"name": "张三"}, **kw}
+box.add("g1", [CH("a@chatroom", 1, 100, "旧群名"), CH("a@chatroom", 2, 300, "群A"), CH("b@chatroom", 3, 200, "群B")])
+box.add("g1", [CH("wxid_p", 4, 250, "小王", "private")], read=True)
+box.add("g2", [CH("a@chatroom", 2, 300, "群A"), CH("b@chatroom", 5, 400, "群B"), CH("x@chatroom", 6, 150, "")])
+box.mark_read(ids=["a@chatroom:1"])
+by_chat = lambda cid: [x["id"] for x in box.list(None, "all", None, 50, chat_id=cid)["items"]]
+check("按会话筛：只有这个会话的，新的在前", by_chat("a@chatroom") == ["a@chatroom:2", "a@chatroom:1"] and by_chat("没有这个会话") == [], by_chat("a@chatroom"))
+page, first = box.list("g2", "unread", None, 50, chat_id="b@chatroom"), box.list(None, "all", None, 1, chat_id="a@chatroom")
+check("按会话筛可以和组、视图一起用，也能分页", [x["id"] for x in page["items"]] == ["b@chatroom:5"]
+      and [x["id"] for x in first["items"]] == ["a@chatroom:2"] and first["has_more"] is True, (page, first))
+got = [(c["id"], c["name"], c["kind"], c["timestamp"], c["unread"], c["groups"]) for c in box.chats()]
+check("会话汇总：新的在前，带名字（取最新一条记录的）、类别、时间、未读数、所属组", got == [
+    ("b@chatroom", "群B", "group", 400, 2, ["g1", "g2"]), ("a@chatroom", "群A", "group", 300, 1, ["g1", "g2"]),
+    ("wxid_p", "小王", "private", 250, 0, ["g1"]), ("x@chatroom", "x@chatroom", "group", 150, 1, ["g2"])], got)
+chats = {c["id"]: c for c in box.chats()}
+check("会话汇总：last 是这个会话最新一条（同 list 的一项）",
+      [c["last"]["id"] for c in box.chats()] == ["b@chatroom:5", "a@chatroom:2", "wxid_p:4", "x@chatroom:6"]
+      and chats["a@chatroom"]["last"] == next(x for x in box.list(None, "all", None, 50)["items"] if x["id"] == "a@chatroom:2")
+      and chats["a@chatroom"]["last"]["groups"] == ["g1", "g2"], chats["a@chatroom"])
+check("会话汇总：按组筛，只留有消息在这个组的会话", {c["id"] for c in box.chats("g2")} == {"a@chatroom", "b@chatroom", "x@chatroom"}
+      and {c["id"] for c in box.chats("g1")} == {"a@chatroom", "b@chatroom", "wxid_p"} and box.chats("没有这个组") == [])
+g1 = {c["id"]: c for c in box.chats("g1")}
+check("会话汇总：按组筛时，未读数、时间、最新一条只算这个组的消息；所属组仍是全部的",
+      (g1["b@chatroom"]["unread"], g1["b@chatroom"]["timestamp"], g1["b@chatroom"]["last"]["id"], g1["b@chatroom"]["groups"]) == (1, 200, "b@chatroom:3", ["g1", "g2"]),
+      g1["b@chatroom"])
+# 按组汇总时每个会话取最新一条的查询：用 IN (SELECT …) 会对每个会话把整个组的 id 重建一遍（15 万条的库里慢到秒级）
+conn, ran = box._get_conn(), []
+conn.set_trace_callback(ran.append)
+try:
+    scoped = box.chats("g1")
+finally:
+    conn.set_trace_callback(None)
+latest_sql = [q for q in ran if q.startswith("SELECT * FROM messages")]  # 每个会话一条，带上了实际的组、会话
+plans = [" ".join(str(r[-1]) for r in conn.execute("EXPLAIN QUERY PLAN " + q)) for q in latest_sql]
+check("会话汇总：按组筛时，每个会话取最新一条的查询不重建组的 id 列表（不是 LIST SUBQUERY），走会话索引",
+      len(scoped) == len(latest_sql) == 3 and all("LIST SUBQUERY" not in p and "messages_chat_ts" in p for p in plans), plans)
+check("会话汇总：只看有未读", all(c["unread"] > 0 for c in box.chats(unread_only=True))
+      and {c["id"] for c in box.chats(unread_only=True)} == {"a@chatroom", "b@chatroom", "x@chatroom"}
+      and [c["id"] for c in box.chats("g1", unread_only=True)] == ["a@chatroom", "b@chatroom"])
+check("会话汇总：名字空就用会话 id", next(c for c in box.chats() if c["id"] == "x@chatroom")["name"] == "x@chatroom")
+check("会话汇总：空库是空列表", Inbox(tmpdir() / "inbox.db").chats() == [])
+box.add("gone", [CH("y@chatroom", 7, 50, "群Y")]); box.star("y@chatroom:7", True)
+box.forget_group("gone")  # 删组只留收藏的消息
+check("组删了消息还在：全部里照样列出、按组筛不出现", "y@chatroom" in {c["id"] for c in box.chats()}
+      and next(c for c in box.chats() if c["id"] == "y@chatroom")["groups"] == [] and "y@chatroom" not in {c["id"] for c in box.chats("gone")}
+      and [c["id"] for c in box.chats()][-1] == "y@chatroom", box.chats())
+check("标回未读", (box.mark_unread(["a@chatroom:1", "没有这条"]), next(x for x in box.list(None, "all", None, 50)["items"] if x["id"] == "a@chatroom:1")["read"])[1] is False
+      and next(c for c in box.chats() if c["id"] == "a@chatroom")["unread"] == 2, box.chats()[1])
+check("标回未读：空列表不报错", box.mark_unread([]) is None)
+box.mark_read(chat_id="a@chatroom")
+check("按会话标已读：这个会话全部已读，别的会话不动", all(x["read"] for x in box.list(None, "all", None, 50, chat_id="a@chatroom")["items"])
+      and next(c for c in box.chats() if c["id"] == "a@chatroom")["unread"] == 0 and next(c for c in box.chats() if c["id"] == "b@chatroom")["unread"] == 2
+      and box.unread_counts() == {"all": 4, "g1": 1, "g2": 2}, box.unread_counts())
+bare = Inbox(tmpdir() / "inbox.db")
+bare.add("g", [{"id": "z@chatroom:1"}])
+check("会话汇总：记录里没有 chat、timestamp 也照常（名字用会话 id，类别空，时间按存的）",
+      [(c["id"], c["name"], c["kind"], c["timestamp"], c["groups"]) for c in bare.chats()] == [("z@chatroom", "z@chatroom", "", 0, ["g"])], bare.chats())
+box_path = box.path
+check("会话索引在", "messages_chat_ts" in {r[0] for r in sqlite3.connect(box_path).execute("SELECT name FROM sqlite_master WHERE type='index'")})
+
 summary()

@@ -1,7 +1,7 @@
-// 查询历史：左边选会话（200 行分块渐进加载 + rAF 搜索合并），右边微信 4.x 气泡画布（增量 DocumentFragment 前插）、搜关键词、导出。
-// 收件箱的「看上下文」走 #history?chat=…&at=…（见 openContext）。链接化、媒体缩略图也给收件箱用（linkify、mediaNode）
+// 联系人（原来的查询历史）：左边选会话（200 行分块渐进加载 + rAF 搜索合并），右边微信 4.x 气泡画布（增量 DocumentFragment 前插）、搜关键词、导出。
+// 记录的「看上下文」「在联系人里查看」走 #contacts?chat=…（&at=…，见 openContext）。链接化、媒体缩略图也给记录页用（linkify、mediaNode）
 import {byId, el, svgEl, toast, api, state, setupFlags, centerIn, avatarNode, fileCardNode, webUrl} from "./core.js";
-import {sessionInfo} from "./sessions.js";
+import {sessionInfo, chatName} from "./sessions.js";
 
 const PAGE = 50;  // 与后端 PAGE_SIZE 一致
 const PICKER_CHUNK = 200;
@@ -15,8 +15,18 @@ let pickerRendered = 0;
 let pickerRaf = 0;
 let pickerObserver = null;
 
-// 收件箱的「看上下文」：打开这个会话、以 at（Unix 秒）这一秒为止的那页，高亮那条。筛选条件清掉
+// 窄窗口里列表和历史只显示一个：list 只见左边的会话，detail 只见历史（顶栏左边「返回」回列表）；宽窗口两边都在，这个属性不起作用。
+// moveFocus：焦点跟过去（列表藏起来了，焦点别留在看不见的地方）
+const narrow = () => matchMedia("(max-width: 759px)").matches;
+function setPane(pane, moveFocus = false) {
+  byId("contacts-view").dataset.pane = pane;
+  if (!moveFocus || !narrow()) return;
+  (pane === "detail" ? byId("history-title") : byId("picker-list").querySelector("input:checked"))?.focus();
+}
+
+// 记录进来的：打开这个会话（chat 是会话 id 或会话名），有 at（Unix 秒）就以这一秒为止的那页、高亮那条，没有就看最新的。筛选条件清掉
 export function openContext(chat, at) {
+  setPane("detail");  // 先露出历史再查：定位到那条要量得出高度
   historyChat = chat;
   byId("history-form").reset();
   byId("picker-search").value = "";
@@ -32,13 +42,14 @@ function makePickRow(r) {
   radio.name = "history-chat";
   radio.value = r.chat;
   radio.checked = r.chat === historyChat;
+  radio.addEventListener("click", () => setPane("detail", true));  // 点已经选中的那行不触发 change，窄窗口也要进历史
   radio.addEventListener("change", () => {
     historyChat = r.chat;
     if (historyChat || byId("q-keyword").value.trim()) runHistory();
     else showHistoryHint("输入关键词，在全部会话里搜索。");
   });
   const kind = !r.chat ? "all" : r.username === "filehelper" ? "filehelper" : r.is_group ? "group" : "";
-  const avatar = avatarNode(r.label, kind, {unread: r.unread});
+  const avatar = avatarNode(r.label, kind);
   const body = el("span", "wx-row-body");
   const top = el("span", "wx-row-top");
   top.append(el("span", "pick-name", r.label));
@@ -46,6 +57,12 @@ function makePickRow(r) {
   body.append(top);
   const bottom = el("span", "wx-row-bottom");
   bottom.append(el("span", "pick-sub", r.sub || " "));
+  // 未读数只在行尾（>99 写 99+），不在头像上重复；和记录的会话列表一样
+  if (r.unread > 0) {
+    const n = el("span", "wx-unread", r.unread > 99 ? "99+" : String(r.unread));
+    n.setAttribute("aria-hidden", "true");
+    bottom.append(n, el("span", "sr-only", `${r.unread} 条未读`));
+  }
   body.append(bottom);
   label.append(radio, avatar, body);
   li.append(label);
@@ -82,6 +99,8 @@ function ensurePickerObserver() {
 }
 
 export function renderPicker() {
+  // 记录右键进来的是会话 id，左边的行用会话名（没有名字退到 id）：会话列表读完前认不出，读完重绘时再换
+  if (historyChat) historyChat = chatName(historyChat);
   const term = byId("picker-search").value.trim().toLowerCase();
   const base = [{chat: "", label: "全部会话", sub: "用于跨会话关键词搜索", time: "", username: "", unread: 0, is_group: false}];
   for (const s of state.sessions) {
@@ -130,7 +149,7 @@ function showHistoryHint(text) {
   hist.items = [];
   byId("history-list").replaceChildren();
   byId("history-more").hidden = true;
-  byId("history-title").textContent = "查询历史";
+  byId("history-title").textContent = "联系人";
   byId("history-count").textContent = "";
   byId("history-empty").textContent = text;
   byId("history-empty").hidden = false;
@@ -614,6 +633,7 @@ export function init() {
     runHistory();
   });
   byId("history-more").addEventListener("click", () => runHistory(true));
+  byId("contacts-back").addEventListener("click", () => setPane("list", true));
   byId("export-md").addEventListener("click", () => exportHistory("md"));
   byId("export-json").addEventListener("click", () => exportHistory("json"));
   byId("export-links").addEventListener("click", exportLinks);

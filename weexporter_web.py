@@ -43,18 +43,24 @@ ASSETS = {
     "/js/history.js": ("js/history.js", "text/javascript"),
     "/js/channels.js": ("js/channels.js", "text/javascript"),
     "/js/destinations.js": ("js/destinations.js", "text/javascript"),
-    "/js/inbox.js": ("js/inbox.js", "text/javascript"),
+    "/js/records.js": ("js/records.js", "text/javascript"),
+    "/js/stream.js": ("js/stream.js", "text/javascript"),
+    "/js/menu.js": ("js/menu.js", "text/javascript"),
     "/js/group-editor.js": ("js/group-editor.js", "text/javascript"),
+    "/js/monitor.js": ("js/monitor.js", "text/javascript"),
     "/js/backfill.js": ("js/backfill.js", "text/javascript"),
     "/js/settings.js": ("js/settings.js", "text/javascript"),
     "/js/setup.js": ("js/setup.js", "text/javascript"),
+    "/js/routes.js": ("js/routes.js", "text/javascript"),
+    "/js/stamps.js": ("js/stamps.js", "text/javascript"),
+    "/js/seen.js": ("js/seen.js", "text/javascript"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
 POST_ACTIONS = {"setup-run", "image-key", "history", "export", "export-links", "monitor-start", "monitor-stop",
                 "group-save", "group-delete", "group-run", "archive-reveal", "settings-save",
                 "channels-add", "channels-reveal", "yuanbao-cookie",
                 "destination-add", "destination-delete", "destination-test",
-                "inbox-read", "inbox-star", "inbox-send",
+                "inbox-read", "inbox-unread", "inbox-star", "inbox-send",
                 "backfill-start", "backfill-confirm", "backfill-cancel", "outbox-retry", "outbox-discard",
                 "outbox-retry-all", "outbox-discard-all", "destination-update-token", "destination-rotate-token",
                 "app-update-check", "app-update-start", "app-update-apply", "app-update-cancel"}
@@ -115,6 +121,12 @@ def error_message(error) -> str:
     if type(error) is ValueError:
         return str(error)
     return "操作失败，请检查设置或重试。"
+
+
+def check_ids(ids) -> None:
+    """请求里的消息 id 列表：不是列表、有不是字符串或太长的 id 抛 ValueError。"""
+    if not isinstance(ids, list) or not all(isinstance(i, str) and len(i) <= 200 for i in ids):
+        raise ValueError("消息 id 列表不对。")
 
 
 def summary_key(author, description):
@@ -523,12 +535,16 @@ class App:
         return {"all": counts["all"], **{g["id"]: counts.get(g["id"], 0) for g in self.monitor.groups()}}
 
     def inbox_page(self, q: dict) -> dict:
-        """/api/inbox 的内容：一页消息（每条多一个视频号下载状态）、has_more、各组未读数。q 是查询串里的参数。"""
+        """/api/inbox 的内容：一页消息（每条多一个视频号下载状态）、has_more、各组未读数。q 是查询串里的参数（chat 只看这个会话）。"""
         limit = int_arg(q, "limit", 1, INBOX_LIMIT)
         page = self.inbox.list(q.get("group") or None, q.get("view") or "unread", int_arg(q, "before", 0, CURSOR_MAX),
-                               50 if limit is None else limit)
+                               50 if limit is None else limit, q.get("chat") or None)
         self.channels_states(page["items"])
         return {**page, "unread": self.unread()}
+
+    def inbox_chats(self, q: dict) -> dict:
+        """/api/inbox-chats 的内容：按会话汇总（见 Inbox.chats）、各组未读数。q 里 group 只列这个组的会话，unread=1 只列有未读的。"""
+        return {"chats": self.inbox.chats(q.get("group") or None, q.get("unread") == "1"), "unread": self.unread()}
 
     def channels_states(self, items: list) -> None:
         """每条加 channels_state：记录里视频号分享链接的短码，对下载任务和已下载的看一遍。
@@ -566,14 +582,22 @@ class App:
             item["summary"] = index.get(summary_key(item.get("author"), item.get("description")), "")
 
     def inbox_read(self, data: dict) -> dict:
-        ids, group = data.get("ids"), data.get("group")
-        if ids is None and group is None:
+        ids, group, chat = data.get("ids"), data.get("group"), data.get("chat")
+        if ids is None and group is None and chat is None:
             raise ValueError("要说清楚标哪些已读。")
-        if ids is not None and (not isinstance(ids, list) or not all(isinstance(i, str) and len(i) <= 200 for i in ids)):
-            raise ValueError("消息 id 列表不对。")
+        if ids is not None:
+            check_ids(ids)
         if group is not None and not isinstance(group, str):
             raise ValueError("监控组不对。")
-        self.inbox.mark_read(ids, None if group in (None, "all") else group, everything=group == "all")
+        if chat is not None and not isinstance(chat, str):
+            raise ValueError("会话不对。")
+        self.inbox.mark_read(ids, None if group in (None, "all") else group, everything=group == "all", chat_id=chat)
+        return {"unread": self.unread()}
+
+    def inbox_unread(self, data: dict) -> dict:
+        """把这几条标回未读。"""
+        check_ids(data.get("ids"))
+        self.inbox.mark_unread(data["ids"])
         return {"unread": self.unread()}
 
     def inbox_send(self, data: dict) -> dict:
@@ -603,7 +627,7 @@ class App:
         if status == "gone":  # 发完、丢弃 7 天后批次清掉了，或没发出去、过了保留期删了（入过队的登记还在）
             return {"ok": False, "detail": "之前已经处理过（发出或丢弃，也可能没发出去、过了保留期删掉了），不会再发到这个目的地", "name": name}
         if status == "parked":
-            return {"ok": False, "detail": "已搁置：%s（在「设置 → 目的地」里重试或丢弃）" % (batch["last_error"] or "发不出去"), "name": name}
+            return {"ok": False, "detail": "已搁置：%s（在「目的地」页里重试或丢弃）" % (batch["last_error"] or "发不出去"), "name": name}
         if status == "discarded":
             return {"ok": False, "detail": "已丢弃：这条不会再发到这个目的地", "name": name}
         if dest["type"] == "pull":
@@ -707,6 +731,8 @@ class App:
             return self.destinations.test(str(data.get("id", "")))
         if name == "inbox-read":
             return self.inbox_read(data)
+        if name == "inbox-unread":
+            return self.inbox_unread(data)
         if name == "inbox-star":
             if not isinstance(data.get("id"), str) or not isinstance(data.get("on"), bool):
                 raise ValueError("请求格式不正确。")
@@ -899,7 +925,9 @@ def make_server(config_path: Path, port: int):
             elif self.path == "/api/settings":
                 self.reply(200, app.settings.get())
             elif self.path == "/api/inbox" or self.path.startswith("/api/inbox?"):
-                self.inbox_list()
+                self.inbox_list(app.inbox_page)
+            elif self.path == "/api/inbox-chats" or self.path.startswith("/api/inbox-chats?"):
+                self.inbox_list(app.inbox_chats)
             elif self.path == "/api/events" or self.path.startswith("/api/events?"):
                 self.events()
             elif self.path == "/api/destinations":
@@ -995,11 +1023,12 @@ def make_server(config_path: Path, port: int):
             except sqlite3.Error:
                 self.reply(500, {"error": "本机数据库（收件箱、发件流）读写失败，请重试。"})
 
-        def inbox_list(self):
-            """/api/inbox?group=&view=unread|all|starred&before=&limit=：收件箱一页，新的在前。group 为空是全部。"""
+        def inbox_list(self, build):
+            """/api/inbox?group=&chat=&view=unread|all|starred&before=&limit=：收件箱一页，新的在前。group、chat 为空是全部。
+            /api/inbox-chats?group=&unread=1：按会话汇总。build 是拼内容的函数（app.inbox_page / app.inbox_chats）。"""
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             try:
-                self.reply(200, app.inbox_page(q))
+                self.reply(200, build(q))
             except ValueError as e:
                 self.reply(400, {"error": str(e)})
             except sqlite3.Error:

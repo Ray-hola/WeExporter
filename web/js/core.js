@@ -64,16 +64,17 @@ function monogram(name) {
   return Array.from(clean)[0] || "微";
 }
 
+// 头像里的图标：填 currentColor（头像的字色，--wx-on-accent），箭头那一笔是 .wx-glyph-ink（头像底色，--wx-hue-0），颜色都由 style.css 给，这里不写色值
 function fileTransferGlyph(size) {
   const svg = svgEl("svg", {viewBox: "0 0 24 24", width: size, height: size, "aria-hidden": "true"});
   svg.append(
     svgEl("path", {
       d: "M4 6.5A1.8 1.8 0 0 1 5.8 4.7h4.1l1.8 1.9h6.5A1.8 1.8 0 0 1 20 8.4v9.1a1.8 1.8 0 0 1-1.8 1.8H5.8A1.8 1.8 0 0 1 4 17.5v-11Z",
-      fill: "#FFFFFF",
+      fill: "currentColor",
     }),
     svgEl("path", {
-      d: "M9.4 13h5.2m-2-2 2.2 2-2.2 2",
-      fill: "none", stroke: "#07C160", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round",
+      class: "wx-glyph-ink", d: "M9.4 13h5.2m-2-2 2.2 2-2.2 2",
+      fill: "none", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round",
     }),
   );
   return svg;
@@ -82,21 +83,35 @@ function fileTransferGlyph(size) {
 function groupGlyph(size) {
   const svg = svgEl("svg", {viewBox: "0 0 24 24", width: size, height: size, "aria-hidden": "true"});
   svg.append(
-    svgEl("circle", {cx: "9", cy: "9", r: "2.8", fill: "#FFFFFF"}),
-    svgEl("circle", {cx: "15.5", cy: "9.8", r: "2.3", fill: "#FFFFFF", "fill-opacity": ".82"}),
-    svgEl("path", {d: "M4.4 17.5c.8-2.3 2.5-3.5 4.6-3.5s3.8 1.2 4.6 3.5", fill: "none", stroke: "#FFFFFF", "stroke-width": "1.8", "stroke-linecap": "round"}),
-    svgEl("path", {d: "M14.2 17.3c.5-1.6 1.6-2.5 3.1-2.5 1.2 0 2.2.7 2.8 2.1", fill: "none", stroke: "#FFFFFF", "stroke-opacity": ".82", "stroke-width": "1.6", "stroke-linecap": "round"}),
+    svgEl("circle", {cx: "9", cy: "9", r: "2.8", fill: "currentColor"}),
+    svgEl("circle", {cx: "15.5", cy: "9.8", r: "2.3", fill: "currentColor", "fill-opacity": ".82"}),
+    svgEl("path", {d: "M4.4 17.5c.8-2.3 2.5-3.5 4.6-3.5s3.8 1.2 4.6 3.5", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round"}),
+    svgEl("path", {d: "M14.2 17.3c.5-1.6 1.6-2.5 3.1-2.5 1.2 0 2.2.7 2.8 2.1", fill: "none", stroke: "currentColor", "stroke-opacity": ".82", "stroke-width": "1.6", "stroke-linecap": "round"}),
   );
   return svg;
 }
 
-// 微信 4.x 40x40（sm 为 36x36）圆角 6px 头像：文件传输助手/全部用微信绿文件夹图标，其余按名称稳定着色 + 字首，右上角挂未读红标
+// 监控组头像里的文件夹：填 currentColor，颜色和浅色底都由 CSS 给（.wx-avatar.folder，取色板 --wx-hue-N），这里不写色值
+function folderGlyph(size) {
+  const svg = svgEl("svg", {viewBox: "0 0 24 24", width: size, height: size, "aria-hidden": "true"});
+  svg.append(svgEl("path", {
+    d: "M4 6.5A1.8 1.8 0 0 1 5.8 4.7h4.1l1.8 1.9h6.5A1.8 1.8 0 0 1 20 8.4v9.1a1.8 1.8 0 0 1-1.8 1.8H5.8A1.8 1.8 0 0 1 4 17.5v-11Z",
+    fill: "currentColor",
+  }));
+  return svg;
+}
+
+// 微信 4.x 40x40（sm 为 36x36）圆角 6px 头像：文件传输助手/全部用微信绿文件夹图标，监控组（kind "folder"）浅色底 + 文件夹图标，其余按名称稳定着色 + 字首，右上角挂未读红标
 export function avatarNode(name, kind = "", opts = {}) {
   const {small = false, unread = 0} = opts;
   const box = el("span", small ? "wx-avatar sm" : "wx-avatar");
   box.setAttribute("aria-hidden", "true");
   const isTransfer = kind === "filehelper" || kind === "all" || name === "文件传输助手" || name === "File Transfer" || name === "全部" || name === "全部会话";
-  if (isTransfer) {
+  if (kind === "folder") {
+    box.classList.add("folder");
+    box.dataset.hue = String(nameHue(name));
+    box.append(folderGlyph(small ? 18 : 20));
+  } else if (isTransfer) {
     box.dataset.hue = "0";
     box.append(fileTransferGlyph(small ? 18 : 20));
   } else if (kind === "self") {

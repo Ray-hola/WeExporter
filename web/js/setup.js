@@ -62,7 +62,7 @@ function schedule() {
   timer = setTimeout(() => refresh(), data?.run || Date.now() < fastUntil ? SETTLED : IDLE);
 }
 
-// 提取密钥、读消息跑完：会话列表要重新读（收件箱那边下一次 ensureSessions 会再取）
+// 提取密钥、读消息跑完：会话列表要重新读（下一次轮询里 app.js 的 ensureSessions 会再取）
 function afterLoad() {
   if (lastRun && !data.run && ["keys", "read"].includes(lastRun.step)) forgetSessions();
   lastRun = data.run ?? null;
@@ -109,7 +109,7 @@ function paint() {
       postBox.dataset.key = postKey;
       postBox.replaceChildren(
         el("strong", "", `已从 ${appInfo.updated_from} 更新到 ${appInfo.version || "新版本"}`),
-        " — 你的数据库密钥、收件箱和监控组都已保留。因 macOS 按每次构建识别权限，只需在下方第 1 步「完全磁盘访问权限」打开设置，重新勾选「微信监控转发」（若列表里已有旧条目，先点「-」删掉再点「+」加入）即可恢复监控，无需重签微信或重提密钥。",
+        " — 你的数据库密钥、记录和监控组都已保留。因 macOS 按每次构建识别权限，只需在下方第 1 步「完全磁盘访问权限」打开设置，重新勾选「微信监控转发」（若列表里已有旧条目，先点「-」删掉再点「+」加入）即可恢复监控，无需重签微信或重提密钥。",
       );
     }
   }

@@ -1253,6 +1253,10 @@ check("启动：监控、回填用同一个来源和同一个发件流", app.mon
       and app.sender.outbox is app.outbox, None)
 app.sender.stop()  # 下面要发的都手动 send_now / step，不让后台线程插进来
 app.updater.stop()  # 自更新定时检查也先停下，保持各阶段缓存状态确定
+# 监控线程 group-run 开始时才起来、之后一直醒着：每 5 秒醒一次，第一次醒来就按保留期（默认 30 天）清收件箱，下面的测试消息时间戳是 1970 年的，
+# 一清就没了——清在哪一步看测试跑得多快（机器忙时撞进写入收件箱之后，KeyError 或「清理跑了两次」），所以让它醒了什么都不做；要清理、要轮询都手动调
+# （轮询和每日核查由本文件前面单独建的 Monitor 实例，以及 tests/test_monitor.py 测，不靠这个共用的监控线程）
+app.monitor._step = lambda now=None: None
 
 def _serve_once(handler_cls, sock, srv):
     try:
@@ -1715,6 +1719,34 @@ bad = {"view 不对": "view=nope", "limit=0": "limit=0", "limit 超过 200": "li
 check("/api/inbox 参数不对 400", all(http("GET", "/api/inbox?" + q)[0] == 400 for q in bad.values()),
       {k: http("GET", "/api/inbox?" + q) for k, q in bad.items() if http("GET", "/api/inbox?" + q)[0] != 400})
 check("/api/inbox 别的 Host 403", http("GET", "/api/inbox", host=False)[0] == 403, None)
+s, d = http("GET", "/api/inbox?view=all&chat=a@chatroom")
+s2, d2 = http("GET", "/api/inbox?chat=wxid_z")
+s3, d3 = http("GET", "/api/inbox?view=all&chat=nope@chatroom")
+s4, d4 = http("GET", "/api/inbox?view=all&group=%s&chat=a@chatroom" % G2)
+s5, d5 = http("GET", "/api/inbox?view=all&chat=")
+check("/api/inbox?chat= 只看这个会话（可以和 group、view 一起用）；没有的会话是空的；chat 为空 = 不筛",
+      s == 200 and [x["id"] for x in d["items"]] == ["a@chatroom:%d" % n for n in range(7, 0, -1)] and d["unread"] == {"all": 8, GID: 7, G2: 2, G3: 0}
+      and s2 == 200 and [x["id"] for x in d2["items"]] == ["wxid_z:8"] and s3 == 200 and d3["items"] == [] and not d3["has_more"]
+      and s4 == 200 and [x["id"] for x in d4["items"]] == ["a@chatroom:1"] and s5 == 200 and len(d5["items"]) == 8, (d, d2, d3, d4, len(d5["items"])))
+s, d = http("GET", "/api/inbox-chats")
+brief = lambda c: (c["id"], c["name"], c["kind"], c["timestamp"], c["unread"], c["groups"], c["last"]["id"])
+chats_all = [("wxid_z", "张三", "group", 8000, 1, [G2], "wxid_z:8"), ("a@chatroom", "群A", "group", 7000, 7, [GID, G2], "a@chatroom:7")]
+check("/api/inbox-chats 按会话汇总：新的在前，名字、类别、时间、未读数、所属组、最新一条；带各组未读数",
+      s == 200 and [brief(c) for c in d["chats"]] == chats_all and d["unread"] == {"all": 8, GID: 7, G2: 2, G3: 0}
+      and d["chats"][1]["last"]["deliveries"] == [] and d["chats"][1]["last"]["read"] is False, (s, d))
+s2, d2 = http("GET", "/api/inbox-chats?group=" + G2)
+s3, d3 = http("GET", "/api/inbox-chats?group=" + GID)
+s4, d4 = http("GET", "/api/inbox-chats?group=" + G3)
+s5, d5 = http("GET", "/api/inbox-chats?group=")
+check("/api/inbox-chats?group= 只列有消息在这个组的会话（未读数、最新一条只算这个组的）；空组是空的；group 为空 = 全部",
+      s2 == 200 and [brief(c) for c in d2["chats"]] == [("wxid_z", "张三", "group", 8000, 1, [G2], "wxid_z:8"), ("a@chatroom", "群A", "group", 1000, 1, [GID, G2], "a@chatroom:1")]
+      and s3 == 200 and [brief(c) for c in d3["chats"]] == [("a@chatroom", "群A", "group", 7000, 7, [GID, G2], "a@chatroom:7")]
+      and s4 == 200 and d4["chats"] == [] and d4["unread"] == d["unread"] and s5 == 200 and [brief(c) for c in d5["chats"]] == chats_all, (d2, d3, d4))
+s2, d2 = http("GET", "/api/inbox-chats?unread=1")
+s3, d3 = http("GET", "/api/inbox-chats?unread=0&x=1&limit=zz")
+check("/api/inbox-chats 带 unread=1（全是未读时同没带）；别的值和不认识的参数照常", s2 == 200 and [brief(c) for c in d2["chats"]] == chats_all
+      and s3 == 200 and [brief(c) for c in d3["chats"]] == chats_all, (d2, d3))
+check("/api/inbox-chats 别的 Host 403", http("GET", "/api/inbox-chats", host=False)[0] == 403, None)
 s, d = http("GET", "/api/state")
 check("/api/state 带总未读数", s == 200 and d.get("unread") == 8, d.get("unread"))
 real_unread, real_setup = app.inbox.unread_total, pipeline.setup_status
@@ -2006,6 +2038,12 @@ s, d = http("POST", "/api/inbox-read", {"group": G2}, csrf=TOKEN)
 check("inbox-read 按组标已读后未读数变", s == 200 and d == {"unread": {"all": 6, GID: 6, G2: 0, G3: 0}}, (s, d))
 s, d = http("GET", "/api/inbox")
 check("标了已读的不在未读视图里", [x["id"] for x in d["items"]] == ["a@chatroom:%d" % n for n in range(7, 1, -1)] and d["unread"]["all"] == 6, d)
+s, d = http("GET", "/api/inbox-chats?unread=1")
+s2, d2 = http("GET", "/api/inbox-chats?unread=1&group=" + G2)
+s3, d3 = http("GET", "/api/inbox-chats")
+check("/api/inbox-chats?unread=1 只列有未读的会话（已读光的不列，加 group 也一样）；不带还是都列",
+      s == 200 and [(c["id"], c["unread"]) for c in d["chats"]] == [("a@chatroom", 6)] and s2 == 200 and d2["chats"] == []
+      and s3 == 200 and [(c["id"], c["unread"]) for c in d3["chats"]] == [("wxid_z", 0), ("a@chatroom", 6)], (d, d2, d3))
 s, d = http("POST", "/api/inbox-read", {"group": "all"}, csrf=TOKEN)
 check("inbox-read group=all 全部标已读", s == 200 and d == {"unread": {"all": 0, GID: 0, G2: 0, G3: 0}}
       and http("GET", "/api/state")[1]["unread"] == 0, (s, d))
@@ -2013,6 +2051,24 @@ check("inbox-read 什么都没指定、ids 不是 id 列表 400，没令牌 403"
       and http("POST", "/api/inbox-read", {"ids": "a"}, csrf=TOKEN)[0] == 400 and http("POST", "/api/inbox-read", {"ids": [1]}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-read", {"group": 5}, csrf=TOKEN)[0] == 400 and http("POST", "/api/inbox-read", {"group": "all"})[0] == 403, None)
 check("inbox-read 空的 ids 不算错（页面没有可标的时照发）", http("POST", "/api/inbox-read", {"ids": []}, csrf=TOKEN)[0] == 200, None)
+s, d = http("POST", "/api/inbox-unread", {"ids": ["a@chatroom:3", "wxid_z:8", "没有这条"]}, csrf=TOKEN)
+s2, d2 = http("GET", "/api/inbox")
+check("inbox-unread 把这几条标回未读（没有的 id 跳过），返回各组未读数", s == 200 and d == {"unread": {"all": 2, GID: 1, G2: 1, G3: 0}}
+      and s2 == 200 and [x["id"] for x in d2["items"]] == ["wxid_z:8", "a@chatroom:3"], (s, d, d2))
+check("inbox-unread 空的 ids 不算错", http("POST", "/api/inbox-unread", {"ids": []}, csrf=TOKEN) == (200, {"unread": {"all": 2, GID: 1, G2: 1, G3: 0}}), None)
+check("inbox-unread 没有 ids、ids 不是 id 列表 400，没令牌 403", http("POST", "/api/inbox-unread", {}, csrf=TOKEN)[0] == 400
+      and http("POST", "/api/inbox-unread", {"ids": "a@chatroom:3"}, csrf=TOKEN)[0] == 400 and http("POST", "/api/inbox-unread", {"ids": [1]}, csrf=TOKEN)[0] == 400
+      and http("POST", "/api/inbox-unread", {"ids": ["x" * 201]}, csrf=TOKEN)[0] == 400
+      and http("POST", "/api/inbox-unread", {"ids": ["a@chatroom:2"]})[0] == 403 and http("GET", "/api/state")[1]["unread"] == 2, None)
+s, d = http("POST", "/api/inbox-read", {"chat": "a@chatroom"}, csrf=TOKEN)
+s2, d2 = http("GET", "/api/inbox-chats?unread=1")
+check("inbox-read chat 把这个会话全部标已读，别的会话不动，返回各组未读数", s == 200 and d == {"unread": {"all": 1, GID: 0, G2: 1, G3: 0}}
+      and [(c["id"], c["unread"]) for c in d2["chats"]] == [("wxid_z", 1)], (s, d, d2))
+check("inbox-read chat 不是字符串 400（连着没令牌 403），没有的会话照常 200 什么也不标", http("POST", "/api/inbox-read", {"chat": 5}, csrf=TOKEN)[0] == 400
+      and http("POST", "/api/inbox-read", {"chat": ["a@chatroom"]}, csrf=TOKEN)[0] == 400 and http("POST", "/api/inbox-read", {"chat": "a@chatroom"})[0] == 403
+      and http("POST", "/api/inbox-read", {"chat": "nope@chatroom"}, csrf=TOKEN) == (200, {"unread": {"all": 1, GID: 0, G2: 1, G3: 0}}), None)
+s, d = http("POST", "/api/inbox-read", {"chat": "wxid_z"}, csrf=TOKEN)
+check("inbox-read chat 标完，未读都清了", s == 200 and d == {"unread": {"all": 0, GID: 0, G2: 0, G3: 0}} and http("GET", "/api/inbox-chats?unread=1")[1]["chats"] == [], (s, d))
 for gid in (G2, G3):
     http("POST", "/api/group-delete", {"id": gid}, csrf=TOKEN)
 
@@ -2385,7 +2441,7 @@ web.ASSETS["/js/nope.js"] = ("js/nope.js", "text/javascript")  # 登记了、文
 s, d = http("GET", "/js/nope.js")
 del web.ASSETS["/js/nope.js"]
 check("登记了但文件不在的静态资源：404 JSON，不是异常", s == 404 and d == {"error": "页面不存在。"}, (s, d))
-check("inbox.js、group-editor.js 登记了（text/javascript）", web.ASSETS.get("/js/inbox.js") == ("js/inbox.js", "text/javascript")
+check("records.js、group-editor.js 登记了（text/javascript）", web.ASSETS.get("/js/records.js") == ("js/records.js", "text/javascript")
       and web.ASSETS.get("/js/group-editor.js") == ("js/group-editor.js", "text/javascript"), None)
 def raw_get(path, extra=""):
     a, b = socket.socketpair()
@@ -2398,7 +2454,7 @@ def raw_get(path, extra=""):
     t.join()
     head, body = raw.split(b"\r\n\r\n", 1)
     return int(head.split(b" ", 2)[1]), head.decode("latin-1"), body
-for asset in ("/", "/app.js", "/style.css", "/icon.svg", "/js/core.js", "/js/sessions.js", "/js/history.js", "/js/channels.js", "/js/destinations.js", "/js/inbox.js", "/js/group-editor.js", "/js/settings.js", "/js/backfill.js", "/js/setup.js"):
+for asset in ("/", "/app.js", "/style.css", "/icon.svg", "/js/core.js", "/js/sessions.js", "/js/history.js", "/js/channels.js", "/js/destinations.js", "/js/records.js", "/js/group-editor.js", "/js/settings.js", "/js/backfill.js", "/js/setup.js"):
     st_a, head_a, body_a = raw_get(asset)
     check("静态资源 %s 200" % asset, st_a == 200 and len(body_a) > 0, (st_a, head_a[:64]))
 
@@ -2770,6 +2826,21 @@ for url, f in pages:
 check("web/app.js 和 web/js/*.js 里 import 的每个模块都登记在 ASSETS、文件存在", len(wanted) >= 10 and not missing, (len(wanted), missing))
 check("web/js/ 里每个模块都登记在 ASSETS，ASSETS 里登记的文件都在", all("/js/" + f.name in web.ASSETS for f in (WEB / "js").glob("*.js"))
       and all((WEB / name).is_file() for name, _ in web.ASSETS.values()), [k for k, (n, _) in web.ASSETS.items() if not (WEB / n).is_file()])
+
+# ---------- 样式守卫：颜色只写在 style.css 的两个 :root 变量块里（浅色一块、深色一块），别处引用 --wx-* ----------
+ROOT_RE = _re.compile(r":root\s*\{[^}]*\}")
+css = (WEB / "style.css").read_text(encoding="utf-8")
+css_rest = _re.sub(r"/\*.*?\*/", "", ROOT_RE.sub("", css), flags=_re.S)  # 去掉两个变量块和注释
+css_rest = _re.sub(r"url\(\s*[\"']?data:[^)]*\)", "url()", css_rest)  # data: URI 里的 %23 之类不是颜色
+COLOR_RE = _re.compile(r"#(?:[0-9A-Fa-f]{3,4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})(?![\w-])|\b(?:rgba?|hsla?)\(")  # #id 选择器（#feed-x）不算
+leftovers = [ln.strip() for ln in css_rest.splitlines() if COLOR_RE.search(ln)]
+check("style.css 的颜色都走变量（两个 :root 变量块之外没有 #十六进制、rgb()、hsl() 字面量）", len(ROOT_RE.findall(css)) == 2 and not leftovers,
+      (len(ROOT_RE.findall(css)), leftovers[:5]))
+# 深色里自己的绿气泡（#3EB575）上，普通链接色（#7D90A9）只有约 1.25:1 看不见：两个块都要定义 --wx-link-on-self，右侧气泡里的链接要用它
+self_link_rule = _re.search(r"[^{}]*data-side=\"out\"[^{}]*\{[^}]*var\(--wx-link-on-self\)", css_rest)
+check("自己气泡里的链接用 --wx-link-on-self（浅色、深色两个 :root 块都定义；右侧气泡里的规则引用它）",
+      all("--wx-link-on-self:" in block for block in ROOT_RE.findall(css)) and bool(self_link_rule),
+      ([("--wx-link-on-self:" in block) for block in ROOT_RE.findall(css)], self_link_rule and self_link_rule.group(0)[:120]))
 
 # ---------- 设置文件位置：新目录 we-exporter；旧目录 wechat-cli-upload 有 config.json 就接着用（不搬数据）；都没有又没设 XDG 用项目里的 .local ----------
 import weexporter_cli

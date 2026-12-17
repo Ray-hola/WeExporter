@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY, ts INTEGER NOT NULL, chat_id TEXT NOT NULL, record TEXT NOT NULL,
     read INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, added REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts, id);
+CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages (chat_id, ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS messages_read ON messages (read, id);
 CREATE INDEX IF NOT EXISTS messages_unread_ts ON messages (ts DESC, id DESC) WHERE read = 0;
 CREATE INDEX IF NOT EXISTS messages_starred_ts ON messages (ts DESC, id DESC) WHERE starred = 1;
@@ -293,8 +294,8 @@ class Inbox:
                 params,
             )
 
-    def list(self, group_id, view: str, before, limit: int) -> dict:
-        """一页消息，新的在前（同一秒按 id 倒序）。group_id 为 None 是「全部」（一条只出现一次）。
+    def list(self, group_id, view: str, before, limit: int, chat_id=None) -> dict:
+        """一页消息，新的在前（同一秒按 id 倒序）。group_id 为 None 是「全部」（一条只出现一次）；chat_id 不为 None 只要这个会话的。
 
         before 取 ts < before 的；同一秒的消息不会被页边界切开（宁可这一页多给几条），不然下一页漏掉剩下的。"""
         if view not in VIEWS:
@@ -303,6 +304,9 @@ class Inbox:
         if group_id is not None:
             where.append("m.id IN (SELECT msg_id FROM memberships WHERE group_id = ?)")
             args.append(group_id)
+        if chat_id is not None:
+            where.append("m.chat_id = ?")
+            args.append(chat_id)
         if view != "all":
             where.append("m.read = 0" if view == "unread" else "m.starred = 1")
         if before is not None:
@@ -322,6 +326,36 @@ class Inbox:
                 rows = rows[:limit]
             return {"items": self._items(db, rows, group_id), "has_more": has_more}
 
+    def chats(self, group_id: str = None, unread_only: bool = False) -> list:
+        """按会话汇总，最新一条的时间倒序（同一秒按会话 id）：[{id, name, kind, groups, timestamp, unread, last}]。
+        last 是这个会话最新一条（同 list 的一项）、timestamp 是它的时间，name、kind 取它记录里的 chat（名字空就用会话 id）；
+        groups 是这个会话的消息所属的全部监控组（按第一次进组的先后）：组删了、消息因为收藏留下来的会话是空的，「全部」里照样列。
+        group_id 不为 None：只看这个组里的消息，没有消息在这个组的会话不列，未读数、时间、last 也只算这个组的（和 list 对得上）；
+        unread_only：只列有未读的。"""
+        cond, args, latest_cond = ("1", [], "1") if group_id is None else (
+            "m.id IN (SELECT msg_id FROM memberships WHERE group_id = ?)", [group_id],
+            "EXISTS (SELECT 1 FROM memberships WHERE msg_id = m.id AND group_id = ?)")
+        with self._db() as db:
+            db.execute("BEGIN")  # 下面几条查询看同一个快照：中途有写入、清理，会话和它的最新一条也不会错开
+            found = db.execute(f"SELECT m.chat_id, MAX(m.ts) AS latest, SUM(m.read = 0) AS unread FROM messages m WHERE {cond} GROUP BY m.chat_id "
+                               f"{'HAVING unread > 0 ' if unread_only else ''}ORDER BY latest DESC, m.chat_id", args).fetchall()
+            # 每个会话取最新一条：组的条件写成按这条消息查 memberships 的 EXISTS（主键 (msg_id, group_id)），
+            # 别用 IN (SELECT …)：那样每个会话都把整个组的 id 重建一遍，大库里按组汇总要几秒
+            lasts = self._items(db, [db.execute(f"SELECT * FROM messages m WHERE {latest_cond} AND m.chat_id = ? ORDER BY m.ts DESC, m.id DESC LIMIT 1",
+                                                (*args, r["chat_id"])).fetchone() for r in found], group_id)
+            groups = {}
+            for g in db.execute("SELECT m.chat_id, g.group_id FROM messages m JOIN memberships g ON g.msg_id = m.id "
+                                "GROUP BY m.chat_id, g.group_id ORDER BY MIN(g.rowid)"):
+                groups.setdefault(g["chat_id"], []).append(g["group_id"])
+        result = []
+        for r, last in zip(found, lasts):
+            chat = last.get("chat") if isinstance(last.get("chat"), dict) else {}
+            name, kind = chat.get("name"), chat.get("kind")
+            result.append({"id": r["chat_id"], "name": name if isinstance(name, str) and name else r["chat_id"],
+                           "kind": kind if isinstance(kind, str) else "", "groups": groups.get(r["chat_id"], []),
+                           "timestamp": r["latest"], "unread": r["unread"], "last": last})
+        return result
+
     def _items(self, db, rows: list, group_id) -> list:
         """记录 + read、starred、groups、deliveries。投递结果：看某个组给这个组的加上手动发送的；「全部」里是所有的；
         同一目的地都只留最新一次（按写入先后）。每个投递带 state，空的（旧版的行）按 ok 补成 sent / failed；
@@ -339,15 +373,23 @@ class Inbox:
         return [{**json.loads(r["record"]), "read": bool(r["read"]), "starred": bool(r["starred"]),
                  "groups": groups.get(r["id"], []), "deliveries": list(deliveries.get(r["id"], {}).values())} for r in rows]
 
-    def mark_read(self, ids: list = None, group_id: str = None, everything: bool = False) -> None:
-        """标已读：指定的几条 / 这个组的全部 / 所有。已读跟着消息走，共有的消息在别的组里也是已读。"""
+    def mark_read(self, ids: list = None, group_id: str = None, everything: bool = False, chat_id: str = None) -> None:
+        """标已读：指定的几条 / 这个组的全部 / 这个会话的全部 / 所有。已读跟着消息走，共有的消息在别的组里也是已读。"""
         with self._db(write=True) as db:
             if everything:
                 db.execute("UPDATE messages SET read = 1")
             if group_id is not None:
                 db.execute("UPDATE messages SET read = 1 WHERE id IN (SELECT msg_id FROM memberships WHERE group_id = ?)", (group_id,))
+            if chat_id is not None:
+                db.execute("UPDATE messages SET read = 1 WHERE chat_id = ?", (chat_id,))
             for part, marks in _chunks(list(ids or [])):
                 db.execute(f"UPDATE messages SET read = 1 WHERE id IN ({marks})", part)
+
+    def mark_unread(self, ids: list) -> None:
+        """把这几条标回未读（不在收件箱里的 id 跳过）。"""
+        with self._db(write=True) as db:
+            for part, marks in _chunks(list(ids)):
+                db.execute(f"UPDATE messages SET read = 0 WHERE id IN ({marks})", part)
 
     def star(self, msg_id: str, on: bool) -> None:
         with self._db(write=True) as db:

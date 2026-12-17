@@ -156,7 +156,7 @@ class Sender:
             return done or self._result(dest_id, now, True, "前哨链接网关每分钟最多 %d 批，已排队，稍后自动发出" % QIANSHAO_PER_MIN, "queued")
         if status in ("sent", "acked"):  # 已经发出去了（比如 step 先一步发的）
             return self._result(dest_id, now, True, "已发出", "sent")
-        if status == "parked":  # 搁置的在「设置 → 目的地」里重试或丢弃
+        if status == "parked":  # 搁置的在「目的地」页里重试或丢弃
             return self._result(dest_id, now, False, row["last_error"] or "已搁置", "failed")
         return self._result(dest_id, now, False, "已丢弃" if status == "discarded" else "没有这一批", "failed")
 
@@ -204,7 +204,7 @@ class Sender:
             else:
                 if not permanent:  # 满一天搁置：目的地照样等到这批的下次时间，不马上拿下一批去撞
                     self._hold_until(b, now, reason)
-                text = "%s · 有一批没发出去，已搁置：%s（在「设置 → 目的地」里重试或丢弃）" % (name, reason)
+                text = "%s · 有一批没发出去，已搁置：%s（在「目的地」页里重试或丢弃）" % (name, reason)
             self._note((dest_id, "park", reason), text, now)
             self._alert(text, ("park", dest_id))
         else:  # 等一会再发，收件箱保持「排队中」；整个目的地等到这批的下次时间

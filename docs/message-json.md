@@ -6,12 +6,12 @@
 |---|---|---|
 | 按天的 JSONL | `~/Downloads/微信消息/<组名>/<日期>.jsonl`（默认文件夹，可在「设置 → 通用」改；日期是台北时间的日子），开了「存 JSON」的监控组抓到的每条新消息追加一行。这些 `.jsonl` 和同日期的 `<日期>/` 媒体文件夹会过期：早于保留期（默认 30 天）的，控制台启动时和每天清一次；想当档案留着，在「设置 → 通用 → 保留多久」选「一直留」 | 复制到 `~/Downloads/微信消息/<组名>/<日期>/`，`media.file` 是相对组文件夹的路径 |
 | 控制台接口 | `GET http://127.0.0.1:8765/api/messages` | `media.url` 是控制台取文件的地址（`/api/media?...`） |
-| 导出 JSON | 查询历史 →「导出 JSON」，存成 `~/Downloads/<会话>-<日期>.zip`（日期是台北时间的日子） | zip 里 `messages.json` + `files/`，`media.file` 是 `files/...` |
+| 导出 JSON | 联系人 →「导出 JSON」，存成 `~/Downloads/<会话>-<日期>.zip`（日期是台北时间的日子） | zip 里 `messages.json` + `files/`，`media.file` 是 `files/...` |
 | webhook | 目的地选「结构化 JSON」；记录装在信封里，见 [protocol.md](protocol.md)（WeImporter 推送和拉取口给的是同一种信封） | 不带文件，`media` 只有类型、是否在本机，没有 `media.file`、`media.url` |
 
 记录由 `wechat_cli_plus.build_record` 从消息原始 XML 生成（wechat-cli 带 `WECHAT_PLUS_JSON=1` 运行），
 出口在 `wechat_records.py`。格式有不兼容的改动时 `schema` 改成 `wechat-message/2`。
-控制台收件箱里的已读、收藏、投递状态存在 `.local/inbox.db`，不属于消息 JSON：上面四个出口的记录都不带这些字段，格式仍是 `wechat-message/1`。
+控制台「记录」里的已读、收藏、投递状态存在 `.local/inbox.db`，不属于消息 JSON：上面四个出口的记录都不带这些字段，格式仍是 `wechat-message/1`。
 
 ## 公共字段
 
@@ -144,7 +144,7 @@
 
 | 参数 | 说明 |
 |---|---|
-| `chat` | 会话名（和「查询历史」里一样）；不填就必须给 `keyword`，搜全部会话 |
+| `chat` | 会话名（和「联系人」里一样）；不填就必须给 `keyword`，搜全部会话 |
 | `keyword` | 关键词 |
 | `start` / `end` | `YYYY-MM-DD`，台北的日子：从 `start` 那天台北 0 点到 `end` 那天台北 23:59:59（控制台换成本机时间再问上游） |
 | `type` | `text`、`link`、`file`、`image`、`voice`、`video`、`sticker`、`location`、`call`、`system` |
@@ -172,5 +172,5 @@ curl -s 'http://127.0.0.1:8765/api/messages?chat=%E6%96%87%E4%BB%B6%E4%BC%A0%E8%
 接收方要跟着改，对照表见 [protocol.md 第 6.1 节](protocol.md)。
 
 签名、令牌和其他 webhook 一样（`X-Wechat-Signature: sha256=<HMAC>`、`Authorization: Bearer`）。
-`kind` 是 `live`（监控）、`backfill`（提取历史）、`manual`（「发到…」）；「设置 → 目的地」里的「测试」发的测试批 `kind` 是 `test`
+`kind` 是 `live`（监控）、`backfill`（提取历史）、`manual`（「发到…」）；「目的地」页里的「测试」发的测试批 `kind` 是 `test`
 （`source_id` 是 `wechat-test`，不进发件流），接收端认出来丢掉就行。

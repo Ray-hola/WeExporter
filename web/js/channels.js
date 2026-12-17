@@ -80,7 +80,7 @@ function channelRow(item) {
   return li;
 }
 
-// 元宝对这条视频的回答（收件箱里配上的）：长的收起成几行、可展开。一条回答带几个视频时，几个视频下是同一段
+// 元宝对这条视频的回答（记录里配上的）：长的收起成几行、可展开。一条回答带几个视频时，几个视频下是同一段
 function summaryNode(item) {
   const wrap = el("div", "yb");
   const head = el("div", "yb-head");

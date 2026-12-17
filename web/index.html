@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>微信监控转发</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
@@ -20,22 +20,35 @@
         <h1 class="sr-only">微信监控转发</h1>
       </div>
 
+      <!-- 六个图标位：上面「看」（记录、联系人）和「配」（监控、视频号），下面设好就不常动的（目的地、设置）。只放图标，名字在 title / aria-label。
+           每个图标一对 wx-svg-outline（空心）/ wx-svg-solid（实心），选中显示实心；颜色都来自 currentColor -->
       <nav class="views wx-nav" id="views" aria-label="功能" hidden>
-        <a href="#inbox" id="nav-inbox" class="wx-nav-item" title="收件箱" aria-label="收件箱">
+        <a href="#records" id="nav-records" class="wx-nav-item" title="记录" aria-label="记录">
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <path class="wx-svg-outline" d="M12 4.2c-4.86 0-8.8 3.27-8.8 7.3 0 2.18 1.15 4.14 2.98 5.48L5.3 20.1l3.38-1.68c1.04.25 2.16.38 3.32.38 4.86 0 8.8-3.27 8.8-7.3S16.86 4.2 12 4.2Z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
             <path class="wx-svg-solid" d="M12 4.2c-4.86 0-8.8 3.27-8.8 7.3 0 2.18 1.15 4.14 2.98 5.48L5.3 20.1l3.38-1.68c1.04.25 2.16.38 3.32.38 4.86 0 8.8-3.27 8.8-7.3S16.86 4.2 12 4.2Z" fill="currentColor"/>
           </svg>
           <span class="rail-badge" id="rail-unread" hidden></span>
-          <span class="sr-only">收件箱</span>
+          <span class="sr-only">记录</span>
         </a>
 
-        <a href="#history" id="nav-history" class="wx-nav-item" title="查询历史" aria-label="查询历史">
+        <a href="#contacts" id="nav-contacts" class="wx-nav-item" title="联系人" aria-label="联系人">
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-            <path class="wx-svg-outline" d="M5.5 4.5h13A1.5 1.5 0 0 1 20 6v12a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18V6a1.5 1.5 0 0 1 1.5-1.5Zm2.5 4.2h8m-8 3.5h8m-8 3.5h5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
-            <path class="wx-svg-solid" d="M5.5 3.8h13A2.2 2.2 0 0 1 20.7 6v12a2.2 2.2 0 0 1-2.2 2.2h-13A2.2 2.2 0 0 1 3.3 18V6a2.2 2.2 0 0 1 2.2-2.2Zm2.5 5.6h8a.8.8 0 0 0 0-1.6H8a.8.8 0 0 0 0 1.6Zm0 3.5h8a.8.8 0 0 0 0-1.6H8a.8.8 0 0 0 0 1.6Zm0 3.5h5a.8.8 0 0 0 0-1.6H8a.8.8 0 0 0 0 1.6Z" fill="currentColor"/>
+            <circle class="wx-svg-outline" cx="12" cy="8.3" r="3.5" fill="none" stroke="currentColor" stroke-width="1.65"/>
+            <path class="wx-svg-outline" d="M4.7 19.6c.6-3.7 3.5-5.8 7.3-5.8s6.7 2.1 7.3 5.8" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+            <circle class="wx-svg-solid" cx="12" cy="8.2" r="4.1" fill="currentColor"/>
+            <path class="wx-svg-solid" d="M3.9 20.3c.5-4.4 3.8-7 8.1-7s7.6 2.6 8.1 7c.05.5-.3.9-.8.9H4.7c-.5 0-.85-.4-.8-.9Z" fill="currentColor"/>
           </svg>
-          <span class="sr-only">查询历史</span>
+          <span class="sr-only">联系人</span>
+        </a>
+
+        <a href="#monitor" id="nav-monitor" class="wx-nav-item" title="监控" aria-label="监控">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <path class="wx-svg-outline" d="M2.9 12c2-4 5.3-6.2 9.1-6.2s7.1 2.2 9.1 6.2c-2 4-5.3 6.2-9.1 6.2S4.9 16 2.9 12Z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+            <circle class="wx-svg-outline" cx="12" cy="12" r="2.9" fill="none" stroke="currentColor" stroke-width="1.65"/>
+            <path class="wx-svg-solid" fill-rule="evenodd" d="M2.2 12c2.1-4.5 5.6-7.1 9.8-7.1s7.7 2.6 9.8 7.1c-2.1 4.5-5.6 7.1-9.8 7.1S4.3 16.5 2.2 12ZM12 8.8a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4Z" fill="currentColor"/>
+          </svg>
+          <span class="sr-only">监控</span>
         </a>
 
         <a href="#channels" id="nav-channels" class="wx-nav-item" title="视频号" aria-label="视频号">
@@ -47,9 +60,21 @@
           <span class="sr-only">视频号</span>
         </a>
 
+        <a href="#destinations" id="nav-destinations" class="wx-nav-item wx-nav-bottom" title="目的地" aria-label="目的地">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <path class="wx-svg-outline" d="M19.44 4.56 4.32 10.92l5.76 2.28 2.28 5.76ZM10.32 13.2l8.88-8.4" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+            <path class="wx-svg-solid" d="M4.32 10.92 19.14 4.23 9.78 12.87ZM10.39 13.53 19.75 4.89 12.36 18.96Z" fill="currentColor"/>
+          </svg>
+          <!-- 发送有问题时亮：手动测试失败、目的地暂停发送、有搁置的批次、发件流打不开（destinations.js 的 destAlert，app.js 调） -->
+          <span class="rail-dot" id="rail-dest-dot" hidden></span>
+          <span class="sr-only">目的地</span>
+        </a>
+
         <a href="#settings" id="nav-settings" class="wx-nav-item wx-nav-bottom" title="设置" aria-label="设置">
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-            <path d="M4.5 6.8h15M4.5 12h15M4.5 17.2h15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+            <path class="wx-svg-outline" d="M10.31 4.69L10.66 2.49L13.34 2.49L13.69 4.69L15.97 5.64L17.78 4.33L19.67 6.22L18.36 8.03L19.31 10.31L21.51 10.66L21.51 13.34L19.31 13.69L18.36 15.97L19.67 17.78L17.78 19.67L15.97 18.36L13.69 19.31L13.34 21.51L10.66 21.51L10.31 19.31L8.03 18.36L6.22 19.67L4.33 17.78L5.64 15.97L4.69 13.69L2.49 13.34L2.49 10.66L4.69 10.31L5.64 8.03L4.33 6.22L6.22 4.33L8.03 5.64Z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+            <circle class="wx-svg-outline" cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.65"/>
+            <path class="wx-svg-solid" fill-rule="evenodd" d="M10.31 4.69L10.66 2.49L13.34 2.49L13.69 4.69L15.97 5.64L17.78 4.33L19.67 6.22L18.36 8.03L19.31 10.31L21.51 10.66L21.51 13.34L19.31 13.69L18.36 15.97L19.67 17.78L17.78 19.67L15.97 18.36L13.69 19.31L13.34 21.51L10.66 21.51L10.31 19.31L8.03 18.36L6.22 19.67L4.33 17.78L5.64 15.97L4.69 13.69L2.49 13.34L2.49 10.66L4.69 10.31L5.64 8.03L4.33 6.22L6.22 4.33L8.03 5.64Z M12 8.9a3.1 3.1 0 1 0 0 6.2 3.1 3.1 0 0 0 0-6.2Z" fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/>
           </svg>
           <span class="rail-dot" id="rail-update-dot" hidden></span>
           <span class="sr-only">设置</span>
@@ -57,7 +82,7 @@
       </nav>
 
       <!-- 几个组在监控、上次检查；出错时变红写原因，点它去相关的地方（某个组的消息、设置） -->
-      <a class="run-state wx-rail-status" id="run-state" href="#inbox" data-mode="idle" aria-live="polite" title="正在连接本机服务…">
+      <a class="run-state wx-rail-status" id="run-state" href="#records" data-mode="idle" aria-live="polite" title="正在连接本机服务…">
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
           <rect x="6.5" y="3.5" width="11" height="17" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
           <circle cx="12" cy="17.2" r=".9" fill="currentColor"/>
@@ -93,7 +118,7 @@
               <p class="quiet" id="setup-loading">正在检查…</p>
               <ol class="steps" id="setup-steps"></ol>
               <div class="setup-foot">
-                <a class="btn primary" id="setup-start" href="#inbox" hidden>开始使用</a>
+                <a class="btn primary" id="setup-start" href="#records" hidden>开始使用</a>
                 <button class="btn" type="button" id="setup-report">复制诊断报告</button>
               </div>
               <!-- 剪贴板写不进去时：报告放在这里选中，按 ⌘C 复制 -->
@@ -110,182 +135,67 @@
       <!-- 就绪后的工作台：左列 260px 列表 + 右列内容画布 -->
       <div class="console wx-console" id="console" hidden>
 
-        <!-- 收件箱：左边「全部」和各监控组，右边选中的消息；点「组设置」右边换成这个组的编辑页 -->
-        <div class="split" id="inbox-view">
-          <section class="pane wx-list-col" aria-labelledby="folders-title">
+        <!-- 记录（原来的收件箱）：左边置顶「全部」和每个会话（按最新消息倒序），「全部组 ▾」筛组、只看有未读；右边选中的会话（或「全部」）的消息流（js/records.js、js/stream.js）。
+             窄窗口里列表和消息只显示一个（data-pane），消息顶栏左边出「返回」 -->
+        <div class="split" id="records-view" data-pane="list">
+          <section class="pane wx-list-col" aria-labelledby="chats-title">
             <div class="pane-head wx-list-head wx-drag-bar">
-              <h2 id="folders-title" class="sr-only">收件箱</h2>
+              <h2 id="chats-title" class="sr-only">会话</h2>
               <div class="wx-search-box">
                 <svg class="wx-search-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
                   <circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.4"/>
                   <path d="m10.5 10.5 3.1 3.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
                 </svg>
-                <label class="sr-only" for="folder-search">搜索监控组</label>
-                <input id="folder-search" type="search" maxlength="120" placeholder="搜索" autocomplete="off">
+                <label class="sr-only" for="records-search">搜索会话</label>
+                <input id="records-search" type="search" maxlength="120" placeholder="搜索" autocomplete="off">
               </div>
-              <button class="wx-add-btn" type="button" id="folder-add" title="新建监控组" aria-label="新建监控组">
-                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                  <path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-                </svg>
+              <button class="wx-filter-btn" type="button" id="chat-filter" aria-haspopup="menu" aria-expanded="false">
+                <span id="chat-filter-label">全部组</span>
+                <svg viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><path d="m2 3.5 3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
             </div>
-            <ul class="rows group-list wx-list-scroll" id="folder-list"></ul>
+            <ul class="rows wx-list-scroll" id="records-chats"></ul>
           </section>
 
           <section class="pane inbox wx-chat-col" id="inbox-pane" aria-labelledby="inbox-title">
             <div class="pane-head inbox-head wx-chat-head wx-drag-bar">
               <div class="wx-head-main">
+                <button class="wx-back" type="button" id="records-back"><span aria-hidden="true">‹</span>返回</button>
                 <h2 id="inbox-title" tabindex="-1">全部</h2>
-                <span class="pill" id="inbox-status" data-mode="idle" hidden><i aria-hidden="true"></i><span></span></span>
+                <span class="wx-head-sub" id="records-sub" hidden></span>
               </div>
               <div class="head-actions wx-head-tools">
                 <fieldset class="seg seg-wx">
                   <legend class="sr-only">显示哪些消息</legend>
-                  <label><input type="radio" name="inbox-view" value="unread" checked><span>未读</span></label>
-                  <label><input type="radio" name="inbox-view" value="all"><span>全部</span></label>
-                  <label><input type="radio" name="inbox-view" value="starred"><span>收藏</span></label>
+                  <label><input type="radio" name="records-view" value="all" checked><span>全部</span></label>
+                  <label><input type="radio" name="records-view" value="starred"><span>收藏</span></label>
                 </fieldset>
-                <button class="btn small" type="button" id="inbox-read-all">全部标为已读</button>
-                <button class="btn small" type="button" id="inbox-run" hidden>开始</button>
-                <button class="btn small" type="button" id="inbox-backfill" hidden>提取历史…</button>
-                <button class="btn small wx-more-btn" type="button" id="inbox-settings" hidden title="组设置" aria-label="组设置">
-                  <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-                    <circle cx="4.5" cy="10" r="1.4" fill="currentColor"/>
-                    <circle cx="10" cy="10" r="1.4" fill="currentColor"/>
-                    <circle cx="15.5" cy="10" r="1.4" fill="currentColor"/>
+                <button class="wx-icon-btn" type="button" id="records-read-all" title="全部标为已读" aria-label="全部标为已读">
+                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                    <path d="m1.6 8.4 3 3 6.2-6.6M7.4 11.1l.3.3 6.2-6.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
                   </svg>
-                  <span class="sr-only">组设置</span>
                 </button>
               </div>
             </div>
-            <!-- 提取历史的进度（扫描中 / 等确认 / 放进发件流 / 完成），见 js/backfill.js -->
-            <div class="backfill-row" id="backfill-row" hidden>
-              <div class="bf-row-text">
-                <p id="bf-row-text"></p>
-                <progress id="bf-row-progress" aria-label="提取历史的进度" hidden></progress>
-              </div>
-              <span class="bf-row-actions">
-                <button class="btn small" type="button" id="bf-row-open">查看</button>
-                <button class="btn small" type="button" id="bf-row-cancel">取消</button>
-                <button class="btn small" type="button" id="bf-row-dismiss">知道了</button>
-              </span>
-            </div>
             <p class="inbox-alert" id="inbox-alert" role="alert" hidden></p>
-            <div class="results-scroll inbox-scroll wx-chat-scroll" id="inbox-scroll">
+            <!-- 消息流同微信：旧的在上、新的在下，打开停在最底；滚到顶自动往前读一页，顶上一行小字写「正在读更早的消息…」「没有更早的了」 -->
+            <div class="results-scroll inbox-scroll wx-chat-scroll" id="inbox-scroll" tabindex="-1">
+              <p class="wx-stream-edge" id="inbox-older"></p>
               <ol class="messages inbox-list wx-stream" id="inbox-list"></ol>
               <p class="empty" id="inbox-empty" hidden></p>
-              <div class="more-row"><button class="btn small" type="button" id="inbox-more" hidden>加载更早</button></div>
             </div>
-          </section>
-
-          <section class="pane editor wx-chat-col" id="group-editor" aria-labelledby="g-title" hidden>
-            <form id="group-form" class="wx-editor-form" novalidate>
-              <div class="pane-head editor-head wx-chat-head wx-drag-bar">
-                <button class="btn ghost" type="button" id="g-back"><span aria-hidden="true">‹</span>返回消息</button>
-                <h2 id="g-title">组设置</h2>
-                <span class="pill" id="g-status" data-mode="idle"><i aria-hidden="true"></i><span></span></span>
-              </div>
-
-              <div class="wx-sheet-scroll">
-                <div class="wx-card">
-                  <div class="form-row">
-                    <label class="row-label" for="g-name">名称</label>
-                    <div class="row-body">
-                      <input id="g-name" name="name" maxlength="30" placeholder="给这个组起个名字" autocomplete="off" required>
-                    </div>
-                  </div>
-
-                  <div class="form-row" role="group" aria-labelledby="g-chats-label">
-                    <div class="row-label" id="g-chats-label">盯哪些会话</div>
-                    <div class="row-body">
-                      <ul class="chips" id="g-chats"></ul>
-                      <button class="btn small" type="button" id="g-chats-add">选择会话</button>
-                    </div>
-                  </div>
-
-                  <div class="form-row" role="group" aria-labelledby="g-filter-label">
-                    <div class="row-label" id="g-filter-label">只要哪些消息<small>都不填就全要</small></div>
-                    <div class="row-body">
-                      <div class="toggles" id="g-types" aria-label="消息类型">
-                        <label><input type="checkbox" name="types" value="text"><span>文字</span></label>
-                        <label><input type="checkbox" name="types" value="link"><span>链接</span></label>
-                        <label><input type="checkbox" name="types" value="channels"><span>视频号</span></label>
-                        <label><input type="checkbox" name="types" value="image"><span>图片</span></label>
-                        <label><input type="checkbox" name="types" value="video"><span>视频</span></label>
-                        <label><input type="checkbox" name="types" value="file"><span>文件</span></label>
-                        <label><input type="checkbox" name="types" value="voice"><span>语音</span></label>
-                        <label><input type="checkbox" name="types" value="chat_record"><span>合并转发</span></label>
-                        <label><input type="checkbox" name="types" value="other"><span>其他</span></label>
-                      </div>
-                      <div class="fields">
-                        <label class="field"><span class="field-label">包含关键词</span>
-                          <input name="include" maxlength="1200" placeholder="芯片，GPU（有一个就算）" autocomplete="off"></label>
-                        <label class="field"><span class="field-label">排除关键词</span>
-                          <input name="exclude" maxlength="1200" placeholder="广告，招聘" autocomplete="off"></label>
-                        <label class="field wide"><span class="field-label">只看这些人</span>
-                          <input name="senders" maxlength="1200" placeholder="备注名或微信号，逗号隔开" autocomplete="off"></label>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div class="form-row" role="group" aria-labelledby="g-dests-label">
-                    <div class="row-label" id="g-dests-label">发到哪儿</div>
-                    <div class="row-body">
-                      <ul class="checklist" id="g-dests"></ul>
-                      <p class="quiet" id="g-dests-empty">还没有目的地。不发也行，新消息照样收进收件箱。</p>
-                      <button class="btn small" type="button" id="g-dest-add">添加目的地</button>
-                    </div>
-                  </div>
-
-                  <div class="form-row">
-                    <label class="row-label" for="g-poll">多久查一次</label>
-                    <div class="row-body">
-                      <select id="g-poll" name="poll_sec"></select>
-                    </div>
-                  </div>
-
-                  <div class="form-row" role="group" aria-labelledby="g-notify-label">
-                    <div class="row-label" id="g-notify-label">提醒</div>
-                    <div class="row-body switches">
-                      <label class="switch"><input type="checkbox" name="notify" role="switch">
-                        <span>新消息弹通知<small>菜单栏 app 弹；免打扰时段不弹，见「<a href="#settings/alerts">设置 → 提醒</a>」</small></span></label>
-                    </div>
-                  </div>
-
-                  <div class="form-row" role="group" aria-labelledby="g-more-label">
-                    <div class="row-label" id="g-more-label">另外</div>
-                    <div class="row-body switches">
-                      <label class="switch"><input type="checkbox" name="archive" role="switch">
-                        <span>存 JSON<small id="g-archive-path"></small><small id="g-archive-note">改组名会换一个新文件夹存，旧文件夹不再按「保留多久」清理。</small></span></label>
-                      <label class="switch"><input type="checkbox" name="channels" role="switch">
-                        <span>视频号分享链接自动下载<small>需要元宝登录，见「<a href="#settings/account">设置 → 账号</a>」</small></span></label>
-                    </div>
-                  </div>
-
-                  <div class="form-foot">
-                    <button class="btn ghost danger" type="button" id="g-delete">删除这个组</button>
-                    <span class="quiet" id="g-save-state" role="status"></span>
-                    <button class="btn" type="button" id="g-save-backfill" hidden>保存并提取历史</button>
-                    <button class="btn primary" type="submit" id="g-save">保存</button>
-                  </div>
-                </div>
-
-                <div class="wx-card">
-                  <div class="form-row activity-row" role="group" aria-labelledby="g-activity-label">
-                    <div class="row-label" id="g-activity-label">活动</div>
-                    <div class="row-body">
-                      <ol class="activity" id="activity-list"></ol>
-                      <p class="quiet" id="activity-empty">开始监控后，这个组的转发记录显示在这里。</p>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </form>
+            <!-- 往上翻着时来了新消息：消息区底部居中「N 条新消息」，点它回到最底（读屏礼貌地念出来） -->
+            <div class="wx-new-wrap" aria-live="polite">
+              <button class="wx-new-pill" type="button" id="records-new" hidden>
+                <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="m2.5 4.5 3.5 3.5 3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span id="records-new-count"></span>
+              </button>
+            </div>
           </section>
         </div>
 
-        <!-- 查询历史 -->
-        <div class="split" id="history-view" hidden>
+        <!-- 联系人（原来的查询历史）：左边会话、右边历史（js/history.js）。窄窗口里列表和历史只显示一个（data-pane），历史顶栏左边出「返回」 -->
+        <div class="split" id="contacts-view" data-pane="list" hidden>
           <section class="pane wx-list-col" aria-labelledby="picker-title">
             <div class="pane-head wx-list-head wx-drag-bar">
               <h2 id="picker-title" class="sr-only">会话</h2>
@@ -307,8 +217,9 @@
           <section class="pane results wx-chat-col" aria-labelledby="history-title">
             <div class="results-head wx-chat-head wx-drag-bar">
               <div class="wx-head-main">
-                <a class="btn ghost back-link" id="history-back" href="#inbox" hidden><span aria-hidden="true">‹</span>返回收件箱</a>
-                <h2 id="history-title">查询历史</h2>
+                <button class="wx-back" type="button" id="contacts-back"><span aria-hidden="true">‹</span>返回</button>
+                <a class="btn ghost back-link" id="history-back" href="#records" hidden><span aria-hidden="true">‹</span>返回记录</a>
+                <h2 id="history-title" tabindex="-1">联系人</h2>
                 <span class="quiet" id="history-count" role="status"></span>
               </div>
               <span class="export wx-head-tools">
@@ -357,6 +268,198 @@
           </section>
         </div>
 
+        <!-- 监控：左边监控组列表（搜索、「+」新建），右边选中组的设置（顶栏组名 + 「监控中」开关、五块分组表单、底栏删除 / 保存）。js/monitor.js、js/group-editor.js。
+             窄窗口里列表和设置只显示一个（data-pane），设置顶栏左边出「返回」 -->
+        <div class="split" id="monitor-view" data-pane="list" hidden>
+          <section class="pane wx-list-col" aria-labelledby="groups-title">
+            <div class="pane-head wx-list-head wx-drag-bar">
+              <h2 id="groups-title" class="sr-only">监控组</h2>
+              <div class="wx-search-box">
+                <svg class="wx-search-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+                  <circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.4"/>
+                  <path d="m10.5 10.5 3.1 3.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+                </svg>
+                <label class="sr-only" for="group-search">搜索监控组</label>
+                <input id="group-search" type="search" maxlength="120" placeholder="搜索" autocomplete="off">
+              </div>
+              <a class="wx-add-btn" href="#monitor/new" id="group-add" title="新建监控组" aria-label="新建监控组">
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                </svg>
+              </a>
+            </div>
+            <div class="wx-list-scroll">
+              <ul class="rows group-list" id="group-list"></ul>
+              <p class="empty" id="group-empty" hidden></p>
+            </div>
+          </section>
+
+          <!-- 一个监控组都没有（宽窗口）：右边是引导 -->
+          <section class="pane wx-chat-col" id="monitor-empty" aria-labelledby="monitor-empty-title" hidden>
+            <div class="pane-head wx-chat-head wx-drag-bar">
+              <h2 id="monitor-empty-title">监控</h2>
+            </div>
+            <div class="monitor-guide">
+              <p class="monitor-guide-title">还没有监控组</p>
+              <p class="quiet">监控组盯住几个微信会话，新消息按你设的条件筛一遍，收进「记录」，再发到你选的目的地。</p>
+              <a class="btn primary" href="#monitor/new">新建监控组</a>
+            </div>
+          </section>
+
+          <section class="pane editor wx-chat-col" id="group-editor" aria-labelledby="g-title" hidden>
+            <div class="pane-head editor-head wx-chat-head wx-drag-bar">
+              <div class="wx-head-main">
+                <button class="wx-back" type="button" id="g-back"><span aria-hidden="true">‹</span>返回</button>
+                <h2 id="g-title" tabindex="-1">组设置</h2>
+                <span class="pill" id="g-status" data-mode="idle"><i aria-hidden="true"></i><span></span></span>
+              </div>
+              <!-- 开始 / 暂停这个组（POST /api/group-run）；在表单外面，拨它不算「改了没保存」 -->
+              <label class="switch" id="monitor-run-box"><input type="checkbox" id="monitor-run" role="switch"><span>监控中</span></label>
+            </div>
+            <p class="inbox-alert" id="g-alert" role="alert" hidden></p>
+            <!-- 提取历史的进度（扫描中 / 等确认 / 放进发件流 / 完成），见 js/backfill.js -->
+            <div class="backfill-row" id="backfill-row" hidden>
+              <div class="bf-row-text">
+                <p id="bf-row-text"></p>
+                <progress id="bf-row-progress" aria-label="提取历史的进度" hidden></progress>
+              </div>
+              <span class="bf-row-actions">
+                <button class="btn small" type="button" id="bf-row-open">查看</button>
+                <button class="btn small" type="button" id="bf-row-cancel">取消</button>
+                <button class="btn small" type="button" id="bf-row-dismiss">知道了</button>
+              </span>
+            </div>
+
+            <form id="group-form" class="wx-editor-form" novalidate>
+              <div class="wx-sheet-scroll">
+                <!-- 1. 会话 -->
+                <section class="wx-group" aria-labelledby="g-sec-chats">
+                  <h3 class="wx-group-title" id="g-sec-chats">会话</h3>
+                  <div class="wx-card">
+                    <div class="form-row">
+                      <label class="row-label" for="g-name">名称</label>
+                      <div class="row-body">
+                        <input id="g-name" name="name" maxlength="30" placeholder="给这个组起个名字" autocomplete="off" required>
+                      </div>
+                    </div>
+                    <div class="form-row" role="group" aria-labelledby="g-chats-label">
+                      <div class="row-label" id="g-chats-label">盯哪些会话</div>
+                      <div class="row-body">
+                        <ul class="chips" id="g-chats"></ul>
+                        <button class="btn small" type="button" id="g-chats-add">选择会话</button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <!-- 2. 只转发 -->
+                <section class="wx-group" aria-labelledby="g-sec-filter">
+                  <h3 class="wx-group-title" id="g-sec-filter">只转发</h3>
+                  <div class="wx-card">
+                    <div class="form-row" role="group" aria-labelledby="g-types-label">
+                      <div class="row-label" id="g-types-label">类型</div>
+                      <div class="row-body">
+                        <div class="toggles" id="g-types" aria-label="消息类型">
+                          <label><input type="checkbox" name="types" value="text"><span>文字</span></label>
+                          <label><input type="checkbox" name="types" value="link"><span>链接</span></label>
+                          <label><input type="checkbox" name="types" value="channels"><span>视频号</span></label>
+                          <label><input type="checkbox" name="types" value="image"><span>图片</span></label>
+                          <label><input type="checkbox" name="types" value="video"><span>视频</span></label>
+                          <label><input type="checkbox" name="types" value="file"><span>文件</span></label>
+                          <label><input type="checkbox" name="types" value="voice"><span>语音</span></label>
+                          <label><input type="checkbox" name="types" value="chat_record"><span>合并转发</span></label>
+                          <label><input type="checkbox" name="types" value="other"><span>其他</span></label>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="form-row">
+                      <label class="row-label" for="g-include">包含关键词</label>
+                      <div class="row-body">
+                        <input id="g-include" name="include" maxlength="1200" placeholder="芯片，GPU（有一个就算）" autocomplete="off">
+                      </div>
+                    </div>
+                    <div class="form-row">
+                      <label class="row-label" for="g-exclude">排除关键词</label>
+                      <div class="row-body">
+                        <input id="g-exclude" name="exclude" maxlength="1200" placeholder="广告，招聘" autocomplete="off">
+                      </div>
+                    </div>
+                    <div class="form-row">
+                      <label class="row-label" for="g-senders">只看这些人</label>
+                      <div class="row-body">
+                        <input id="g-senders" name="senders" maxlength="1200" placeholder="备注名或微信号，逗号隔开" autocomplete="off">
+                      </div>
+                    </div>
+                  </div>
+                  <p class="wx-group-note">都不填就全要。</p>
+                </section>
+
+                <!-- 3. 发到 -->
+                <section class="wx-group" aria-labelledby="g-sec-dests">
+                  <h3 class="wx-group-title" id="g-sec-dests">发到</h3>
+                  <div class="wx-card">
+                    <ul class="checklist" id="g-dests"></ul>
+                    <p class="quiet wx-card-note" id="g-dests-empty">还没有目的地。不发也行，新消息照样收进记录。</p>
+                    <div class="wx-card-action">
+                      <button class="btn small" type="button" id="g-dest-add">添加目的地</button>
+                    </div>
+                  </div>
+                </section>
+
+                <!-- 4. 节奏与提醒 -->
+                <section class="wx-group" aria-labelledby="g-sec-pace">
+                  <h3 class="wx-group-title" id="g-sec-pace">节奏与提醒</h3>
+                  <div class="wx-card">
+                    <div class="form-row">
+                      <label class="row-label" for="g-poll">多久查一次</label>
+                      <div class="row-body">
+                        <select id="g-poll" name="poll_sec"></select>
+                      </div>
+                    </div>
+                    <div class="form-row" role="group" aria-labelledby="g-notify-label">
+                      <div class="row-label" id="g-notify-label">新消息提醒</div>
+                      <div class="row-body switches">
+                        <label class="switch"><input type="checkbox" name="notify" role="switch">
+                          <span>新消息弹通知<small>菜单栏 app 弹；免打扰时段不弹，见「<a href="#settings/alerts">设置 → 提醒</a>」</small></span></label>
+                      </div>
+                    </div>
+                    <div class="form-row" role="group" aria-labelledby="g-archive-label">
+                      <div class="row-label" id="g-archive-label">存到哪个文件夹</div>
+                      <div class="row-body switches">
+                        <label class="switch"><input type="checkbox" name="archive" role="switch">
+                          <span>存 JSON<small id="g-archive-path"></small><small id="g-archive-note">改组名会换一个新文件夹存，旧文件夹不再按「保留多久」清理。</small></span></label>
+                      </div>
+                    </div>
+                    <div class="form-row" role="group" aria-labelledby="g-channels-label">
+                      <div class="row-label" id="g-channels-label">视频号</div>
+                      <div class="row-body switches">
+                        <label class="switch"><input type="checkbox" name="channels" role="switch">
+                          <span>视频号分享链接自动下载<small>需要元宝登录，见「<a href="#settings/account">设置 → 账号</a>」</small></span></label>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <!-- 5. 最近活动（默认收起） -->
+                <details class="wx-group" id="g-activity-box">
+                  <summary class="wx-group-title">最近活动</summary>
+                  <div class="wx-card">
+                    <ol class="activity" id="activity-list"></ol>
+                    <p class="quiet wx-card-note" id="activity-empty">开始监控后，这个组的转发记录显示在这里。</p>
+                  </div>
+                </details>
+              </div>
+
+              <div class="form-foot wx-form-bar">
+                <button class="btn ghost danger" type="button" id="g-delete">删除这个组</button>
+                <span class="quiet" id="g-save-state" role="status"></span>
+                <button class="btn" type="button" id="g-save-backfill">保存并提取历史</button>
+                <button class="btn primary" type="submit" id="g-save">保存</button>
+              </div>
+            </form>
+          </section>
+        </div>
+
         <!-- 视频号：左边贴链接（元宝登录在「设置 → 账号」），右边下载记录和元宝总结 -->
         <div class="split" id="channels-view" hidden>
           <section class="pane wx-list-col" aria-labelledby="channels-title">
@@ -384,7 +487,51 @@
           </section>
         </div>
 
-        <!-- 设置：左边六个栏目，右边选中栏目的内容（#settings/<栏目>） -->
+        <!-- 目的地：往哪儿发。上面是目的地列表（原来设置里的「目的地」栏目），下面是拉取口（原来「设置 → 数据接口」里的），元素 id 都没变 -->
+        <section class="pane wx-settings-col" id="destinations-view" aria-labelledby="dests-title" hidden>
+          <div class="pane-head wx-chat-head wx-drag-bar">
+            <h2 id="dests-title" tabindex="-1">目的地</h2>
+            <button class="btn small primary" type="button" id="dest-open">添加</button>
+          </div>
+          <div class="wx-sheet-scroll">
+            <div class="wx-card">
+              <p class="form-error dest-outbox-error" id="dest-outbox-error" role="alert" hidden></p>
+              <ul class="rows dests" id="dest-list"></ul>
+              <p class="empty" id="dest-empty">还没有目的地。在这里加好，再到「监控」页各组的「发到」里勾选。</p>
+            </div>
+            <div class="wx-card">
+              <div class="form-row" role="group" aria-labelledby="s-feed-label">
+                <div class="row-label" id="s-feed-label">拉取口<small>给「拉取口（拉）」目的地用</small></div>
+                <div class="row-body">
+                  <div class="login-row">
+                    <label class="switch"><input type="checkbox" id="s-feed-on" role="switch"><span>开启拉取口</span></label>
+                    <span class="pill" id="feed-state" role="status" data-mode="idle"><i aria-hidden="true"></i><span>没开</span></span>
+                  </div>
+                  <form class="folder feed-addr" id="s-feed-form" novalidate>
+                    <label class="field-label" for="s-feed-addr" id="s-feed-addr-label">监听地址</label>
+                    <div class="folder-edit">
+                      <input id="s-feed-addr" type="text" maxlength="21" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:8766">
+                      <button class="btn small" type="submit" id="s-feed-save" aria-describedby="s-feed-addr-label">保存</button>
+                    </div>
+                  </form>
+                  <p class="form-error" id="s-feed-error" role="alert" hidden></p>
+                  <p class="quiet hint" id="s-feed-lan" hidden></p>
+                  <p class="quiet hint" id="s-feed-hint">地址写 127.0.0.1（只给这台 Mac）、0.0.0.0（所有网卡），或这台 Mac 在局域网、Tailscale（100.64–127.x.x）里的地址。
+                    接收端带拉取令牌按顺序取批次、处理完再确认；没确认的下次还会给，过了「保留多久」还没取走的删掉；确认过的 7 天后删掉。</p>
+                </div>
+              </div>
+              <div class="form-row" role="group" aria-labelledby="s-curl-label">
+                <div class="row-label" id="s-curl-label">取数示例</div>
+                <div class="row-body">
+                  <code class="curl" id="feed-curl"></code>
+                  <button class="btn small" type="button" id="feed-copy">复制</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 设置：左边五个栏目，右边选中栏目的内容（#settings/<栏目>） -->
         <div class="split" id="settings-view" hidden>
           <nav class="pane wx-list-col" aria-labelledby="settings-title">
             <div class="pane-head wx-list-head wx-drag-bar">
@@ -411,17 +558,6 @@
                   <span class="wx-row-body">
                     <span class="wx-row-top"><span class="row-name">提醒</span></span>
                     <span class="row-sub">未读数、出错通知、免打扰、各组通知</span>
-                  </span>
-                </a>
-              </li>
-              <li>
-                <a class="row-button wx-list-row" href="#settings/destinations" data-section="destinations">
-                  <span class="wx-avatar" data-hue="0" aria-hidden="true">
-                    <svg viewBox="0 0 20 20" width="18" height="18"><path d="M16.2 3.8 3.6 9.1l4.8 1.9 1.9 4.8 5.9-12Zm-7.6 7.2 7.4-7" fill="none" stroke="#fff" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                  </span>
-                  <span class="wx-row-body">
-                    <span class="wx-row-top"><span class="row-name">目的地</span></span>
-                    <span class="row-sub">新消息发到哪儿</span>
                   </span>
                 </a>
               </li>
@@ -454,7 +590,7 @@
                   </span>
                   <span class="wx-row-body">
                     <span class="wx-row-top"><span class="row-name">数据接口</span></span>
-                    <span class="row-sub">拉取口、来源、JSON 文件夹</span>
+                    <span class="row-sub">来源、JSON 文件夹、本机接口</span>
                   </span>
                 </a>
               </li>
@@ -515,7 +651,7 @@
                         <option value="365">365 天</option>
                         <option value="0">一直留</option>
                       </select>
-                      <p class="quiet hint">收件箱和存下的 JSON 都按这个清（控制台启动时，和有组在监控时每天一次）。收件箱里收藏的消息会留着；存下的 JSON 只按日期清。
+                      <p class="quiet hint">记录和存下的 JSON 都按这个清（控制台启动时，和有组在监控时每天一次）。记录里收藏的消息会留着；存下的 JSON 只按日期清。
                         发件流里拉取口没人来取的、搁置的批次也按这个删（每小时看一次）；一直留就不删。</p>
                     </div>
                   </div>
@@ -562,7 +698,7 @@
                   <div class="form-row" role="group" aria-labelledby="s-menubar-label">
                     <div class="row-label" id="s-menubar-label">菜单栏</div>
                     <div class="row-body switches">
-                      <label class="switch"><input type="checkbox" id="s-badge" role="switch"><span>图标旁显示收件箱未读数</span></label>
+                      <label class="switch"><input type="checkbox" id="s-badge" role="switch"><span>图标旁显示记录未读数</span></label>
                     </div>
                   </div>
                   <div class="form-row" role="group" aria-labelledby="s-errors-label">
@@ -587,25 +723,10 @@
                     <div class="row-label" id="s-notify-label">各组新消息<small>和组设置里的「提醒」是同一个开关</small></div>
                     <div class="row-body switches">
                       <ul class="notify-list" id="s-notify-list"></ul>
-                      <p class="quiet" id="s-notify-empty" hidden>还没有监控组。到「收件箱」里<a href="#inbox/new/settings">新建监控组</a>。</p>
+                      <p class="quiet" id="s-notify-empty" hidden>还没有监控组。到「监控」页<a href="#monitor/new">新建监控组</a>。</p>
                     </div>
                   </div>
                   <p class="quiet pane-note">通知都由菜单栏 app 弹；在浏览器里打开控制台时不弹。</p>
-                </div>
-              </div>
-            </section>
-
-            <!-- 目的地 -->
-            <section class="pane wx-settings-pane" id="set-destinations" data-section-pane="destinations" aria-labelledby="dests-title" hidden>
-              <div class="pane-head wx-chat-head wx-drag-bar">
-                <h2 id="dests-title" tabindex="-1">目的地</h2>
-                <button class="btn small primary" type="button" id="dest-open">添加</button>
-              </div>
-              <div class="wx-sheet-scroll">
-                <div class="wx-card">
-                  <p class="form-error dest-outbox-error" id="dest-outbox-error" role="alert" hidden></p>
-                  <ul class="rows dests" id="dest-list"></ul>
-                  <p class="empty" id="dest-empty">还没有目的地。在这里加好，再到各组的「组设置 → 发到哪儿」里勾选。</p>
                 </div>
               </div>
             </section>
@@ -673,33 +794,6 @@
               </div>
               <div class="wx-sheet-scroll">
                 <div class="wx-card">
-                  <div class="form-row" role="group" aria-labelledby="s-feed-label">
-                    <div class="row-label" id="s-feed-label">拉取口<small>给「拉取口（拉）」目的地用</small></div>
-                    <div class="row-body">
-                      <div class="login-row">
-                        <label class="switch"><input type="checkbox" id="s-feed-on" role="switch"><span>开启拉取口</span></label>
-                        <span class="pill" id="feed-state" role="status" data-mode="idle"><i aria-hidden="true"></i><span>没开</span></span>
-                      </div>
-                      <form class="folder feed-addr" id="s-feed-form" novalidate>
-                        <label class="field-label" for="s-feed-addr" id="s-feed-addr-label">监听地址</label>
-                        <div class="folder-edit">
-                          <input id="s-feed-addr" type="text" maxlength="21" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:8766">
-                          <button class="btn small" type="submit" id="s-feed-save" aria-describedby="s-feed-addr-label">保存</button>
-                        </div>
-                      </form>
-                      <p class="form-error" id="s-feed-error" role="alert" hidden></p>
-                      <p class="quiet hint" id="s-feed-lan" hidden></p>
-                      <p class="quiet hint" id="s-feed-hint">地址写 127.0.0.1（只给这台 Mac）、0.0.0.0（所有网卡），或这台 Mac 在局域网、Tailscale（100.64–127.x.x）里的地址。
-                        接收端带拉取令牌按顺序取批次、处理完再确认；没确认的下次还会给，过了「保留多久」还没取走的删掉；确认过的 7 天后删掉。</p>
-                    </div>
-                  </div>
-                  <div class="form-row" role="group" aria-labelledby="s-curl-label">
-                    <div class="row-label" id="s-curl-label">取数示例</div>
-                    <div class="row-body">
-                      <code class="curl" id="feed-curl"></code>
-                      <button class="btn small" type="button" id="feed-copy">复制</button>
-                    </div>
-                  </div>
                   <div class="form-row" role="group" aria-labelledby="s-sources-label">
                     <div class="row-label" id="s-sources-label">来源</div>
                     <div class="row-body">
@@ -708,9 +802,10 @@
                   </div>
                   <dl class="facts">
                     <dt>JSON 文件夹</dt><dd><code id="archive-dir">~/Downloads/微信消息</code>/组名/日期.jsonl，图片文件的副本放同名文件夹</dd>
-                    <dt>本机接口</dt><dd><code id="api-example">GET /api/messages?chat=会话名&amp;limit=50</code>，参数同查询历史</dd>
+                    <dt>本机接口</dt><dd><code id="api-example">GET /api/messages?chat=会话名&amp;limit=50</code>，参数同联系人页</dd>
                     <dt>格式说明</dt><dd>项目里的 <code>docs/message-json.md</code></dd>
                   </dl>
+                  <p class="quiet pane-note">拉取口（给「拉取口（拉）」目的地用）的开关、地址和取数示例，现在在「<a href="#destinations">目的地</a>」页。</p>
                 </div>
               </div>
             </section>
@@ -751,17 +846,18 @@
     </div>
   </dialog>
 
-  <!-- 发到…：把收件箱里的一条（连着发的一块）手动发给任一目的地，还在排队的当场再发；丢弃过的不会再发到那个目的地 -->
+  <!-- 发到…：把记录里的一条（连着发的一块）手动发给任一目的地，还在排队的当场再发；丢弃过的不会再发到那个目的地 -->
   <dialog id="send-dialog" closedby="any" aria-labelledby="send-title">
     <div class="dialog-head">
       <h1 id="send-title">发到…</h1>
       <span class="quiet" id="send-what"></span>
     </div>
+    <p class="send-failed" id="send-failed" role="alert" hidden></p>
     <fieldset>
       <legend class="sr-only">目的地</legend>
       <ul class="checklist" id="send-dests"></ul>
     </fieldset>
-    <p class="quiet" id="send-empty" hidden>还没有目的地。到「<a href="#settings/destinations">设置 → 目的地</a>」里添加。</p>
+    <p class="quiet" id="send-empty" hidden>还没有目的地。到「<a href="#destinations">目的地</a>」页添加。</p>
     <p class="send-result" id="send-result" role="status" hidden></p>
     <div class="dialog-actions">
       <button class="btn" type="button" id="send-close">关闭</button>
@@ -814,7 +910,7 @@
         <input id="dest-token" name="token" type="password" required maxlength="512" placeholder="WeImporter 里生成的接收令牌" autocomplete="off" spellcheck="false">
         <p class="quiet">令牌存入 macOS 钥匙串，不落盘。发出去的是结构化记录。</p>
       </div>
-      <p class="quiet" id="dest-pull-note" hidden>拉取口不用填地址：建好后给你一个只显示一次的拉取令牌，接收端带着它从这台 Mac 的拉取口按顺序取批次。拉取口的开关、地址和取数示例在「设置 → 数据接口」。</p>
+      <p class="quiet" id="dest-pull-note" hidden>拉取口不用填地址：建好后给你一个只显示一次的拉取令牌，接收端带着它从这台 Mac 的拉取口按顺序取批次。拉取口的开关、地址和取数示例在「目的地」页的「拉取口」里。</p>
       <p class="form-error" id="dest-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button class="btn" type="button" id="dest-cancel">取消</button>
@@ -855,7 +951,7 @@
   <dialog id="secret-dialog" aria-labelledby="secret-title">
     <div class="dialog-head"><h1 id="secret-title">记下签名 secret</h1></div>
     <p id="secret-note-webhook">它只显示这一次。接收方用它校验请求头 <code>X-Wechat-Signature</code>（请求体的 HMAC-SHA256）。</p>
-    <p id="secret-note-pull" hidden><span id="secret-pull-once">拉取令牌只显示这一次</span>。接收端每次请求带上 <code>Authorization: Bearer &lt;令牌&gt;</code>；取数示例在「设置 → 数据接口」。</p>
+    <p id="secret-note-pull" hidden><span id="secret-pull-once">拉取令牌只显示这一次</span>。接收端每次请求带上 <code>Authorization: Bearer &lt;令牌&gt;</code>；取数示例在「目的地」页的「拉取口」里。</p>
     <div class="secret-row">
       <label class="sr-only" for="secret-value" id="secret-label">签名 secret</label>
       <input id="secret-value" type="text" readonly spellcheck="false">
@@ -886,7 +982,7 @@
           <input type="date" id="bf-date">
         </div>
         <p class="quiet" id="bf-end"></p>
-        <p class="quiet">先按这个组的过滤条件把每个会话数一遍给你看，确认之前什么都不推。提取的消息进收件箱（直接算已读、不弹通知）、开了存 JSON 的照存，推完打一个 zip 放进「下载」。</p>
+        <p class="quiet">先按这个组的过滤条件把每个会话数一遍给你看，确认之前什么都不推。提取的消息进记录（直接算已读、不弹通知）、开了存 JSON 的照存，推完打一个 zip 放进「下载」。</p>
       </div>
       <div class="bf-step" id="bf-preview" hidden>
         <p class="bf-summary" id="bf-summary"></p>
