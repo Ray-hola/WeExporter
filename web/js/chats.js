@@ -26,6 +26,60 @@ let pickerTerm = "";
 let pickerRaf = 0;
 let pickerObserver = null;
 
+// 会话页的未读数是微信自己的（会话列表读来的那一刻），控制台改不了微信。「全部标为已读」、点开会话只在控制台里清掉：
+// 记下会话此刻的未读数，之后只显示比它多出来的（新来的）；微信那边比记的少了（在微信里读过）就忘掉、照微信的显示。
+// 记在这台机器的 localStorage（读不出来当没记，丢了就是红数字回来）
+const READ_KEY = "wx-chats-read";
+let readNotes = loadReadNotes();
+
+function loadReadNotes() {
+  try {
+    const v = JSON.parse(localStorage.getItem(READ_KEY) ?? "{}");
+    if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+    return Object.fromEntries(Object.entries(v).filter(([, n]) => Number.isInteger(n) && n > 0));
+  } catch {
+    return {};
+  }
+}
+
+function saveReadNotes() {
+  try {
+    localStorage.setItem(READ_KEY, JSON.stringify(readNotes));
+  } catch {}
+}
+
+const shownUnread = (s) => Math.max(0, (s.unread || 0) - (readNotes[s.username] || 0));
+
+// 这些会话在控制台里标已读：记下此刻微信的未读数（没有未读的不用记）。画不画由叫的人管
+function markChatsRead(sessions) {
+  for (const s of sessions) {
+    if (!s.username) continue;
+    if (s.unread > 0) readNotes[s.username] = s.unread;
+    else delete readNotes[s.username];
+  }
+  saveReadNotes();
+}
+
+// 点开一个会话：它的红数字也清掉（同微信点开会话）。清了返回 true
+function openedChat(chat) {
+  const s = chat && sessionInfo(chat);
+  if (!s || shownUnread(s) === 0) return false;
+  markChatsRead([s]);
+  return true;
+}
+
+// 会话列表重读了：微信那边比记的少了（在微信里读过）的忘掉
+function forgetReadInWeChat() {
+  let changed = false;
+  for (const s of state.sessions) {
+    if (Object.hasOwn(readNotes, s.username) && (s.unread || 0) < readNotes[s.username]) {
+      delete readNotes[s.username];
+      changed = true;
+    }
+  }
+  if (changed) saveReadNotes();
+}
+
 // 窄窗口里列表和消息只显示一个：list 只见左边的会话，detail 只见消息（顶栏左边「返回」回列表）；宽窗口两边都在，这个属性不起作用。
 // moveFocus：焦点跟过去（列表藏起来了，焦点别留在看不见的地方）
 const narrow = () => matchMedia("(max-width: 759px)").matches;
@@ -39,6 +93,7 @@ function setPane(pane, moveFocus = false) {
 export function openContext(chat, at) {
   setPane("detail");  // 先露出消息区再查：定位到那条要量得出高度
   historyChat = chat;
+  openedChat(chat);
   byId("history-form").reset();
   byId("picker-search").value = "";
   renderPicker();
@@ -59,6 +114,7 @@ function makePickRow(r) {
     radio.addEventListener("click", () => setPane("detail", true));  // 点已经选中的那行不触发 change，窄窗口也要进消息
     radio.addEventListener("change", () => {
       historyChat = radio.value;
+      if (openedChat(historyChat)) renderPicker();
       if (historyChat || byId("q-keyword").value.trim()) runHistory();
       else showHistoryHint("输入关键词，在全部会话里搜索。");
     });
@@ -150,7 +206,7 @@ function renderPicker() {
         sub: s.last_message || "",
         time: s.time || "",
         username: s.username || "",
-        unread: s.unread || 0,
+        unread: shownUnread(s),
         is_group: Boolean(s.is_group),
       });
     }
@@ -160,6 +216,8 @@ function renderPicker() {
     base.splice(1, 0, {chat: historyChat, label: contactName(historyChat) || historyChat, sub: "当前选中的会话", time: "", username: historyChat, unread: 0, is_group: false});
   }
   pickerRows = base;
+  // 「全部标为已读」标的是全部会话（不只是搜出来的）：哪个会话都没有红数字才灰掉
+  byId("chats-read-all").disabled = !state.sessions.some((s) => !s.missing && shownUnread(s) > 0);
   // 换了搜索词回到第一块；别的重画（会话列表重读了、「看上下文」进来）画回原来那么多：没变的行原地留着，有焦点的那行还在
   if (term !== pickerTerm) {
     pickerTerm = term;
@@ -368,6 +426,10 @@ async function exportLinks() {
 export function init() {
   byId("picker-search").addEventListener("input", schedulePickerRender);
   byId("picker-list").addEventListener("contextmenu", openRowMenu);
+  byId("chats-read-all").addEventListener("click", () => {
+    markChatsRead(state.sessions);
+    renderPicker();
+  });
   byId("media-dialog").addEventListener("close", () => byId("media-stage").replaceChildren());
   byId("history-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -386,6 +448,7 @@ export function init() {
   }).observe(byId("results-scroll"));
   // 会话列表和自己是谁（/api/me）读完了：左边的会话跟着重绘；读过的消息当场重画，自己发的换到右边、用上自己的头像（会话页不轮询，不重画要等到下一次查询）
   onSessionsLoaded(() => {
+    forgetReadInWeChat();
     renderPicker();
     if (hist.loaded) renderList();
   });

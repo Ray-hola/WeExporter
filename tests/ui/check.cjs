@@ -2591,6 +2591,9 @@ const PAGES = {
   // 滚到顶自动往前读一页；搜关键词；从监控「看上下文」进来，顶上有「返回监控」；旧地址 #contacts?chat=…、#history… 跳成 #chats…
   async chats(page, t) {
     const enc = encodeURIComponent;
+    // 点开会话会在 localStorage 记下它此刻的未读数（控制台里清掉红数字，见下面「全部标为已读」）：别的页「看上下文」点开过的先忘掉，从微信的数开始
+    await go(page, "#chats");
+    await page.evaluate(() => localStorage.removeItem("wx-chats-read"));
     const want = ["全部会话", "产品群·汽车AI", "算力观察", "李四", "智驾供应链交流群（2）", "456@chatroom", "文件传输助手", "周七", "王五"];
     // 左边每一行：值（会话 id，空串是「全部会话」）、名字、是不是选中
     const rows = () => page.$$eval("#picker-list .pick", (labels) => labels.map((l) => ({chat: l.querySelector("input").value,
@@ -2838,6 +2841,60 @@ const PAGES = {
     side = await right();
     t("  在它里面搜「另一个」：GET messages 带会话 id 和关键词，标题「「另一个」· 李四」（写名字，不写会话 id）",
       q?.chat === "wxid_li4b" && q.keyword === "另一个" && side.title === "「另一个」· 李四", {q, title: side.title});
+
+    /* 「全部标为已读」（会话列表顶上 ✓✓）：会话页的未读数是微信自己的，只在控制台里清掉——记下各会话此刻的数（localStorage wx-chats-read），
+       之后只显示比它多出来的；微信那边比记的少了（在微信里读过）就忘掉、照微信的显示；点开会话也清它自己的。不发请求，微信那边不变 */
+    const READ = "wx-chats-read";
+    const same = (a, b) => JSON.stringify(Object.entries(a ?? {}).sort()) === JSON.stringify(Object.entries(b).sort());
+    const badges = () => page.$$eval("#picker-list .pick", (ls) => Object.fromEntries(ls.map((l) => [l.querySelector("input").value, l.querySelector(".wx-unread")?.textContent ?? ""])
+      .filter(([, n]) => n)));
+    const readBtn = () => page.evaluate(() => {
+      const b = document.getElementById("chats-read-all");
+      return b && {disabled: b.disabled, label: b.getAttribute("aria-label"), shown: b.getBoundingClientRect().width > 0};
+    });
+    const notes = () => page.evaluate((k) => JSON.parse(localStorage.getItem(k) ?? "null"), READ);
+    const reloadList = async () => { await page.evaluate(() => document.getElementById("chat-refresh").click()); await settle(page); };
+    const WECHAT = {"123@chatroom": "4", "789@chatroom": "2", "wxid_li4": "2", "456@chatroom": "1"};
+    await page.evaluate((k) => localStorage.removeItem(k), READ);  // 上面点开过产品群：从微信的数开始
+    await go(page, "#chats");
+    await listed();
+    let red = {before: await badges(), btn: await readBtn()};
+    t("会话列表顶上有「全部标为已读」（✓✓），有未读时能点", same(red.before, WECHAT) && red.btn?.shown && !red.btn.disabled && red.btn.label === "全部标为已读", red);
+    const posted = (await calls(page)).length;
+    await page.click("#chats-read-all");
+    await settle(page);
+    red = {after: await badges(), btn: await readBtn(), notes: await notes(), posts: (await calls(page)).length - posted,
+      wechat: await page.evaluate(() => window.__mock.db.sessions.map((s) => s.unread).join())};
+    t("点「全部标为已读」：红数字全没了、按钮灰掉；localStorage 记下各会话此刻的未读数；不发请求，微信那边（会话列表的数）不变",
+      Object.keys(red.after).length === 0 && red.btn.disabled && same(red.notes, {"123@chatroom": 4, "789@chatroom": 2, "wxid_li4": 2, "456@chatroom": 1})
+      && red.posts === 0 && red.wechat === "4,2,2,0,1,0,0,0", red);
+    await go(page, "#chats");
+    await listed();
+    red = {after: await badges(), btn: await readBtn()};
+    t("  重新打开控制台：还是没有红数字（记在这台机器上），按钮灰着", Object.keys(red.after).length === 0 && red.btn.disabled, red);
+    await page.evaluate(() => {
+      const s = window.__mock.db.sessions;
+      s.find((x) => x.username === "123@chatroom").unread = 6;
+      s.find((x) => x.username === "wxid_li4").unread = 0;
+    });
+    await reloadList();
+    red = {after: await badges(), btn: await readBtn(), notes: await notes()};
+    t("  产品群又来 2 条（微信 4→6）、李四在微信里读了（2→0），会话列表重读：产品群写 2（只算新来的），李四没有数、记的也忘掉，按钮又能点",
+      same(red.after, {"123@chatroom": "2"}) && !red.btn.disabled && same(red.notes, {"123@chatroom": 4, "789@chatroom": 2, "456@chatroom": 1}), red);
+    await page.evaluate(() => { window.__mock.db.sessions.find((x) => x.username === "wxid_li4").unread = 3; });
+    await reloadList();
+    red = {after: await badges()};
+    t("  李四又来 3 条：写 3（记的已经忘了，照微信的数）", same(red.after, {"123@chatroom": "2", "wxid_li4": "3"}), red);
+    await page.click('#picker-list .pick:has(input[value="123@chatroom"])');
+    await loaded();
+    red = {after: await badges(), notes: await notes()};
+    t("  点开产品群：它的红数字没了（记成此刻的 6），李四的还在", same(red.after, {"wxid_li4": "3"}) && red.notes?.["123@chatroom"] === 6, red);
+    await page.evaluate((k) => localStorage.setItem(k, "{坏的"), READ);
+    await go(page, "#chats");
+    await listed();
+    red = {after: await badges()};
+    t("  localStorage 里的值读不出来：照微信的数显示，页面照常", same(red.after, WECHAT), red);
+    await page.evaluate((k) => localStorage.removeItem(k), READ);  // 别的检查照微信的数
 
     /* 只读：不写控制台自己的视频号下载状态（channels_state 只有 /api/inbox 给，/api/messages 没有，写了就一律是「未下载」）；
        视频号卡片自己的「卡片没有分享链接，下载不了」照留。监控页同一条照写下载状态（假数据里 AbC123x 进行中 → 下载中） */

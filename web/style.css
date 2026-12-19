@@ -341,7 +341,8 @@ html[data-host="macos"] .wx-rail { padding-top: 46px; }
   width: 28px; height: 28px; flex: none; display: grid; place-items: center;
   border-radius: var(--wx-radius); border: 0; background: var(--wx-fill); color: var(--wx-text-2); cursor: pointer;
 }
-.wx-add-btn:hover { background-image: linear-gradient(var(--wx-hover), var(--wx-hover)); color: var(--wx-text); }
+.wx-add-btn:hover:not(:disabled) { background-image: linear-gradient(var(--wx-hover), var(--wx-hover)); color: var(--wx-text); }
+.wx-add-btn:disabled { color: var(--wx-text-3); cursor: default; }
 .wx-add-btn[aria-current="true"] { background: var(--wx-accent-bg); color: var(--wx-accent); }
 
 .wx-picker-set { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
