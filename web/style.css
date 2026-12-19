@@ -245,7 +245,7 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
   background: var(--wx-rail-bg); border-right: 1px solid var(--wx-line);
   user-select: none; z-index: 4;
 }
-html[data-host="macos"] .wx-rail { padding-top: 46px; }
+html[data-host="macos"] .wx-rail { padding-top: 34px; }  /* 让出收紧后的红绿灯（WechatMonitor.swift 的 tuckWindowButtons） */
 
 .wx-me-avatar {
   order: 1; width: var(--wx-avatar); height: var(--wx-avatar); border-radius: var(--wx-radius); flex: none;

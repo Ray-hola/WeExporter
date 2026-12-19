@@ -1046,6 +1046,27 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
         web.navigationDelegate = self
         web.uiDelegate = self
         bridge.handle = { [weak self] body in self?.onMessage?(body) }
+        // 系统重排标题栏（第一次显示、改大小、退出全屏）会把红绿灯摆回原位，每次都再收一遍
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResizeNotification,
+                     NSWindow.didEndLiveResizeNotification, NSWindow.didExitFullScreenNotification] {
+            _ = NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                self?.tuckWindowButtons()
+            }
+        }
+    }
+
+    /// 红绿灯收紧、整排放进页面 54pt 宽的窄栏（style.css 的 --wx-rail-w），不再压在窄栏右边线上；
+    /// 竖直位置照系统的。全屏时标题栏归系统管，不动
+    private func tuckWindowButtons() {
+        let kinds: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        let buttons = kinds.compactMap { window.standardWindowButton($0) }
+        guard buttons.count == 3, !window.styleMask.contains(.fullScreen) else { return }
+        let rail: CGFloat = 54, width = buttons[0].frame.width, pitch = width + 2
+        var x = ((rail - 2 * pitch - width) / 2).rounded()
+        for button in buttons {
+            button.setFrameOrigin(NSPoint(x: x, y: button.frame.minY))
+            x += pitch
+        }
     }
 
     func show(reload: Bool = false) {
