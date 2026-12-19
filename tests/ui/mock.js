@@ -433,6 +433,13 @@
           text: `第 ${i + 1} 个群的消息`, links: [], read: true, deliveries: []});
       }
     },
+    // 会话页：微信里另有一个也叫「李四」的会话（wxid_li4b，排在原来那个后面），有一条自己的消息。按名字查上游认的是排前面的那个（假接口同上游，取第一个）
+    "same-name": (db) => {
+      const ts = T0 - 30 * 60, li4 = db.sessions.findIndex((s) => s.username === "wxid_li4");
+      db.sessions.splice(li4 + 1, 0, {...db.sessions[li4], username: "wxid_li4b", unread: 0, last_message: "我是另一个李四"});
+      db.history.push({...structuredClone(db.history[0]), id: "wxid_li4b:1", chat: {id: "wxid_li4b", name: "李四", kind: "private"},
+        sender: {id: "wxid_li4b", name: "李四"}, timestamp: ts, time: iso(ts), text: "我是另一个李四"});
+    },
     // 联系人页：GET contacts 慢 800 毫秒才回（目录读到之前，列表下面写「正在读取…」）；db.contactsAsked 记发出了几次（gets 要等回了才记）
     "slow-contacts": (db) => {
       db.contactsAsked = 0;

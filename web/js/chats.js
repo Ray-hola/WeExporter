@@ -3,7 +3,7 @@
 // 监控的「看上下文」走 #chats?chat=…&at=…（见 openContext）；从监控来的，页头有「返回监控」（app.js 的路由管）。
 // 右键一行：「查看名片」（联系人目录里有的才有）、「加到监控组…」（同联系人页名片上那个菜单）；「全部会话」没有右键菜单
 import {byId, el, toast, api, state, centerIn, avatarNode} from "./core.js";
-import {chatName, onSessionsLoaded} from "./sessions.js";
+import {sessionInfo, onSessionsLoaded} from "./sessions.js";
 import {renderStream} from "./stream.js";
 import {openMenu} from "./menu.js";
 import {keyedRows} from "./keyed.js";
@@ -12,7 +12,7 @@ import {loadContacts, isContact, contactName, openAddToGroup} from "./contacts.j
 const PAGE = 50;  // 与后端 PAGE_SIZE 一致
 const NEAR_TOP = 200;  // 离顶不超过 200px：往前读一页
 const PICKER_CHUNK = 200;
-let historyChat = "";  // 空串 = 全部会话（只能配关键词）
+let historyChat = "";  // 选中的会话 id（微信号；同名的会话不会认错）；空串 = 全部会话（只能配关键词）
 // query：这次查询的条件（往前翻页沿用，带着 at）；items：已加载的消息（旧的在前）；next：下一页的 offset（已加载的条数）；
 // focus：要高亮的那条消息 id（「看上下文」进来的）；loaded：这次查询读回来过；olderFailed：往前读一页失败了，滚开顶上再回来才再试。
 // seq：每次发请求加一，回来时不是最新的那次就不用（慢的旧查询不会盖掉「看上下文」刚发的）
@@ -135,17 +135,17 @@ function ensurePickerObserver() {
 }
 
 function renderPicker() {
-  // 「看上下文」进来的是会话 id，左边的行用会话名（没有名字退到 id）：会话列表读完前认不出，读完重绘时再换
-  if (historyChat) historyChat = chatName(historyChat);
+  // 左边的行和查询都按会话 id 认（两个会话可以同名）；旧地址带来的会话名换成 id：会话列表读完前认不出，读完重绘时再换
+  if (historyChat) historyChat = sessionInfo(historyChat)?.username || historyChat;
   const term = byId("picker-search").value.trim().toLowerCase();
   const base = [{chat: "", label: "全部会话", sub: "用于跨会话关键词搜索", time: "", username: "", unread: 0, is_group: false}];
   for (const s of state.sessions) {
     if (s.missing) continue;
-    const label = s.chat || s.username;
+    const label = s.chat || s.username, id = s.username || label;
     const q = s._q ?? `${label} ${s.username || ""}`.toLowerCase();
-    if (!term || q.includes(term) || label === historyChat) {
+    if (!term || q.includes(term) || id === historyChat) {
       base.push({
-        chat: label,
+        chat: id,
         label,
         sub: s.last_message || "",
         time: s.time || "",
@@ -266,7 +266,8 @@ function settle(seq) {
 function updateHistoryHeader() {
   const {query, items} = hist;
   const search = Boolean(query.keyword);
-  byId("history-title").textContent = search ? `「${query.keyword}」· ${query.chat || "全部会话"}` : hist.title;
+  // query.chat 是会话 id，标题用后端给的会话名（hist.title）
+  byId("history-title").textContent = search ? `「${query.keyword}」· ${query.chat ? hist.title || query.chat : "全部会话"}` : hist.title;
   // 搜索结果是完整的记录（结构化记录的 text 不截，第一阶段文本行的「每条最多 300 字」不再有）
   byId("history-count").textContent = `已显示 ${items.length} 条` + (hist.hasMore ? "" : items.length ? " · 已到最早" : "");
   byId("history-empty").hidden = items.length > 0;

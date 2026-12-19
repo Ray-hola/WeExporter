@@ -2592,7 +2592,7 @@ const PAGES = {
   async chats(page, t) {
     const enc = encodeURIComponent;
     const want = ["全部会话", "产品群·汽车AI", "算力观察", "李四", "智驾供应链交流群（2）", "456@chatroom", "文件传输助手", "周七", "王五"];
-    // 左边每一行：值（会话名，空串是「全部会话」）、名字、是不是选中
+    // 左边每一行：值（会话 id，空串是「全部会话」）、名字、是不是选中
     const rows = () => page.$$eval("#picker-list .pick", (labels) => labels.map((l) => ({chat: l.querySelector("input").value,
       name: l.querySelector(".pick-name").textContent, on: l.querySelector("input").checked})));
     const listed = () => page.waitForFunction(() => document.querySelectorAll("#picker-list .pick").length > 1, null, {timeout: 3000}).catch(() => {});
@@ -2674,7 +2674,7 @@ const PAGES = {
     await shot(page, "chats-empty");
 
     /* 列表重画不丢键盘焦点（spec 10.1，按 key 对账）：焦点在第二行（产品群），会话列表重读（「刷新列表」）带来新的未读数，焦点还在这一行（同一个元素） */
-    await page.focus('#picker-list .pick:has(input[value="产品群·汽车AI"]) input');
+    await page.focus('#picker-list .pick:has(input[value="123@chatroom"]) input');
     const pickHeld = await page.evaluate(() => {
       window.__row = document.activeElement;
       window.__mock.db.sessions.find((s) => s.username === "123@chatroom").unread = 7;
@@ -2682,10 +2682,10 @@ const PAGES = {
         second: document.querySelectorAll("#picker-list .pick")[1]?.querySelector(".pick-name")?.textContent};
     });
     await page.evaluate(() => document.getElementById("chat-refresh").click());   // 会话列表的「刷新列表」（在选会话对话框里）：重读会话列表、重画左边
-    await page.waitForFunction(() => document.querySelector('#picker-list .pick:has(input[value="产品群·汽车AI"]) .wx-unread')?.textContent === "7", null, {timeout: 3000}).catch(() => {});
+    await page.waitForFunction(() => document.querySelector('#picker-list .pick:has(input[value="123@chatroom"]) .wx-unread')?.textContent === "7", null, {timeout: 3000}).catch(() => {});
     await settle(page);
     const pickKept = await page.evaluate(() => ({same: document.activeElement === window.__row, name: document.activeElement?.closest(".pick")?.querySelector(".pick-name")?.textContent ?? document.activeElement?.tagName,
-      unread: document.querySelector('#picker-list .pick:has(input[value="产品群·汽车AI"]) .wx-unread')?.textContent ?? "", checked: document.querySelector("#picker-list input:checked")?.value}));
+      unread: document.querySelector('#picker-list .pick:has(input[value="123@chatroom"]) .wx-unread')?.textContent ?? "", checked: document.querySelector("#picker-list input:checked")?.value}));
     t("键盘焦点在第二行（产品群），会话列表重读后它写 7 条未读：焦点还在这一行（同一个元素），选中的还是「全部会话」",
       pickHeld.name === "产品群·汽车AI" && pickHeld.second === pickHeld.name && pickKept.unread === "7" && pickKept.same && pickKept.name === pickHeld.name && pickKept.checked === "", {pickHeld, pickKept});
 
@@ -2697,8 +2697,8 @@ const PAGES = {
     side = await right();
     let q = await lastQuery();
     const all123 = await total("123@chatroom");
-    t("选「产品群·汽车AI」：GET messages {chat: 会话名, offset: 0, limit: 50}（不带 at），右边出最新 50 条，标题是会话名，导出按钮能点；没有发 POST history",
-      q?.chat === "产品群·汽车AI" && q.keyword === "" && q.offset === "0" && q.limit === "50" && !("at" in q) && all123 === 126
+    t("选「产品群·汽车AI」：GET messages {chat: 会话 id, offset: 0, limit: 50}（不带 at），右边出最新 50 条，标题是会话名，导出按钮能点；没有发 POST history",
+      q?.chat === "123@chatroom" && q.keyword === "" && q.offset === "0" && q.limit === "50" && !("at" in q) && all123 === 126
       && side.msgs === 50 && side.title === "产品群·汽车AI" && side.exportOn && !side.back.shown
       && !(await calls(page)).some((c) => c.path === "/api/history"), {q, all123, side});
     const bottom = await page.evaluate(() => {
@@ -2745,7 +2745,7 @@ const PAGES = {
     side = await right();
     const after = await mark("123@chatroom:176");
     t("滚到顶：GET messages offset=50（同样的会话、limit 50），消息变成 100 条，没有「加载更早」按钮",
-      q?.offset === "50" && q.limit === "50" && q.chat === "产品群·汽车AI" && side.msgs === 100
+      q?.offset === "50" && q.limit === "50" && q.chat === "123@chatroom" && side.msgs === 100
       && await page.evaluate(() => !document.getElementById("history-more")), {q, msgs: side.msgs});
     t("  往上拼了一页，原来眼前最上面那块（第一页最早那条）还在原处", before !== null && after !== null && Math.abs(after - before) <= 1, {before, after});
     t("  还有更早的：顶上那行小字是空的", side.edge === "", side.edge);
@@ -2813,18 +2813,37 @@ const PAGES = {
     /* 没聊过的会话：写「没有聊天记录」 */
     await go(page, "#chats");
     await listed();
-    await page.click('#picker-list .pick:has(input[value="周七"])');   // 按会话名认行：别的行的预览里也有「周七」
+    await page.click('#picker-list .pick:has(input[value="wxid_zhou7"])');   // 按会话 id 认行：别的行的预览里也有「周七」
     await page.waitForFunction(() => window.__mock.queries.messages?.length > 0, null, {timeout: 3000}).catch(() => {});
     await settle(page);
     side = await right();
     t("没有聊天记录的会话（周七）：GET messages 回空页，写「没有聊天记录」，没有消息块，顶上那行是空的",
-      (await lastQuery())?.chat === "周七" && side.empty === "没有聊天记录" && side.msgs === 0 && side.edge === "", side);
+      (await lastQuery())?.chat === "wxid_zhou7" && side.empty === "没有聊天记录" && side.msgs === 0 && side.edge === "", side);
+
+    /* 两个会话同名（same-name：另一个人也叫「李四」）：按会话 id 认行、查消息，点第二个读的是它自己的；在它里面搜，标题照样写名字 */
+    await go(page, "#chats", "same-name");
+    await listed();
+    await page.locator("#picker-list .pick").filter({has: page.locator(".pick-name", {hasText: /^李四$/})}).nth(1).click();
+    await loaded();
+    q = await lastQuery();
+    const twin = await page.evaluate(() => ({named: [...document.querySelectorAll("#picker-list .pick-name")].filter((n) => n.textContent === "李四").length,
+      checked: [...document.querySelectorAll("#picker-list input:checked")].map((x) => x.value),
+      parts: [...document.querySelectorAll("#history-list .part")].map((p) => p.dataset.id), title: document.getElementById("history-title").textContent}));
+    t("两个会话都叫「李四」：点排在后面的那个，GET messages 带它的会话 id（wxid_li4b），只选中这一行，读到的是它自己的那条，标题写名字",
+      q?.chat === "wxid_li4b" && twin.named === 2 && twin.checked.join() === "wxid_li4b" && twin.parts.join() === "wxid_li4b:1" && twin.title === "李四", {q, twin});
+    await page.fill("#q-keyword", "另一个");
+    await page.press("#q-keyword", "Enter");
+    await loaded();
+    q = await lastQuery();
+    side = await right();
+    t("  在它里面搜「另一个」：GET messages 带会话 id 和关键词，标题「「另一个」· 李四」（写名字，不写会话 id）",
+      q?.chat === "wxid_li4b" && q.keyword === "另一个" && side.title === "「另一个」· 李四", {q, title: side.title});
 
     /* 只读：不写控制台自己的视频号下载状态（channels_state 只有 /api/inbox 给，/api/messages 没有，写了就一律是「未下载」）；
        视频号卡片自己的「卡片没有分享链接，下载不了」照留。监控页同一条照写下载状态（假数据里 AbC123x 进行中 → 下载中） */
     await go(page, "#chats");
     await listed();
-    await page.click('#picker-list .pick:has(input[value="算力观察"])');
+    await page.click('#picker-list .pick:has(input[value="789@chatroom"])');
     await loaded();
     const chOnChats = await page.evaluate(() => {
       const part = (id) => document.querySelector(`#history-list .part[data-id="${id}"]`);
