@@ -238,12 +238,13 @@ class Monitor:
 
     def _ensure_worker(self) -> None:
         with self.lock:
-            if self.worker and self.worker.is_alive():
+            # 刚全部暂停、上一个线程还在这一步里没退出的也起新的：不然它做完就退出，组开着却没线程在查
+            if self.worker and self.worker.is_alive() and not self.stop.is_set():
                 return
             self.stop = Event()
             self.started, self.last_check = pipeline_now(), ""
             self.last_cleanup = 0.0  # 线程起来后第一次醒来清理一次；那时正在清（控制台启动时那次）就不再清，见 cleanup
-            self.worker = Thread(target=self._loop, daemon=True)
+            self.worker = Thread(target=self._loop, args=(self.stop, self.worker), daemon=True)
             self.worker.start()
 
     def status(self) -> dict:
@@ -278,9 +279,13 @@ class Monitor:
         return last is None or now - last >= self._interval(group)
 
     # ---- 轮询主体 ----
-    def _loop(self) -> None:
+    def _loop(self, stop: Event, prev: Thread | None = None) -> None:
+        """stop 是起这个线程时的那个：换了新的 stop，被叫停的旧线程也不会跟着活回来。prev：被叫停、还没退出的上一个线程，
+        等它这一步做完再查，两个线程不同时查。"""
+        if prev:
+            prev.join()
         self.last_check = pipeline_now()
-        while not self.stop.wait(TICK_SEC):
+        while not stop.wait(TICK_SEC):
             self._step()
 
     def _step(self, now: float | None = None) -> None:

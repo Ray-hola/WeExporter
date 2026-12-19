@@ -587,6 +587,39 @@ mo.alert("免打扰时", ("park", "q3"))
 mo.settings = None
 check("……免打扰时段照旧标 quiet", oin.events_after(s0)["events"][-1]["quiet"] is True, oin.events_after(s0)["events"][-1])
 
+# ---------- 全部暂停后马上开始：上一个线程还在巡查（_step 里没出来），开始后也得有线程接着查，两个线程不同时查 ----------
+mw = monitor.Monitor(str(STUB), Dests(), tmpdir() / "monitor-state.json", source=SRC)
+mw.save_group({"name": "暂停又开始", "chats": ["a@chatroom"], "destinations": []})
+release, stepped, live = threading.Event(), threading.Event(), {"now": 0, "most": 0}
+live_lock = threading.Lock()
+def held_step(now=None):  # 第一步卡在 release 上（巡查慢），之后的步直接过
+    with live_lock:
+        live["now"] += 1
+        live["most"] = max(live["most"], live["now"])
+    stepped.set()
+    release.wait(5)
+    with live_lock:
+        live["now"] -= 1
+mw._step = held_step
+saved_tick, monitor.TICK_SEC = monitor.TICK_SEC, 0.01
+mw.start()
+stepped.wait(5)
+old = mw.worker
+mw.request_stop()  # 全部暂停：old 还在 _step 里
+mw.start()  # 马上又开始
+stepped.clear()
+check("全部暂停后马上开始：上一个线程还卡在巡查里时，新线程不跟它同时查", not stepped.wait(0.3) and live["most"] == 1, live)
+release.set()
+old.join(5)
+stepped.clear()
+check("……上一个线程这一步做完就退出，开始后照样有线程在跑、接着巡查",
+      not old.is_alive() and mw.worker is not old and mw.running() and stepped.wait(2),
+      (old.is_alive(), mw.worker is old, mw.running()))
+check("……前后只有一个线程在巡查", live["most"] == 1, live)
+mw.request_stop(remember=False)
+mw.worker.join(5)
+monitor.TICK_SEC = saved_tick
+
 # ---------- 每日核查：每个台北日子把最近 3 天里增量漏掉的补上（Mac 离线后同步回来的消息带着原来的发送时间，早于游标） ----------
 # 整段在美西跑：台北 04:00 是美西前一天的中午，按本机时区判断藏不住
 saved_tz = os.environ.get("TZ")
