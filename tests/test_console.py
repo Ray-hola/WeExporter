@@ -866,8 +866,8 @@ HIST["b@chatroom"].append(rec_of("b@chatroom", 9, "李四", "收件箱坏了也�
 feed(HIST)
 tick(mi)
 check("收件箱写不进去，转发照常", rec2.calls[-1][1] == ["收件箱坏了也要发"] and any(a["kind"] == "error" for a in mi.activity), (rec2.calls[-1], mi.activity[-3:]))
-check("收件箱写不进去，JSON 照存，活动里说明是收件箱", ("b@chatroom:9", "全收") in archives2["全收"].added
-      and any(a["kind"] == "error" and "收件箱" in a["detail"] for a in mi.activity), mi.activity[-3:])
+check("收件箱写不进去，JSON 照存，活动里说明是监控记录", ("b@chatroom:9", "全收") in archives2["全收"].added
+      and any(a["kind"] == "error" and "监控记录" in a["detail"] for a in mi.activity), mi.activity[-3:])
 inbox.path = good_path
 HIST["b@chatroom"].append(rec_of("b@chatroom", 10, "李四", "好了", 41))
 feed(HIST)
@@ -938,7 +938,7 @@ check("删组时收件箱一起忘掉这个组", spy.forgot == [gf["id"]] and mf
 spy.fail = True
 gf = mf.save_group({"name": "要删的", "chats": ["a@chatroom"]})
 mf.delete_group(gf["id"])
-check("收件箱忘不掉，组照样删掉、活动里记一条", mf.groups() == [] and any(a["kind"] == "error" and "收件箱" in a["detail"] for a in mf.activity), mf.activity)
+check("收件箱忘不掉，组照样删掉、活动里记一条", mf.groups() == [] and any(a["kind"] == "error" and "监控记录" in a["detail"] for a in mf.activity), mf.activity)
 
 # 清理：收件箱按保留期删（收藏的留着）；组文件夹里只删过期的 <日期>.jsonl 和 <日期>/
 root = tmpdir(); gd = root / "情报"; (gd / "2026-10-01").mkdir(parents=True); (gd / "2026-10-01.jsonl").write_text("x"); (gd / ".wechat-monitor").write_text("")
@@ -1565,26 +1565,22 @@ check("GET 里出了没人接的意外：500 + 通用提示，不带异常文字
 check("POST 里出了没人接的意外：500 + 通用提示，不带异常文字", s_post == 500 and isinstance(d_post, dict) and d_post.get("error") and "SECRET" not in json.dumps(d_post, ensure_ascii=False), (s_post, d_post))
 check("意外只记异常类名，不记请求内容和聊天内容", len(crash_log) == 2 and "SECRET" not in json.dumps(app.monitor.activity, ensure_ascii=False), (crash_log, app.monitor.activity[-3:]))
 check("意外之后控制台照常回应", http("GET", "/api/destinations")[0] == 200, None)
-# 查询历史：120 条消息，按 50 条一页往前翻
+# 查询历史（会话页读 GET /api/messages，下面还有它的几条）：120 条消息，按 50 条一页往前翻
 many = ["[2026-12-01 %02d:%02d] 张三: 第%d条%s" % (8 + i // 60, i % 60, i, " 关键" if i % 40 == 0 else "") for i in range(120)]
 set_state({"sessions": [{"chat": "群A", "username": "a@chatroom", "is_group": True, "timestamp": 1000}],
            "history": {"群A": {"messages": many}, "群B": {"messages": ["[2026-12-01 07:00] 李四: 关键在这"]}}})
-s, d = http("POST", "/api/history", {"chat": "群A"}, csrf=TOKEN)
-check("history 第一页是最新 50 条、正序", s == 200 and len(d["messages"]) == 50 and d["messages"][-1]["text"].startswith("第119条")
-      and d["messages"][0]["text"] == "第70条" and d["has_more"] and d["title"] == "群A", d.get("messages", [])[:1])
 taipei_70 = _dt.fromtimestamp(monitor.line_time(many[70][1:17]), wr.TAIPEI).strftime("%Y-%m-%d %H:%M")
-check("查询历史的时间按台北（上游给的是本机时区）：time 和 raw 开头的 [时间] 都换了", d["messages"][0]["time"] == taipei_70
-      and d["messages"][0]["raw"].startswith("[%s] 张三: 第70条" % taipei_70), d["messages"][0])
-s, d = http("POST", "/api/history", {"chat": "群A", "offset": 100}, csrf=TOKEN)
-check("history 翻到底 has_more=False", s == 200 and len(d["messages"]) == 20 and d["messages"][0]["text"].startswith("第0条")
-      and not d["has_more"], (s, len(d.get("messages", []))))
-s, d = http("POST", "/api/history", {"chat": "群A", "start": "2026-12-01", "end": "2026-12-02", "type": "text"}, csrf=TOKEN)
+s, d = http("POST", "/api/history", {"chat": "群A"}, csrf=TOKEN)
+check("POST /api/history 没有了（会话页改读 GET /api/messages）：404 操作不存在", s == 404 and d == {"error": "操作不存在。"}
+      and "history" not in web.POST_ACTIONS, (s, d))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4A&offset=100")
+check("/api/messages 翻到底 has_more=False", s == 200 and d["count"] == 20 and d["messages"][0]["text"].startswith("第0条")
+      and not d["has_more"], (s, d.get("count")))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4A&start=2026-12-01&end=2026-12-02&type=text")
 argv = Path(STATE + ".argv").read_text().splitlines()[-1]
-check("history 透传起止日期和类型", s == 200 and "--start-time" in argv and "--end-time" in argv and '"--type", "text"' in argv, argv)
-s, d = http("POST", "/api/history", {"keyword": "关键"}, csrf=TOKEN)
-check("关键词不选会话 = 搜全部会话", s == 200 and d["search"] and {m["chat"] for m in d["messages"]} == {"群A", "群B"}, d)
-s, d = http("POST", "/api/history", {"chat": "群A", "keyword": "关键"}, csrf=TOKEN)
-check("关键词限定会话", s == 200 and len(d["messages"]) == 3 and all(m["chat"] == "群A" for m in d["messages"]), d)
+check("/api/messages 透传起止日期和类型", s == 200 and "--start-time" in argv and "--end-time" in argv and '"--type", "text"' in argv, argv)
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4A&keyword=%E5%85%B3%E9%94%AE")
+check("/api/messages 关键词限定会话", s == 200 and d["count"] == 3 and all(m["chat"]["name"] == "群A" for m in d["messages"]), d)
 set_state({"sessions": [{"chat": "群A", "username": "a@chatroom", "is_group": True, "timestamp": 1000},
                         {"chat": "brandsessionholder", "username": "brandsessionholder", "timestamp": 999},
                         {"chat": "@opencustomerservicemsg", "username": "@opencustomerservicemsg", "timestamp": 998},
@@ -1592,18 +1588,17 @@ set_state({"sessions": [{"chat": "群A", "username": "a@chatroom", "is_group": T
            "history": {"群A": {"messages": many}, "群B": {"messages": ["[2026-12-01 07:00] 李四: 关键在这"]}, "旧公众号": {"empty": True}}})
 s, d = http("GET", "/api/sessions")
 check("会话列表不列文件夹入口（订阅号消息等）", s == 200 and [x["username"] for x in d["sessions"]] == ["a@chatroom", "gh_old"], d)
-s, d = http("POST", "/api/history", {"chat": "旧公众号"}, csrf=TOKEN)
-check("一条消息都没存的会话显示为空，不报错", s == 200 and d["messages"] == [] and d["title"] == "旧公众号" and not d["has_more"], (s, d))
-s, d = http("POST", "/api/history", {"chat": "不存在的群"}, csrf=TOKEN)
-check("真找不到的会话照常报错", s == 502 and "找不到聊天对象" in d.get("error", ""), (s, d))
-s, d = http("POST", "/api/history", {}, csrf=TOKEN)
-check("没会话也没关键词 400", s == 400, (s, d))
-s, d = http("POST", "/api/history", {"chat": "群A", "type": "evil"}, csrf=TOKEN)
-check("非法类型 400", s == 400, (s, d))
-s, d = http("POST", "/api/history", {"chat": "群A", "keyword": "--limit"}, csrf=TOKEN)
-check("关键词以 - 开头 400", s == 400, (s, d))
-s, d = http("POST", "/api/history", {"chat": "群A", "offset": -1}, csrf=TOKEN)
-check("负 offset 400", s == 400, (s, d))
+s, d = http("GET", "/api/messages?chat=%E6%97%A7%E5%85%AC%E4%BC%97%E5%8F%B7")
+check("/api/messages：一条消息都没存的会话显示为空（会话页写「没有聊天记录」），不报错", s == 200 and d["messages"] == [] and d["title"] == "旧公众号"
+      and not d["has_more"], (s, d))
+s, d = http("GET", "/api/messages?chat=%E4%B8%8D%E5%AD%98%E5%9C%A8%E7%9A%84%E7%BE%A4")
+check("/api/messages：真找不到的会话照常报错", s == 502 and "找不到聊天对象" in d.get("error", ""), (s, d))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4A&type=evil")
+check("/api/messages 非法类型 400", s == 400, (s, d))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4A&keyword=--limit")
+check("/api/messages 关键词以 - 开头 400", s == 400, (s, d))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4A&offset=-1")
+check("/api/messages 负 offset 400", s == 400, (s, d))
 s, d = http("POST", "/api/export", {"chat": "群A", "format": "txt"}, csrf=TOKEN)
 check("导出 txt 全量", s == 200 and d["count"] == 120 and d["filename"].endswith(".txt") and d["content"].count("\n[2026-12-01") == 120
       and not d["truncated"], (s, d.get("count")))
@@ -1749,6 +1744,18 @@ check("/api/inbox-chats 带 unread=1（全是未读时同没带）；别的值�
 check("/api/inbox-chats 别的 Host 403", http("GET", "/api/inbox-chats", host=False)[0] == 403, None)
 s, d = http("GET", "/api/state")
 check("/api/state 带总未读数", s == 200 and d.get("unread") == 8, d.get("unread"))
+check("/api/state 带整数 inbox_rev（收件箱收进新消息的计数）", s == 200 and type(d.get("inbox_rev")) is int and d["inbox_rev"] == app.inbox.rev >= 2, (d.get("inbox_rev"), app.inbox.rev))
+s, d = http("GET", "/api/inbox-groups")
+mons = [g["id"] for g in app.monitor.groups()]
+got = {g["id"]: (g["last"] and g["last"]["id"], g["unread"]) for g in d.get("groups", [])}
+check("/api/inbox-groups：groups 和监控组一一对上、顺序同监控组（没收过消息的空组也在），last 是该组最新一条（没有是 null），unread 是该组未读数",
+      s == 200 and [g["id"] for g in d["groups"]] == mons and {GID, G2, G3} <= set(mons)
+      and got[GID] == ("a@chatroom:7", 7) and got[G2] == ("wxid_z:8", 2) and got[G3] == (None, 0), (s, mons, got))
+check("/api/inbox-groups：「全部」的最新一条和未读数；各组未读数 unread 同 /api/inbox-chats；last 同形（带所属组、投递）",
+      d["all"]["last"]["id"] == "wxid_z:8" and d["all"]["unread"] == 8 and d["unread"] == http("GET", "/api/inbox-chats")[1]["unread"] == {"all": 8, GID: 7, G2: 2, G3: 0}
+      and d["groups"][mons.index(GID)]["last"] == http("GET", "/api/inbox-chats?group=" + GID)[1]["chats"][0]["last"]
+      and d["groups"][mons.index(G2)]["last"]["groups"] == [G2] and d["groups"][mons.index(G2)]["last"]["deliveries"] == [], (d["all"], d["unread"]))
+check("/api/inbox-groups 别的 Host 403", http("GET", "/api/inbox-groups", host=False)[0] == 403, None)
 real_unread, real_setup = app.inbox.unread_total, pipeline.setup_status
 def locked(*a):
     raise sqlite3.OperationalError("database is locked")
@@ -1783,7 +1790,7 @@ check("inbox-star 收藏后星标视图里有", s == 200 and d == {"ok": True} a
 s, d = http("POST", "/api/inbox-star", {"id": "a@chatroom:2", "on": False}, csrf=TOKEN)
 check("inbox-star 取消收藏", s == 200 and http("GET", "/api/inbox?view=starred")[1]["items"] == [], (s, d))
 s, d = http("POST", "/api/inbox-star", {"id": "没有这条", "on": True}, csrf=TOKEN)
-check("inbox-star 不存在的 id 400", s == 400 and "不在收件箱" in d["error"], (s, d))
+check("inbox-star 不存在的 id 400", s == 400 and "不在监控记录" in d["error"], (s, d))
 check("inbox-star 缺 id、on 不是布尔值 400，没令牌 403", http("POST", "/api/inbox-star", {"on": True}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-star", {"id": "a@chatroom:2", "on": "yes"}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-star", {"id": "a@chatroom:2", "on": True})[0] == 403, None)
@@ -1890,7 +1897,7 @@ app.inbox.record_delivery = real_record
 notes = [a for a in app.monitor.activity[before_n:] if a["kind"] == "error"]
 check("inbox-send 发出去了但结果记不进收件箱：仍是 200 和真实结果，不让用户重发", s == 200 and d == {"ok": True, "detail": "已发出 1 条", "name": "bot"}
       and len(posted) == 7, (s, d, len(posted)))
-check("……记一条活动，不带聊天内容；收件箱里没有这条的投递", len(notes) == 1 and "收件箱" in notes[0]["detail"]
+check("……记一条活动，不带聊天内容；收件箱里没有这条的投递", len(notes) == 1 and "监控记录" in notes[0]["detail"]
       and "群A" not in json.dumps(app.monitor.activity[before_n:], ensure_ascii=False) and "正文" not in json.dumps(app.monitor.activity[before_n:], ensure_ascii=False)
       and in_group(6) == [], (app.monitor.activity[before_n:], in_group(6)))
 
@@ -2033,9 +2040,11 @@ check("/api/events after 不对 400，别的 Host 403", http("GET", "/api/events
       and http("GET", "/api/events", host=False)[0] == 403, None)
 
 s, d = http("POST", "/api/inbox-read", {"ids": ["a@chatroom:1"]}, csrf=TOKEN)
-check("inbox-read 按 id 标已读，返回各组未读数（共有的那条在两个组里都算）", s == 200 and d == {"unread": {"all": 7, GID: 6, G2: 1, G3: 0}}, (s, d))
+rev0 = app.inbox.rev
+check("inbox-read 按 id 标已读，返回各组未读数（共有的那条在两个组里都算）和碰到的会话各自的未读数 chat_unread",
+      s == 200 and d == {"unread": {"all": 7, GID: 6, G2: 1, G3: 0}, "chat_unread": {"a@chatroom": 6}}, (s, d))
 s, d = http("POST", "/api/inbox-read", {"group": G2}, csrf=TOKEN)
-check("inbox-read 按组标已读后未读数变", s == 200 and d == {"unread": {"all": 6, GID: 6, G2: 0, G3: 0}}, (s, d))
+check("inbox-read 按组标已读后未读数变；chat_unread 是空的（页面整个重读）", s == 200 and d == {"unread": {"all": 6, GID: 6, G2: 0, G3: 0}, "chat_unread": {}}, (s, d))
 s, d = http("GET", "/api/inbox")
 check("标了已读的不在未读视图里", [x["id"] for x in d["items"]] == ["a@chatroom:%d" % n for n in range(7, 1, -1)] and d["unread"]["all"] == 6, d)
 s, d = http("GET", "/api/inbox-chats?unread=1")
@@ -2045,30 +2054,37 @@ check("/api/inbox-chats?unread=1 只列有未读的会话（已读光的不列�
       s == 200 and [(c["id"], c["unread"]) for c in d["chats"]] == [("a@chatroom", 6)] and s2 == 200 and d2["chats"] == []
       and s3 == 200 and [(c["id"], c["unread"]) for c in d3["chats"]] == [("wxid_z", 0), ("a@chatroom", 6)], (d, d2, d3))
 s, d = http("POST", "/api/inbox-read", {"group": "all"}, csrf=TOKEN)
-check("inbox-read group=all 全部标已读", s == 200 and d == {"unread": {"all": 0, GID: 0, G2: 0, G3: 0}}
+check("inbox-read group=all 全部标已读；chat_unread 是空的", s == 200 and d == {"unread": {"all": 0, GID: 0, G2: 0, G3: 0}, "chat_unread": {}}
       and http("GET", "/api/state")[1]["unread"] == 0, (s, d))
+check("标已读不动 inbox_rev（它只数收进新消息）", http("GET", "/api/state")[1]["inbox_rev"] == rev0 == app.inbox.rev, (rev0, app.inbox.rev))
 check("inbox-read 什么都没指定、ids 不是 id 列表 400，没令牌 403", http("POST", "/api/inbox-read", {}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-read", {"ids": "a"}, csrf=TOKEN)[0] == 400 and http("POST", "/api/inbox-read", {"ids": [1]}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-read", {"group": 5}, csrf=TOKEN)[0] == 400 and http("POST", "/api/inbox-read", {"group": "all"})[0] == 403, None)
-check("inbox-read 空的 ids 不算错（页面没有可标的时照发）", http("POST", "/api/inbox-read", {"ids": []}, csrf=TOKEN)[0] == 200, None)
+check("inbox-read 空的 ids 不算错（页面没有可标的时照发），chat_unread 是空的",
+      http("POST", "/api/inbox-read", {"ids": []}, csrf=TOKEN) == (200, {"unread": {"all": 0, GID: 0, G2: 0, G3: 0}, "chat_unread": {}}), None)
 s, d = http("POST", "/api/inbox-unread", {"ids": ["a@chatroom:3", "wxid_z:8", "没有这条"]}, csrf=TOKEN)
 s2, d2 = http("GET", "/api/inbox")
-check("inbox-unread 把这几条标回未读（没有的 id 跳过），返回各组未读数", s == 200 and d == {"unread": {"all": 2, GID: 1, G2: 1, G3: 0}}
+check("inbox-unread 把这几条标回未读（没有的 id 跳过），返回各组未读数和碰到的会话各自的未读数 chat_unread", s == 200
+      and d == {"unread": {"all": 2, GID: 1, G2: 1, G3: 0}, "chat_unread": {"a@chatroom": 1, "wxid_z": 1}}
       and s2 == 200 and [x["id"] for x in d2["items"]] == ["wxid_z:8", "a@chatroom:3"], (s, d, d2))
-check("inbox-unread 空的 ids 不算错", http("POST", "/api/inbox-unread", {"ids": []}, csrf=TOKEN) == (200, {"unread": {"all": 2, GID: 1, G2: 1, G3: 0}}), None)
+check("inbox-unread 空的 ids 不算错", http("POST", "/api/inbox-unread", {"ids": []}, csrf=TOKEN)
+      == (200, {"unread": {"all": 2, GID: 1, G2: 1, G3: 0}, "chat_unread": {}}), None)
+check("标未读也不动 inbox_rev", http("GET", "/api/state")[1]["inbox_rev"] == rev0, (rev0, app.inbox.rev))
 check("inbox-unread 没有 ids、ids 不是 id 列表 400，没令牌 403", http("POST", "/api/inbox-unread", {}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-unread", {"ids": "a@chatroom:3"}, csrf=TOKEN)[0] == 400 and http("POST", "/api/inbox-unread", {"ids": [1]}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-unread", {"ids": ["x" * 201]}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-unread", {"ids": ["a@chatroom:2"]})[0] == 403 and http("GET", "/api/state")[1]["unread"] == 2, None)
 s, d = http("POST", "/api/inbox-read", {"chat": "a@chatroom"}, csrf=TOKEN)
 s2, d2 = http("GET", "/api/inbox-chats?unread=1")
-check("inbox-read chat 把这个会话全部标已读，别的会话不动，返回各组未读数", s == 200 and d == {"unread": {"all": 1, GID: 0, G2: 1, G3: 0}}
+check("inbox-read chat 把这个会话全部标已读，别的会话不动，返回各组未读数；chat_unread 是 {这个会话: 0}", s == 200
+      and d == {"unread": {"all": 1, GID: 0, G2: 1, G3: 0}, "chat_unread": {"a@chatroom": 0}}
       and [(c["id"], c["unread"]) for c in d2["chats"]] == [("wxid_z", 1)], (s, d, d2))
 check("inbox-read chat 不是字符串 400（连着没令牌 403），没有的会话照常 200 什么也不标", http("POST", "/api/inbox-read", {"chat": 5}, csrf=TOKEN)[0] == 400
       and http("POST", "/api/inbox-read", {"chat": ["a@chatroom"]}, csrf=TOKEN)[0] == 400 and http("POST", "/api/inbox-read", {"chat": "a@chatroom"})[0] == 403
-      and http("POST", "/api/inbox-read", {"chat": "nope@chatroom"}, csrf=TOKEN) == (200, {"unread": {"all": 1, GID: 0, G2: 1, G3: 0}}), None)
+      and http("POST", "/api/inbox-read", {"chat": "nope@chatroom"}, csrf=TOKEN)
+      == (200, {"unread": {"all": 1, GID: 0, G2: 1, G3: 0}, "chat_unread": {"nope@chatroom": 0}}), None)
 s, d = http("POST", "/api/inbox-read", {"chat": "wxid_z"}, csrf=TOKEN)
-check("inbox-read chat 标完，未读都清了", s == 200 and d == {"unread": {"all": 0, GID: 0, G2: 0, G3: 0}} and http("GET", "/api/inbox-chats?unread=1")[1]["chats"] == [], (s, d))
+check("inbox-read chat 标完，未读都清了", s == 200 and d == {"unread": {"all": 0, GID: 0, G2: 0, G3: 0}, "chat_unread": {"wxid_z": 0}} and http("GET", "/api/inbox-chats?unread=1")[1]["chats"] == [], (s, d))
 for gid in (G2, G3):
     http("POST", "/api/group-delete", {"id": gid}, csrf=TOKEN)
 
@@ -2401,29 +2417,49 @@ set_state({**json.loads(Path(STATE).read_text()), "history": {**json.loads(Path(
     "[2026-12-01 09:08] 张三: 甲", "[2026-12-01 09:09] 张三: 乙", "[2026-12-01 09:10] 张三: 丙", "[2026-12-01 09:10] 李四: 丁",
     "[2026-12-01 09:11] 张三: 戊"]}}})
 AT = lambda h, m, s=0: int(datetime(2026, 12, 1, h, m, s).timestamp())
-s, d = http("POST", "/api/history", {"chat": "群H", "at": AT(9, 10, 30), "end": "2026-12-05"}, csrf=TOKEN)
+# /api/messages 的 at：取到这一秒为止，focus 是 at 那一分钟里最后一条的下标，那一分钟里一条都没有（含空页）是 null
+# （stub 不按 --end-time 筛，几条都会给回来，所以这里看的是 focus 怎么在这一页里挑）
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&at=" + str(AT(9, 9)))
 argv = Path(STATE + ".argv").read_text().splitlines()[-1]
-check("history 带 at：用 --end-time 取到这一秒，盖过 end", s == 200 and '"--end-time", "2026-12-01 09:10:30"' in argv and "2026-12-05" not in argv, (s, argv))
-check("history 带 at：focus 是这一分钟里最后一条的行号", d.get("focus") == 3 and d["messages"][3]["text"] == "丁", d.get("focus"))
-s, d = http("POST", "/api/history", {"chat": "群H", "at": AT(9, 8)}, csrf=TOKEN)
-check("history at：focus 可以是第 0 条", s == 200 and d.get("focus") == 0, d.get("focus"))
-s, d = http("POST", "/api/history", {"chat": "群H", "at": AT(10, 0)}, csrf=TOKEN)
-check("history at：这一分钟一条都没有，focus 是 null", s == 200 and "focus" in d and d["focus"] is None, d)
-s, d = http("POST", "/api/history", {"chat": "群H"}, csrf=TOKEN)
-check("history 不带 at 就没有 focus", s == 200 and "focus" not in d, d)
+check("/api/messages 带 at：--end-time 取到这一秒，focus 指向 at 那一分钟里的那条",
+      s == 200 and '"--end-time", "2026-12-01 09:09:00"' in argv and d["focus"] == 1 and d["messages"][1]["text"] == "乙", (s, argv, d.get("focus")))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&at=" + str(AT(9, 10)))
+check("/api/messages at：那一分钟里有几条取最后一条", s == 200 and d["focus"] == 3 and d["messages"][3]["text"] == "丁", d.get("focus"))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&at=" + str(AT(9, 8)))
+check("/api/messages at：focus 可以是第 0 条", s == 200 and d["focus"] == 0 and d["messages"][0]["text"] == "甲", d.get("focus"))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&at=" + str(AT(9, 10, 30)))
+check("/api/messages at：at 带秒（09:10:30）也按分钟比：落在 09:10 的最后一条（丁），不是页里的最后一条（戊）",
+      s == 200 and d["focus"] == 3 and d["messages"][3]["text"] == "丁" and len(d["messages"]) == 5, (s, d.get("focus"), len(d.get("messages", []))))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&at=" + str(AT(9, 12)))
+s2, d2 = http("GET", "/api/messages?chat=%E7%BE%A4H&at=" + str(AT(10, 0)))
+check("/api/messages at：那一分钟里一条都没有（页里最新的一条在更早的分钟）：focus 是 null，键在，不退到最后一条",
+      s == 200 and len(d["messages"]) == 5 and "focus" in d and d["focus"] is None and s2 == 200 and "focus" in d2 and d2["focus"] is None, (s, d.get("focus"), s2, d2.get("focus")))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&limit=2&at=" + str(AT(9, 10)))
+check("/api/messages at：focus 是回复里 messages 的下标（往前多取、又去掉的那几条不算）",
+      s == 200 and [x["text"] for x in d["messages"]] == ["丁", "戊"] and d["focus"] == 0, (s, d.get("focus"), [x["text"] for x in d.get("messages", [])]))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&offset=100&at=" + str(AT(9, 10)))
+check("/api/messages at：空页的 focus 是 null（键在）", s == 200 and d["messages"] == [] and "focus" in d and d["focus"] is None, (s, d))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H")
+check("/api/messages 不带 at 就没有 focus", s == 200 and "focus" not in d, d)
+s, d = http("GET", "/api/messages?keyword=%E4%B8%81&at=" + str(AT(9, 10)))
+check("/api/messages at：搜索也带上（取到这一秒为止），focus 照给", s == 200 and d["count"] == 1 and d["focus"] == 0
+      and '"--end-time", "2026-12-01 09:10:00"' in Path(STATE + ".argv").read_text().splitlines()[-1], (s, d))
+bad = ["abc", "1.5", "-1", "0", str(10 ** 12), "%E2%80%A6", "1e9"]
+got = {v: http("GET", "/api/messages?chat=%E7%BE%A4H&at=" + v) for v in bad}
+check("/api/messages at 不对 400（不是整数、负数、超出合理范围）", all(x[0] == 400 and x[1].get("error") for x in got.values()), got)
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&at=")
+check("/api/messages 的 at 留空 = 没给（同别的参数，查询串里的空值不算）", s == 200 and "focus" not in d, (s, d))
+check("/api/messages 带 at 别的 Host 403", http("GET", "/api/messages?chat=%E7%BE%A4H&at=" + str(AT(9, 9)), host=False)[0] == 403, None)
 # 起止日期是台北的日子：传给上游的 --start-time / --end-time 要换成本机时间（起 = 那天台北 0 点，止 = 那天台北 23:59:59）
 local_of = lambda ts: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
 D_FROM, D_TO = local_of(wr.taipei_midnight("2026-12-01")), local_of(wr.taipei_midnight("2026-12-05") + 86399)
 def last_flags():
     a = json.loads(Path(STATE + ".argv").read_text().splitlines()[-1])
     return {f: a[a.index(f) + 1] for f in ("--start-time", "--end-time") if f in a}
-s, d = http("POST", "/api/history", {"chat": "群H", "start": "2026-12-01", "end": "2026-12-05"}, csrf=TOKEN)
-check("查询历史的起止日期按台北：换成本机的 --start-time / --end-time（起 = 台北 0 点，止 = 台北 23:59:59）", s == 200
-      and last_flags() == {"--start-time": D_FROM, "--end-time": D_TO}, (s, last_flags(), D_FROM, D_TO))
-s, d = http("POST", "/api/history", {"chat": "群H", "start": "2026-12-01", "end": "2026-12-05", "at": AT(9, 10, 30)}, csrf=TOKEN)
-check("……带 at：起点照样按台北换，终点是 at 那一秒", s == 200 and last_flags() == {"--start-time": D_FROM, "--end-time": local_of(AT(9, 10, 30))}, last_flags())
 s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&start=2026-12-01&end=2026-12-05")
-check("/api/messages 的起止日期也按台北换", s == 200 and last_flags() == {"--start-time": D_FROM, "--end-time": D_TO}, (s, last_flags()))
+check("/api/messages 的起止日期按台北：换成本机的 --start-time / --end-time（起 = 台北 0 点，止 = 台北 23:59:59）", s == 200 and last_flags() == {"--start-time": D_FROM, "--end-time": D_TO}, (s, last_flags()))
+s, d = http("GET", "/api/messages?chat=%E7%BE%A4H&start=2026-12-01&end=2026-12-05&at=" + str(AT(9, 10, 30)))
+check("/api/messages 带 at：起点照样按台北换，终点是 at 那一秒（盖过 end）", s == 200 and last_flags() == {"--start-time": D_FROM, "--end-time": local_of(AT(9, 10, 30))}, (s, last_flags()))
 s, d = http("POST", "/api/export", {"chat": "群H", "format": "md", "start": "2026-12-01", "end": "2026-12-05"}, csrf=TOKEN)
 check("导出 txt / md 的起止日期也按台北换；文件里写的还是台北的日子", s == 200 and last_flags() == {"--start-time": D_FROM, "--end-time": D_TO}
       and "2026-12-01 至 2026-12-05" in d["content"] and D_FROM not in d["content"], (s, last_flags(), d.get("content", "")[:120]))
@@ -2431,11 +2467,10 @@ s, d = http("POST", "/api/export", {"chat": "群H", "format": "json", "end": "20
 meta = json.loads(zipfile.ZipFile(d["saved"]).read("messages.json")) if s == 200 else {}
 check("导出 JSON 的起止日期也按台北换；zip 里记的查询条件是台北的日子", s == 200 and last_flags() == {"--end-time": D_TO}
       and meta.get("query", {}).get("end") == "2026-12-05", (s, last_flags(), {k: v for k, v in meta.items() if k != "messages"}))
-bad_days = {"月份不对": {"start": "2026-13-01"}, "格式不对": {"end": "2026/12/05"}, "带时刻": {"start": "2026-12-01 08:00:00"}, "不是字符串": {"end": 20261205}}
-got = {k: http("POST", "/api/history", {"chat": "群H", **v}, csrf=TOKEN) for k, v in bad_days.items()}
-check("查询历史的日期不对 400（不是真日子、格式不对、带时刻、不是字符串）", all(x[0] == 400 and x[1].get("error") for x in got.values()), got)
-check("history at 不合理 400（不是整数、布尔值、负数、超出合理范围）", all(http("POST", "/api/history", {"chat": "群H", "at": v}, csrf=TOKEN)[0] == 400
-      for v in ("2026-12-01", 1.5, True, -1, 10 ** 12)), None)
+bad_days = {"月份不对": "start=2026-13-01", "格式不对": "end=2026/12/05", "带时刻": "start=2026-12-01%2008%3A00%3A00", "没有横杠": "end=20261205"}
+got = {k: http("GET", "/api/messages?chat=%E7%BE%A4H&" + v) for k, v in bad_days.items()}
+check("/api/messages 的日期不对 400（不是真日子、格式不对、带时刻、没有横杠）", all(x[0] == 400 and x[1].get("error") for x in got.values()), got)
+check("导出的日期不是字符串 400", http("POST", "/api/export", {"chat": "群H", "format": "md", "end": 20261205}, csrf=TOKEN)[0] == 400, None)
 
 web.ASSETS["/js/nope.js"] = ("js/nope.js", "text/javascript")  # 登记了、文件不在
 s, d = http("GET", "/js/nope.js")
@@ -2454,13 +2489,11 @@ def raw_get(path, extra=""):
     t.join()
     head, body = raw.split(b"\r\n\r\n", 1)
     return int(head.split(b" ", 2)[1]), head.decode("latin-1"), body
-for asset in ("/", "/app.js", "/style.css", "/icon.svg", "/js/core.js", "/js/sessions.js", "/js/history.js", "/js/channels.js", "/js/destinations.js", "/js/records.js", "/js/group-editor.js", "/js/settings.js", "/js/backfill.js", "/js/setup.js"):
+for asset in ("/", "/app.js", "/style.css", "/icon.svg", "/js/core.js", "/js/sessions.js", "/js/chats.js", "/js/channels.js", "/js/destinations.js", "/js/records.js", "/js/group-editor.js", "/js/settings.js", "/js/backfill.js", "/js/setup.js"):
     st_a, head_a, body_a = raw_get(asset)
     check("静态资源 %s 200" % asset, st_a == 200 and len(body_a) > 0, (st_a, head_a[:64]))
 
 argv_log = Path(STATE + ".argv")
-s, d = http("POST", "/api/history", {"chat": "群A"}, csrf=TOKEN)
-check("查询历史带媒体标记开关", argv_log.read_text().splitlines()[-1].endswith('"media"]'), argv_log.read_text().splitlines()[-1])
 s, d = http("POST", "/api/export", {"chat": "群A", "format": "txt"}, csrf=TOKEN)
 check("导出不带媒体标记", not argv_log.read_text().splitlines()[-1].endswith('"media"]'), None)
 saved = wm.msg_dir, wm.load_key
@@ -2703,6 +2736,12 @@ st, head, body = raw_get("/api/media?k=video&p=%s&v=full" % vrel)
 check("media 视频整段 200", st == 200 and len(body) == 1002, head)
 st, head, body = raw_get("/api/media?k=sticker&p=" + tok)
 check("media 表情经后端代取", st == 200 and body == gif and "image/gif" in head, head)
+n_fetched = len(fetched)
+st, head, body = raw_get("/api/media?k=thumb&p=" + wm._b64("https://mmbiz.qpic.cn/mmbiz_jpg/abc/0"))
+check("media 链接缩略图经后端代取（同表情）", st == 200 and body == gif and "image/gif" in head and "private" in head
+      and len(fetched) == n_fetched + 1, head)
+st, head, body = raw_get("/api/media?k=thumb&p=" + wm._b64("https://evil.example/a.jpg"))
+check("media 缩略图不在腾讯域名：404，不发网络请求", st == 404 and len(fetched) == n_fetched + 1, (st, fetched[n_fetched:]))
 wm.fetch = saved_fetch
 st, head, body = raw_get("/api/media?k=file&p=" + quote(ftok))
 check("media 文件当附件下载", st == 200 and body == b"%PDF-1.7 fake" and "application/octet-stream" in head
@@ -2731,6 +2770,153 @@ st, head, body = raw_get("/api/media?k=voice&p=1;rm")
 check("server_id 不是数字直接拒", st == 404, st)
 os.environ["WECHAT_CLI_BIN"] = STUB
 wm.msg_dir, wm.load_key = saved
+
+# ---------- 联系人、头像、自己：/api/me、/api/contacts、/api/contact、/api/avatar ----------
+# 测试用的假 wechat-cli 不在进程内查库，所以把 pipeline 里拿库路径和自己的微信号的两个函数换掉，指到假库
+import wechat_fixtures as fx
+import wechat_contacts as wc
+FXD = tmpdir()
+CDB, HDB = FXD / "contact.db", FXD / "head_image.db"
+fx.make_contact_db(CDB)
+fx.make_head_db(HDB)
+real_wechat_db, real_self_username, real_load = pipeline.wechat_db, pipeline.self_username, wc.load
+dbs = {wc.CONTACT_DB: str(CDB), wc.HEAD_DB: str(HDB)}
+db_calls = []  # pipeline.wechat_db 被问过哪些库（头像库的路径 App 会记 60 秒，看它到底问了几次）
+pipeline.wechat_db = lambda cli, rel_key: (db_calls.append(rel_key), dbs.get(rel_key))[1]
+pipeline.self_username = lambda cli: "wxid_me"
+loads = []
+wc.load = lambda path: (loads.append(path), real_load(path))[1]
+
+s, d = http("GET", "/api/me")
+check("/api/me：自己的微信号和昵称（自己那一行的 local_type 是 0，不是好友、不在联系人目录里，昵称照样取得到）", (s, d) == (200, {"id": "wxid_me", "name": "Ray"}), (s, d))
+check("/api/me：不经过联系人目录（没有读目录，也没用上目录的缓存）", loads == [], loads)
+pipeline.self_username = lambda cli: ""
+s, d = http("GET", "/api/me")
+check("/api/me：认不出自己，两个都是空串", (s, d) == (200, {"id": "", "name": ""}), (s, d))
+pipeline.self_username = lambda cli: "wxid_nobody"
+s, d = http("GET", "/api/me")
+check("/api/me：认出了微信号、联系人里没有这个号，昵称是空串", (s, d) == (200, {"id": "wxid_nobody", "name": ""}), (s, d))
+pipeline.self_username = lambda cli: "wxid_a"
+s, d = http("GET", "/api/me")
+check("/api/me：昵称是昵称，不是备注（自己是有备注的好友时也一样）", (s, d) == (200, {"id": "wxid_a", "name": "Jay"}), (s, d))
+pipeline.self_username = lambda cli: "wxid_me"
+check("/api/me 别的 Host 403", http("GET", "/api/me", host=False)[0] == 403, None)
+
+s, d = http("GET", "/api/contacts")
+check("/api/contacts：200，四种 kind 齐全，每项的字段、分段顺序", s == 200 and set(d) == {"contacts"} and {c["kind"] for c in d["contacts"]} == set(wc.KINDS)
+      and all(set(c) == {"id", "name", "remark", "nick", "alias", "kind", "initial", "pinyin", "abbr"} for c in d["contacts"])
+      and [c["kind"] for c in d["contacts"]] == ["group", "official", "openim"] + ["friend"] * 6
+      and [c["id"] for c in d["contacts"]] == fx.LISTED_IDS, (s, d))
+s, d = http("GET", "/api/contacts")
+check("/api/contacts：库没变就用缓存，不重读", len(loads) == 1, loads)
+st_c = os.stat(CDB)
+os.utime(CDB, ns=(st_c.st_atime_ns, st_c.st_mtime_ns + 10 ** 9))
+s, d = http("GET", "/api/contacts")
+check("/api/contacts：库的修改时间变了就重读", s == 200 and len(loads) == 2 and len(d["contacts"]) == len(fx.LISTED_IDS), loads)
+check("/api/contacts 别的 Host 403", http("GET", "/api/contacts", host=False)[0] == 403, None)
+pipeline.self_username = lambda cli: "wxid_a"  # 自己是目录里的好友（阿杰）：不列出来
+s, d = http("GET", "/api/contacts")
+check("/api/contacts：认出的自己不在目录里，别的照旧", s == 200 and [c["id"] for c in d["contacts"]] == [i for i in fx.LISTED_IDS if i != "wxid_a"], (s, d))
+pipeline.self_username = lambda cli: "wxid_me"
+
+s, d = http("GET", "/api/contact?id=123%40chatroom")
+check("/api/contact：群有 count 和 members（最多 40 个）", s == 200 and d["count"] == 45 and len(d["members"]) == 40 and d["kind"] == "group", (s, d.get("count")))
+s, d = http("GET", "/api/contact?id=wxid_a")
+check("/api/contact：人有签名、名字取备注", s == 200 and d["signature"] == "跑长线" and d["name"] == "阿杰" and "members" not in d, (s, d))
+s, d = http("GET", "/api/contact?id=wxid_sig")
+check("/api/contact：签名取自 extra_buffer 的第 4 号字段", s == 200 and d["signature"] == fx.SIGNATURE, (s, d))
+s, d = http("GET", "/api/contact?id=gh_x")
+check("/api/contact：公众号的简介是 description（extra_buffer 里的第 4 号字段不顶掉它）", s == 200 and d["signature"] == "做智驾的公众号", (s, d))
+s, d = http("GET", "/api/contact?id=wxid_trunc")
+check("/api/contact：extra_buffer 截断也不报错，签名退到 description", s == 200 and d["signature"] == "截断时的描述", (s, d))
+s, d = http("GET", "/api/contact?id=nobody")
+check("/api/contact：没有这个人 404", (s, d) == (404, {"error": "没有这个联系人"}), (s, d))
+s, d = http("GET", "/api/contact?id=wxid_s")
+check("/api/contact：陌生人不在目录里，404", s == 404, (s, d))
+bad_ids = ["", "%01x", "a%0Ab", "%7F", "x" * 201]
+got_bad = [http("GET", "/api/contact?id=" + v) for v in bad_ids] + [http("GET", "/api/contact"), http("GET", "/api/contact?other=1")]
+check("/api/contact：id 是空、有控制字符、超过 200 字、没给，都是 400", all(r == (400, {"error": "微信号不对。"}) for r in got_bad), got_bad)
+check("/api/contact：200 个字还行（找不到是 404 不是 400）", http("GET", "/api/contact?id=" + "x" * 200)[0] == 404, None)
+check("/api/contact 别的 Host 403", http("GET", "/api/contact?id=wxid_a", host=False)[0] == 403, None)
+
+st, head, body = raw_get("/api/avatar?u=wxid_a")
+check("/api/avatar：200、图片、类型对、私有缓存一天，和 /api/media 同样的安全头",
+      st == 200 and body == fx.JPEG and "Content-Type: image/jpeg" in head and "Cache-Control: private, max-age=86400" in head
+      and "Cross-Origin-Resource-Policy: same-origin" in head and "Content-Security-Policy: default-src 'none'; sandbox" in head
+      and "X-Content-Type-Options: nosniff" in head and "Content-Length: %d" % len(fx.JPEG) in head, head)
+st, head, body = raw_get("/api/avatar?u=wxid_b")
+check("/api/avatar：PNG", st == 200 and body == fx.PNG and "Content-Type: image/png" in head, head)
+st, head, body = raw_get("/api/avatar?u=nobody")
+check("/api/avatar：没有这个人 404，浏览器记 5 分钟（页面重画列表时不再问一遍）",
+      st == 404 and json.loads(body) == {"error": "没有头像"} and "Cache-Control: private, max-age=300" in head, (st, head, body))
+st, head, body = raw_get("/api/avatar?u=wxid_bad")
+check("/api/avatar：内容认不出是图片，404", st == 404, (st, body))
+got_bad = [raw_get("/api/avatar?u=" + v) for v in ("", "%01x", "x" * 201)] + [raw_get("/api/avatar")]
+check("/api/avatar：u 是空、有控制字符、超过 200 字、没给，都是 400", all(r[0] == 400 and json.loads(r[2]) == {"error": "微信号不对。"} for r in got_bad), got_bad)
+check("/api/avatar 别的 Host 403", http("GET", "/api/avatar?u=wxid_a", host=False)[0] == 403, None)
+check("/api/avatar：id 不对的 400 不记缓存（还是 no-store）", all("Cache-Control: no-store" in r[1] for r in got_bad), got_bad[0][1])
+
+# 头像库的路径 App 记 60 秒：每次现取要拿读微信库的锁，一屏几十张头像同时来取不能都去抢（长查询占着锁时整个页面会跟着排队）
+app.head_memo = None
+db_calls.clear()
+burst = [raw_get("/api/avatar?u=" + u) for u in ("wxid_a", "wxid_b", "wxid_a", "nobody", "wxid_bad", "wxid_b") * 4]
+check("头像：60 秒内连来 24 次（有图的、没有的混着），只问了一次头像库路径，结果都对",
+      db_calls.count(wc.HEAD_DB) == 1 and [r[0] for r in burst] == [200, 200, 200, 404, 404, 200] * 4, (db_calls, [r[0] for r in burst]))
+app.head_memo = (app.head_memo[0], app.head_memo[1] - web.AVATAR_DB_TTL - 1)  # 记的时间推到 60 秒前
+raw_get("/api/avatar?u=wxid_a"); raw_get("/api/avatar?u=wxid_b")
+check("头像：过了 60 秒再问一次，之后又记住", db_calls.count(wc.HEAD_DB) == 2, db_calls)
+# 过期后有一个请求正在刷新（卡在拿读库的锁上）时，别的请求不等它、不再去问，先用上一回的路径
+app.head_memo = (app.head_memo[0], app.head_memo[1] - web.AVATAR_DB_TTL - 1)
+db_calls.clear()
+in_refresh, release = threading.Event(), threading.Event()
+slow_db = pipeline.wechat_db
+def blocked_db(cli, rel_key):
+    db_calls.append(rel_key)
+    if rel_key == wc.HEAD_DB:
+        in_refresh.set()
+        release.wait(10)
+    return dbs.get(rel_key)
+pipeline.wechat_db = blocked_db
+first = []
+t_first = threading.Thread(target=lambda: first.append(raw_get("/api/avatar?u=wxid_a")))
+t_first.start()
+in_refresh.wait(10)
+others = [raw_get("/api/avatar?u=wxid_b") for _ in range(3)]  # 第一个请求还卡着，这几个不能跟着卡
+check("头像：一个请求在刷新路径时，别的请求用上一回的路径，不等它也不再去问",
+      [r[0] for r in others] == [200] * 3 and all(r[2] == fx.PNG for r in others) and db_calls.count(wc.HEAD_DB) == 1 and not first, (db_calls, others[0][0]))
+release.set()
+t_first.join(10)
+pipeline.wechat_db = slow_db
+check("头像：刷新完那个请求照样拿到图，之后都用新记下的路径", first and first[0][0] == 200 and first[0][2] == fx.JPEG
+      and raw_get("/api/avatar?u=wxid_a")[0] == 200 and db_calls.count(wc.HEAD_DB) == 1, (first and first[0][0], db_calls))
+
+# 库拿不到（没有密钥、微信没装）：目录是空的、名片和头像都说没有、自己认出了但昵称是空串
+dbs.clear()
+app.head_memo = None  # 头像库的路径记了 60 秒，换了库就清掉
+s, d = http("GET", "/api/contacts")
+check("库拿不到：/api/contacts 是空列表", (s, d) == (200, {"contacts": []}), (s, d))
+check("库拿不到：/api/contact 404、/api/avatar 404", http("GET", "/api/contact?id=wxid_a")[0] == 404 and raw_get("/api/avatar?u=wxid_a")[0] == 404, None)
+check("库拿不到：/api/me 有号没昵称", http("GET", "/api/me")[1] == {"id": "wxid_me", "name": ""}, None)
+# 库在、读不出来（不是 SQLite 文件）：目录和名片是 500、头像 404，不把这次的结果缓存下来
+JUNK = FXD / "junk.db"
+JUNK.write_bytes(b"this is not a database" * 100)
+dbs.update({wc.CONTACT_DB: str(JUNK), wc.HEAD_DB: str(JUNK)})
+app.head_memo = None
+s, d = http("GET", "/api/contacts")
+check("库读不出来：/api/contacts 是 500（不是空列表）", s == 500 and "联系人" in d["error"], (s, d))
+s, d = http("GET", "/api/contact?id=wxid_a")
+check("库读不出来：/api/contact 是 500", s == 500 and "联系人" in d["error"], (s, d))
+check("库读不出来：/api/avatar 是 404", raw_get("/api/avatar?u=wxid_a")[0] == 404, None)
+check("库读不出来：/api/me 照样 200，有号没昵称（不是 500）", http("GET", "/api/me") == (200, {"id": "wxid_me", "name": ""}), http("GET", "/api/me"))
+dbs.update({wc.CONTACT_DB: str(CDB), wc.HEAD_DB: str(HDB)})
+app.head_memo = None
+s, d = http("GET", "/api/contacts")
+check("库恢复后目录回来（出错那次没被缓存）", s == 200 and len(d["contacts"]) == len(fx.LISTED_IDS), (s, d))
+check("库恢复后 /api/me 的昵称也回来", http("GET", "/api/me")[1] == {"id": "wxid_me", "name": "Ray"}, None)
+
+pipeline.wechat_db, pipeline.self_username, wc.load = real_wechat_db, real_self_username, real_load
+app.head_memo = None
+check("没有进程内查库（假 wechat-cli）时，pipeline 给 None 和空串", pipeline.wechat_db(STUB, wc.CONTACT_DB) is None and pipeline.self_username(STUB) == "", None)
 s, d = http("POST", "/api/monitor-start", {}, csrf=TOKEN)
 check("monitor-start 全部组开始（菜单栏 app 用）", s == 200 and d["running"] and all(g["running"] for g in d["groups"]), d)
 s, d = http("POST", "/api/monitor-stop", {}, csrf=TOKEN)
@@ -2841,6 +3027,27 @@ self_link_rule = _re.search(r"[^{}]*data-side=\"out\"[^{}]*\{[^}]*var\(--wx-link
 check("自己气泡里的链接用 --wx-link-on-self（浅色、深色两个 :root 块都定义；右侧气泡里的规则引用它）",
       all("--wx-link-on-self:" in block for block in ROOT_RE.findall(css)) and bool(self_link_rule),
       ([("--wx-link-on-self:" in block) for block in ROOT_RE.findall(css)], self_link_rule and self_link_rule.group(0)[:120]))
+
+# ---------- 用户看得到的字符串里没有「收件箱」（现在叫「监控记录」；注释、文档字符串、标识符、inbox.db、/api/inbox* 不算） ----------
+import ast as _ast
+def ui_strings_with(word):
+    """仓库根目录 *.py 的字符串字面量（f-string 的片段也算，文档字符串不算）和 app/*.swift 的双引号字符串里含 word 的，返回 ["文件:行号", ...]。"""
+    hits, root = [], Path(PROJ)
+    for f in sorted(root.glob("*.py")):
+        tree = _ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
+        docs = {id(n.body[0].value) for n in _ast.walk(tree) if isinstance(n, (_ast.Module, _ast.ClassDef, _ast.FunctionDef, _ast.AsyncFunctionDef))
+                and n.body and isinstance(n.body[0], _ast.Expr) and isinstance(n.body[0].value, _ast.Constant) and isinstance(n.body[0].value.value, str)}
+        hits += ["%s:%d" % (f.name, n.lineno) for n in _ast.walk(tree)
+                 if isinstance(n, _ast.Constant) and isinstance(n.value, str) and id(n) not in docs and word in n.value]
+    swift_str = _re.compile(r'"([^"\\\n]|\\.)*"')
+    for f in sorted((root / "app").glob("*.swift")):
+        for no, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.lstrip().startswith("//") and any(word in m.group(0) for m in swift_str.finditer(line)):
+                hits.append("app/%s:%d" % (f.name, no))
+    return hits
+check("用户看得到的字符串里没有「收件箱」", not (hits := ui_strings_with("收件箱")), hits[:8])
+seen = {h.split(":")[0] for h in ui_strings_with("密钥")}  # 扫描器自己别坏了：这个词两边都有字符串、也出现在文档字符串里（后者不该算）
+check("……这个检查两边都认得出字符串（Python 的和 Swift 的都扫到了）", "app/WechatMonitor.swift" in seen and any(n.endswith(".py") for n in seen), sorted(seen))
 
 # ---------- 设置文件位置：新目录 we-exporter；旧目录 wechat-cli-upload 有 config.json 就接着用（不搬数据）；都没有又没设 XDG 用项目里的 .local ----------
 import weexporter_cli

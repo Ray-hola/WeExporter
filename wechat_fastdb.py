@@ -1026,6 +1026,25 @@ class WeChatInProcessReader:
                     return wav
         raise wechat_media.MediaError("这条语音本机没有或转不出来")
 
+    def db_path(self, rel_key: str) -> str | None:
+        """某个微信库（相对 db_storage，如 contact/contact.db）解开后的本机路径；没有密钥、库不在、解不开都是 None。
+        源库变了才重解（FastDBCache.get）；拿的是读库的锁，别放进每 2 秒一次的状态里。"""
+        with self._lock:
+            try:
+                self._refresh()
+                return self._cache.get(rel_key) or None
+            except Exception:
+                return None
+
+    def self_username(self) -> str:
+        """本机登录的微信号（上游 get_self_username，认不出是空串）。联系人库变了才重认（_refresh 在那时清上游的缓存）。"""
+        with self._lock:
+            try:
+                contacts, _ = self._refresh()
+                return contacts.get_self_username(self._db_dir, self._cache, self._decrypted_dir) or ""
+            except Exception:
+                return ""
+
 
 _READER = WeChatInProcessReader()
 

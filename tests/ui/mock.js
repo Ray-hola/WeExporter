@@ -36,8 +36,9 @@
       "456@chatroom": ["", "group"],      // 名字为空：列表上退到会话 id
       "wxid_wang5": ["王五", "private"],   // 所属的组删了：只剩收藏的那一条，groups 是空的
     };
-    const SENDERS = {"我": "wxid_me", "张三": "wxid_zhang3", "李四": "wxid_li4", "王五": "wxid_wang5", "赵六": "wxid_zhao6",
-      "钱八": "wxid_qian8", "孙九": "wxid_sun9", "周七": "wxid_zhou7"};
+    // 自己（本机登录的微信号，见 GET me）叫「Ray」；吴十的头像数据是坏的（check.cjs 的 avatar() 回不是图片的字节）
+    const SENDERS = {"Ray": "wxid_me", "张三": "wxid_zhang3", "李四": "wxid_li4", "王五": "wxid_wang5", "赵六": "wxid_zhao6",
+      "钱八": "wxid_qian8", "孙九": "wxid_sun9", "周七": "wxid_zhou7", "吴十": "wxid_bad"};
     const dl = (dest, group, ok, state, detail, ago) => ({id: dest, name: {web1: "我的机器人", imp1: "研究库", pull1: "本机拉取"}[dest],
       ok, detail, time: stamp(T0 - ago), group_id: group, state});
     // 一条收件箱里的消息：对外记录（wechat_cli_plus.build_record 去掉内部字段）+ 收件箱的 read、starred、groups、deliveries。
@@ -50,12 +51,14 @@
         wechat_subtype: 0, ...detail, read: false, starred: false, groups: ["g1"], deliveries: [], ...state};
     };
     const mediaUrl = (k, p) => `/api/media?k=${k}&p=${encodeURIComponent(p)}&v=full`;
+    const IMG = (hex) => `attach/0123456789abcdef0123456789abcdef/2026-12/Img/${hex.repeat(32 / hex.length)}`;
     // 公众号文章：卡片里是带跟踪参数的长链接，links 里是 wechat_pipeline.article_links 去掉 scene、锚点之后的
     const ART = "https://mp.weixin.qq.com/s?__biz=MzA5NjYwOTg0Mg==&mid=2651234567&idx=1&sn=0a1b2c3d4e5f60718293a4b5c6d7e8f9"
       + "&chksm=8b4e2f1abc39a60c7d8e9f0a1b2c3d4e5f6a7b8c9d";
     const ART_RAW = ART + "&scene=21#wechat_redirect";
     const ART2 = "https://mp.weixin.qq.com/s/abcDEF123";
     const SPH = "https://weixin.qq.com/sph/AbC123x";
+    const ART3 = "https://mp.weixin.qq.com/s/J6Pcars456";
     const ok1 = dl("web1", "g1", true, "sent", "已发出", 50);
 
     const messages = [
@@ -70,11 +73,11 @@
          state: {deliveries: [dl("web1", "g1", true, "sent", "已发出", 170), dl("imp1", "g1", false, "failed", "连接失败：对方没有回应", 170)]}}),
       msg("123@chatroom", 1025, 12 * 60, "赵六", "image", "[图片]（200.0 KB）",
         {wechat_type: 3, image: {size: 204800},
-         media: {kind: "image", available: true, url: mediaUrl("img", "attach/0123456789abcdef0123456789abcdef/2026-12/Img/fedcba9876543210fedcba9876543210")}}),
+         media: {kind: "image", available: true, url: mediaUrl("img", IMG("fedcba9876543210"))}}),  // 旧记录：没有宽高
       msg("123@chatroom", 1024, 12 * 60 + 40, "赵六", "video", "[视频] 0:15（2.2 MB）",
         {wechat_type: 43, video: {duration: 15, size: 2306867},
-         media: {kind: "video", available: true, url: mediaUrl("video", "video/2026-12/0f1e2d3c4b5a69788796a5b4c3d2e1f0")}}),
-      msg("123@chatroom", 1020, 30 * 60, "我", "text", "收到，我晚点整理一份发群里", {state: {read: true}}),
+         media: {kind: "video", available: true, url: mediaUrl("video", "video/2026-12/0f1e2d3c4b5a69788796a5b4c3d2e1f0"), width: 720, height: 1280}}),
+      msg("123@chatroom", 1020, 30 * 60, "Ray", "text", "收到，我晚点整理一份发群里", {state: {read: true}}),
       msg("123@chatroom", 1019, 31 * 60, "李四", "quote", "这个数字靠谱吗？\n  ↳ 张三：J6P 这一轮的定点名单出来了",
         {wechat_type: 49, wechat_subtype: 57,
          quote: {reply: "这个数字靠谱吗？", quoted: {sender: "张三", sender_id: "wxid_zhang3", server_id: "", type: "text", text: "J6P 这一轮的定点名单出来了"}},
@@ -108,12 +111,27 @@
         {wechat_type: 34, voice: {duration: 4, transcript: ""},
          media: {kind: "voice", available: true, url: mediaUrl("voice", "-5764607523034234880")}, state: {groups: ["g1", "g3"]}}),
       // 文件传输助手、名字为空的群（随手记）
-      msg("filehelper", 12, 100 * 60, "我", "text", "记一下：周五前把 J6P 配额表发给老王",
+      msg("filehelper", 12, 100 * 60, "Ray", "text", "记一下：周五前把 J6P 配额表发给老王",
         {state: {read: true, groups: ["g2"], deliveries: [dl("pull1", "g2", true, "taken", "已被取走", 95 * 60)]}}),
+      // 名字为空的群里更早的几条（都读过）：带宽高的三张图（横的、竖的、特别细长的）、带缩略图的链接、一条系统消息（发送人两个空串）
+      ...[[25, 300, 200, "周七", "a1b2"], [26, 200, 300, "吴十", "c3d4"], [27, 40, 1200, "周七", "e5f6"]].map(([local, width, height, who, hex], i) =>
+        msg("456@chatroom", local, (99 - i) * 60, who, "image", "[图片]（36.0 KB）", {wechat_type: 3, image: {size: 36864},
+          media: {kind: "image", available: true, url: mediaUrl("img", IMG(hex)), width, height}, state: {read: true, groups: ["g2"]}})),
+      msg("456@chatroom", 28, 96 * 60, "周七", "link", `[链接] J6P 量产车型一览（汽车之心）\n${ART3}`,
+        {wechat_type: 49, wechat_subtype: 5,
+         link: {title: "J6P 量产车型一览", description: "首批 12 款车型，城区 NOA 全系标配", url: ART3, source: "汽车之心",
+           thumb_url: "https://mmbiz.qpic.cn/mmbiz_jpg/abc/0"},
+         links: [{url: ART3, kind: "article", from: "card", title: "J6P 量产车型一览"}], state: {read: true, groups: ["g2"]}}),
+      msg("456@chatroom", 29, 95 * 60, "", "system", "「周七」邀请「吴十」加入了群聊", {wechat_type: 10000, state: {read: true, groups: ["g2"]}}),
       msg("456@chatroom", 33, 90 * 60, "周七", "text", "群名没设，消息照常收", {state: {groups: ["g2"]}}),
       // 王五：组删了，收藏的这条留着
       msg("wxid_wang5", 5, 2 * 86400, "王五", "text", "这份名单先别外传，周五一起过", {state: {read: true, starred: true, groups: []}}),
     ];
+
+    // 只在微信里的历史（没进监控记录，GET messages 才看得到）：产品群·汽车AI 更早的 120 条，十分钟一条、四个人轮着发（含自己），
+    // 加上面产品群的 6 条一共 126 条，会话页 50 条一页够翻三页。第 120 条最新（一小时前）
+    const history = Array.from({length: 120}, (_, k) => msg("123@chatroom", 100 + k, 3600 + (119 - k) * 600, ["张三", "李四", "赵六", "Ray"][k % 4],
+      "text", `第 ${k + 1} 条历史：` + ["地平线的定点名单还在更新", "城区 NOA 的数据闭环怎么做", "收到，周会上过一遍", "算力配额下周再对一次"][k % 4]));
 
     // 3 个组：监控中、监控中且单独设了刷新间隔、已暂停（monitor-state.json 里存的样子，status() 再加 forwarded 这些）
     const group = (id, name, chats, extra) => ({id, name, source_id: "wechat-1a2b3c4d5e6f", chats, destinations: [], types: [],
@@ -147,11 +165,69 @@
     ].map(([username, chat, is_group, unread, last_message, ts]) => ({chat, username, is_group, unread, last_message,
       time: `${tp(ts).date.slice(5)} ${tp(ts).time.slice(0, 5)}`}));
 
+    // 联系人目录（GET contacts、GET contact）：contact 表里该列出来的 40 行（wechat_contacts.load 分类之后的），4 个群、3 个公众号、2 个企业微信、31 个好友，
+    // 好友的分组字母有缺的（没有 E、I、P、U、V），有归「#」的（数字、符号开头、没有拼音）。自己（wxid_me）、文件传输助手、群里的陌生人不在里面。
+    // 每行：[微信号, kind, 昵称, 备注, 自定义微信号, 签名（好友是个性签名，公众号是简介）, 全拼, 首字母, 备注全拼, 备注首字母]（同 contact 表的列，拼音照真库是大小写混的）
+    const contacts = [
+      ["123@chatroom", "group", "产品群·汽车AI", "", "", "", "chanpinqunqicheAI", "CPQQCAI", "", ""],
+      ["789@chatroom", "group", "算力观察", "", "", "", "suanliguancha", "SLGC", "", ""],
+      ["999@chatroom", "group", "智驾供应链交流群（2）", "", "", "", "zhijiagongyinglianjiaoliuqun2", "ZJGYLJLQ2", "", ""],
+      ["456@chatroom", "group", "", "", "", "", "", "", "", ""],   // 群名没设：名字退到微信号
+      ["gh_auto", "official", "汽车之心", "", "", "汽车科技媒体，每天看懂智能车", "qicheshixin", "QCZX", "", ""],
+      ["gh_zj", "official", "智驾观察", "", "zhijia_gc", "", "zhijiaguancha", "ZJGC", "", ""],
+      ["gh_36", "official", "36氪", "", "", "让一部分人先看到未来", "36ke", "36K", "", ""],
+      ["zhangwei@openim", "openim", "张伟", "", "", "", "zhangwei", "ZW", "", ""],
+      ["lina@openim", "openim", "李娜", "", "", "", "lina", "LN", "", ""],
+      // 阿杰：有备注（名字、拼音按备注），昵称不同、有自定义微信号、两行的个性签名
+      ["wxid_a", "friend", "Jay", "阿杰", "jay_run", "爱跑步，也爱代码\n周末去越野", "jay", "J", "ajie", "AJ"],
+      ["wxid_amei", "friend", "阿美", "", "", "", "amei", "AM", "", ""],
+      ["wxid_alice", "friend", "Alice", "", "alice_w", "", "Alice", "A", "", ""],
+      ["wxid_b", "friend", "Bob", "", "", "", "", "", "", ""],   // 没有拼音：按名字首字母分到 B
+      ["wxid_bai", "friend", "白露", "", "", "", "bailu", "BL", "", ""],
+      ["wxid_chen", "friend", "陈晨", "", "chenchen88", "", "chenchen", "CC", "", ""],
+      ["wxid_cao", "friend", "曹操", "老曹", "", "", "caocao", "CC", "laocao", "LC"],   // 备注「老曹」：分到 L
+      ["wxid_ding", "friend", "丁一", "", "", "", "dingyi", "DY", "", ""],
+      ["wxid_fang", "friend", "方舟", "", "", "", "fangzhou", "FZ", "", ""],
+      ["wxid_gao", "friend", "高远", "", "", "", "gaoyuan", "GY", "", ""],
+      ["wxid_he", "friend", "何夕", "", "", "", "hexi", "HX", "", ""],
+      ["wxid_jin", "friend", "金鑫", "", "", "", "jinxin", "JX", "", ""],
+      ["wxid_kong", "friend", "孔明", "", "", "", "kongming", "KM", "", ""],
+      ["wxid_li4", "friend", "李四", "", "lisi_auto", "", "lisi", "LS", "", ""],
+      ["wxid_ma", "friend", "马克", "", "", "", "make", "MK", "", ""],
+      ["wxid_ning", "friend", "宁静", "", "", "", "ningjing", "NJ", "", ""],
+      ["wxid_ou", "friend", "欧阳", "", "", "", "ouyang", "OY", "", ""],
+      ["wxid_qian8", "friend", "钱八", "", "", "", "qianba", "QB", "", ""],
+      ["wxid_ren", "friend", "任远", "", "", "", "renyuan", "RY", "", ""],
+      ["wxid_sun9", "friend", "孙九", "", "", "", "sunjiu", "SJ", "", ""],
+      ["wxid_sam", "friend", "Sam", "", "", "只发干货", "Sam", "S", "", ""],
+      ["wxid_tang", "friend", "唐宁", "", "", "", "tangning", "TN", "", ""],
+      ["wxid_wang5", "friend", "王五", "", "", "", "wangwu", "WW", "", ""],
+      ["wxid_bad", "friend", "吴十", "", "", "", "wushi", "WS", "", ""],
+      ["wxid_xu", "friend", "徐来", "", "", "", "xulai", "XL", "", ""],
+      ["wxid_yang", "friend", "杨帆", "", "", "", "yangfan", "YF", "", ""],
+      ["wxid_zhang3", "friend", "张三", "", "", "", "zhangsan", "ZS", "", ""],
+      ["wxid_zhao6", "friend", "赵六", "", "", "", "zhaoliu", "ZL", "", ""],
+      ["wxid_zhou7", "friend", "周七", "", "", "", "zhouqi", "ZQ", "", ""],
+      ["wxid_num", "friend", "2号机", "", "", "", "2haoji", "2HJ", "", ""],   // 数字开头：归「#」
+      ["wxid_star", "friend", "☆星星", "", "", "", "", "", "", ""],          // 符号开头、没有拼音：归「#」
+    ].map(([id, kind, nick, remark, alias, signature, qp, pyi, rqp, rpyi]) => ({id, kind, nick, remark, alias, signature, qp, pyi, rqp, rpyi}));
+    // 群成员（GET contact 的 members 按这个顺序取前 40 个，同 wechat_contacts._members 群主在前）：产品群 45 人（群主张三、李四、赵六、自己，再 41 个只在群里见过的人），
+    // 算力观察 4 人；别的群没有成员表
+    const members = {
+      "123@chatroom": [["wxid_zhang3", "张三"], ["wxid_li4", "李四"], ["wxid_zhao6", "赵六"], ["wxid_me", "Ray"],
+        ...Array.from({length: 41}, (_, i) => [`wxid_m${pad(i)}`, `成员${pad(i)}`])],
+      "789@chatroom": [["wxid_qian8", "钱八"], ["wxid_sun9", "孙九"], ["wxid_zhou7", "周七"], ["wxid_me", "Ray"]],
+    };
+
     const STEP = (key, title, state, summary, action = "", label = "") => ({key, title, state, summary, cause: "", next: "", action,
       action_label: label, blocked_by: [], run_id: null});
     return {
       csrf: CSRF,
+      me: {id: "wxid_me", name: "Ray"},  // GET me：本机登录的微信号和昵称（App.me）
+      contacts,
+      members,
       messages,
+      history,
       groups,
       // Monitor.stats：「组id/会话」→ 这次控制台进程里转发了几条、最近一次
       stats: {"g1/123@chatroom": {forwarded: 12, last: clock(T0 - 60)}, "g1/789@chatroom": {forwarded: 5, last: clock(T0 - 20 * 60)},
@@ -177,6 +253,7 @@
       },
       outbox_error: "",
       inbox_ver: 1,
+      inbox_rev: 0,  // 读 state 时按「消息 id + 组」有没有新的往上加（见 inboxRev）
       outbox_ver: 1,
       jobs: [],  // 提取历史的任务
       sessions,
@@ -229,26 +306,22 @@
     },
     // 拉取口没开
     "feed-off": (db) => { db.settings.feed.on = false; },
-    // 记录列表：一个会话的名字长到一行放不下
-    "long-chat-name": (db) => {
-      for (const m of db.messages) if (m.chat.id === "123@chatroom") m.chat.name = "产品群·汽车AI 智驾算力情报每日汇总（只限内部讨论，请勿外传）";
-    },
-    // 记录列表：文件传输助手里多出 120 条未读（比别的会话都旧），未读数写 99+
+    // 文件传输助手（随手记）里多出 120 条未读（比别的会话都旧）：监控页左栏的未读数写 99+；看到即已读快速滚过的那一节也用它
     "flood": (db) => {
       const base = db.messages.find((m) => m.id === "filehelper:12");
       for (let i = 0; i < 120; i++) {
         db.messages.push({...structuredClone(base), id: `filehelper:${2000 + i}`, timestamp: base.timestamp - 600 - i, read: false, deliveries: []});
       }
     },
-    // 记录列表的预览和时间：产品群最新一条变成链接（赵六发的），名字空的群最新一条是自己发的，文件传输助手最新一条在昨天
+    // 监控页左栏的预览：产品群最新一条变成链接（赵六发的），名字空的群最新一条是自己发的，文件传输助手最新一条在昨天
     "row-variety": (db) => {
       db.messages = db.messages.filter((m) => m.id !== "123@chatroom:1031");
       const mine = db.messages.find((m) => m.id === "456@chatroom:33");
-      db.messages.push({...structuredClone(mine), id: "456@chatroom:34", sender: {id: "wxid_me", name: "我"}, text: "收到",
+      db.messages.push({...structuredClone(mine), id: "456@chatroom:34", sender: {id: "wxid_me", name: "Ray"}, text: "收到",
         timestamp: mine.timestamp + 60, read: true});
       db.messages.find((m) => m.id === "filehelper:12").timestamp = T0 - 86400;
     },
-    // 记录页顶栏的出错提示：最新一条活动是产品群·汽车AI 刚出的错
+    // 出错提示（监控页左栏红字、消息流顶上、组设置顶栏）：最新一条活动是产品群·汽车AI（情报群）刚出的错
     "chat-error": (db) => {
       db.activity.unshift({time: clock(T0 - 5), kind: "error", group: "g1", group_name: "情报群", chat: "产品群·汽车AI", detail: "1 → 研究库：连接失败：对方没有回应"});
     },
@@ -257,16 +330,18 @@
       db.delay = (url) => (url.pathname === "/api/inbox" && url.searchParams.has("before") ? 600 : 0);
       db.messages.find((m) => m.id === "789@chatroom:300").read = false;
     },
-    // 记录页看到即已读：按 id 标已读（inbox-read {ids}）回 500；检查里把 db.readFails 改回 false 就恢复。按会话、按组标已读不受影响
+    // 监控页看到即已读：按 id 标已读（inbox-read {ids}）回 500；检查里把 db.readFails 改回 false 就恢复。按会话、按组标已读不受影响
     "read-fails": (db) => { db.readFails = true; },
-    // 记录页「全部」：产品群张三连着发的一组（group 1050），第一条之后算力观察的钱八插了一句；检查里再推这组的第二条
+    // 监控页请求量：随手记（g2）有 3 条未读（名字为空的群那条链接、群名没设那条，文件传输助手那条）
+    "g2-unread": (db) => { for (const id of ["456@chatroom:28", "filehelper:12"]) db.messages.find((m) => m.id === id).read = false; },
+    // 监控页「全部」：产品群张三连着发的一组（group 1050），第一条之后算力观察的钱八插了一句；检查里再推这组的第二条
     "interleaved": (db) => {
       const base = db.messages.find((m) => m.id === "123@chatroom:1031"), other = db.messages.find((m) => m.id === "789@chatroom:519");
       db.messages.push({...structuredClone(base), id: "123@chatroom:1050", timestamp: T0 - 50, time: iso(T0 - 50), text: "先说一句", links: [], read: true, deliveries: [],
         group: {id: "123@chatroom:1050", index: 0}},
       {...structuredClone(other), id: "789@chatroom:530", timestamp: T0 - 30, time: iso(T0 - 30), text: "插一句", links: [], read: true, deliveries: []});
     },
-    // 记录页「全部」：算力观察 520 是一组的第一条（检查里再推这组的第二条 521）；它之后名字为空的群又来了 12 条，往上翻能把 520 放成眼前第一块
+    // 监控页「全部」：算力观察 520 是一组的第一条（检查里再推这组的第二条 521）；它之后名字为空的群又来了 12 条，往上翻能把 520 放成眼前第一块
     "group-top": (db) => {
       db.messages.find((m) => m.id === "789@chatroom:520").group = {id: "789@chatroom:520", index: 0};
       const base = db.messages.find((m) => m.id === "456@chatroom:33");
@@ -275,13 +350,13 @@
         db.messages.push({...structuredClone(base), id: `456@chatroom:${700 + i}`, timestamp: ts, time: iso(ts), text: `后来的第 ${i + 1} 条`, read: true, deliveries: []});
       }
     },
-    // 记录页算力观察：第一页最早那条（416，周七）和第二页最新那条（415）是同一个人 60 秒内连着发的一组，跨在两页中间
+    // 监控页算力观察：第一页最早那条（416，周七）和第二页最新那条（415）是同一个人 60 秒内连着发的一组，跨在两页中间
     "straddle": (db) => {
       const [a, b] = ["789@chatroom:415", "789@chatroom:416"].map((id) => db.messages.find((m) => m.id === id));
       Object.assign(a, {sender: structuredClone(b.sender), timestamp: b.timestamp - 60, time: iso(b.timestamp - 60), group: {id: a.id, index: 0}});
       b.group = {id: a.id, index: 1};
     },
-    // 记录页：检查里把 db.slow 设成 true 之后，/api/inbox 的第一页（轮询刷新）慢 600 毫秒、往前翻页慢 1200 毫秒才回；
+    // 监控页：检查里把 db.slow 设成 true 之后，/api/inbox 的第一页（轮询刷新）慢 600 毫秒、往前翻页慢 1200 毫秒才回；
     // db.starts 按先后记每个 /api/inbox 请求发出时带不带 before
     "slow-refresh": (db) => {
       db.starts = [];
@@ -291,7 +366,7 @@
         return db.slow ? (url.searchParams.has("before") ? 1200 : 600) : 0;
       };
     },
-    // 记录页看到即已读：产品群里多一块比整个消息区还高的（连着发的 40 条算一块，一小时前、未读），排在原来六条的下面
+    // 监控页看到即已读：产品群里多一块比整个消息区还高的（连着发的 40 条算一块，一小时前、未读），排在原来六条的下面
     "tall-block": (db) => {
       const base = db.messages.find((m) => m.id === "123@chatroom:1031");
       for (let i = 0; i < 40; i++) {
@@ -303,7 +378,23 @@
     },
     // 监控页：一个监控组都没有
     "no-groups": (db) => { db.groups = []; },
-    // 记录页：产品群里两条没有标题的链接卡片（最新的两条），一条什么都没有、只剩网址，一条有来源名
+    // 监控页左栏：多两个还没收到过消息的组，一个在监控（新闻源）、一个暂停了（备用），排在最后、按建组先后
+    "empty-group": (db) => {
+      const blank = {source_id: "wechat-1a2b3c4d5e6f", destinations: [], types: [], include: [], exclude: [], senders: [], archive: true, channels: true,
+        poll_sec: null, notify: false};
+      db.groups.push({...blank, id: "g4", name: "新闻源", chats: ["999@chatroom", "wxid_zhou7"], running: true},
+        {...blank, id: "g5", name: "备用", chats: ["wxid_zhou7"], running: false});
+    },
+    // 监控页左栏的时间：供应链（李四）最新一条在昨天；多一个组「旧闻」，只有王五那条两天前的（12/14）
+    "group-times": (db) => {
+      for (const m of db.messages) if (m.chat.id === "wxid_li4") m.timestamp -= 86400;
+      db.messages.find((m) => m.id === "wxid_wang5:5").groups = ["g4"];
+      db.groups.push({id: "g4", name: "旧闻", source_id: "wechat-1a2b3c4d5e6f", chats: ["wxid_wang5"], destinations: [], types: [], include: [], exclude: [],
+        senders: [], archive: true, channels: true, poll_sec: null, notify: false, running: true});
+    },
+    // 监控页左栏：一个组的名字长到一行放不下
+    "long-group-name": (db) => { db.groups[0].name = "情报群·智驾算力每日汇总（只限内部讨论，请勿外传）"; },
+    // 监控页：产品群里两条没有标题的链接卡片（最新的两条），一条什么都没有、只剩网址，一条有来源名
     "titleless-link": (db) => {
       const base = db.messages.find((m) => m.id === "123@chatroom:1030");
       const url = "https://example.org/report/2026?id=42";
@@ -311,9 +402,41 @@
         text: `[链接] ${url}`, link: {title: "", description: "", url, source}, links: [{url, kind: "article", from: "card"}], read: true, deliveries: []});
       db.messages.push(card(1040, 30, ""), card(1041, 40, "汽车之心"));
     },
+    // 认不出自己（还没有密钥、读不到联系人库）：GET me 给两个空串，谁都不算自己发的
+    "me-unknown": (db) => { db.me = {id: "", name: ""}; },
+    // 链接卡片的缩略图取不到：名字为空的群里那条链接的缩略图地址换成 check.cjs 回 404 的（路径里有 /gone/）
+    "thumb-404": (db) => { db.messages.find((m) => m.id === "456@chatroom:28").link.thumb_url = "https://mmbiz.qpic.cn/mmbiz_jpg/gone/0"; },
+    // 联系人页：几千个联系人（多 3000 个好友、300 个群），首屏只画一块、头像只取露出来的、搜索不卡。好友的拼音首字母轮着 a–z
+    "many": (db) => {
+      const blank = {remark: "", alias: "", signature: "", rqp: "", rpyi: ""};
+      for (let i = 0; i < 3000; i++) {
+        const l = String.fromCharCode(97 + (i % 26));
+        db.contacts.push({...blank, id: `wxid_many${i}`, kind: "friend", nick: `好友${i}`, qp: `${l}haoyou${i}`, pyi: `${l.toUpperCase()}HY`});
+      }
+      for (let i = 0; i < 300; i++) db.contacts.push({...blank, id: `${9000 + i}@chatroom`, kind: "group", nick: `群${i}`, qp: `qun${i}`, pyi: "Q"});
+    },
+    // 联系人页：一个企业微信联系人都没有（不出「企业微信」这一段）
+    "no-openim": (db) => { db.contacts = db.contacts.filter((c) => c.kind !== "openim"); },
+    // 联系人页：联系人库读不到（还没有密钥）：GET contacts 是空列表
+    "no-contacts": (db) => { db.contacts = []; },
     // 监控页：四种目的地类型都有（比平时多一个前哨链接网关）
     "all-dest-types": (db) => {
       db.dests.push({id: "qs1", name: "前哨网关", type: "qianshao", url: "https://gateway.example.org", content: "records", created: "2026-12-04 09:00:00", last: null});
+    },
+    // 监控页「全部会话 ▾」：情报群多监控 40 个群（每个一条读过的消息，比原来的都旧），「全部」的下拉一共 47 项，比窗口高得多
+    "many-chats": (db) => {
+      const base = db.messages.find((m) => m.id === "123@chatroom:1031");
+      for (let i = 0; i < 40; i++) {
+        const chat = `${5000 + i}@chatroom`, ts = T0 - 4 * 86400 - i * 60;
+        db.groups[0].chats.push(chat);
+        db.messages.push({...structuredClone(base), id: `${chat}:1`, chat: {id: chat, name: `智驾群${pad(i)}`, kind: "group"}, timestamp: ts, time: iso(ts),
+          text: `第 ${i + 1} 个群的消息`, links: [], read: true, deliveries: []});
+      }
+    },
+    // 联系人页：GET contacts 慢 800 毫秒才回（目录读到之前，列表下面写「正在读取…」）；db.contactsAsked 记发出了几次（gets 要等回了才记）
+    "slow-contacts": (db) => {
+      db.contactsAsked = 0;
+      db.delay = (url) => (url.pathname === "/api/contacts" ? (db.contactsAsked++, 800) : 0);
     },
   };
 
@@ -336,6 +459,23 @@
   const findDest = (id) => db.dests.find((d) => d.id === id) ?? (() => { throw new Bad("没有这个目的地"); })();
   const newestFirst = (a, b) => b.timestamp - a.timestamp || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
   const touchInbox = () => { db.inbox_ver++; };
+  // Inbox.rev：收进新消息、已有的消息第一次进某个组时加 1；标已读、标未读、收藏、清理不动它。
+  // 检查往 db.messages 里推消息时不用自己记：读 state 时看有没有没见过的「消息 id + 组」，有就加 1
+  const revSeen = new Set();
+  function inboxRev() {
+    let fresh = false;
+    for (const m of db.messages) {
+      for (const g of m.groups.length ? m.groups : [""]) {
+        const key = `${m.id}\n${g}`;
+        if (!revSeen.has(key)) {
+          revSeen.add(key);
+          fresh = true;
+        }
+      }
+    }
+    if (fresh) db.inbox_rev++;
+    return db.inbox_rev;
+  }
 
   function monitor() {  // Monitor.status()
     const poll = db.settings.poll_sec;
@@ -394,6 +534,21 @@
     return {items: page.map((m) => item(m, group)), has_more: hasMore};
   }
 
+  // Inbox.groups_summary：「全部」和每个监控组（没收过消息的也在，按配置里的顺序）的最新一条、未读数；last 同 chats 的 last，没有消息是 null
+  function groupsSummary() {
+    const latest = (group) => {
+      const m = db.messages.filter((x) => !group || x.groups.includes(group)).sort(newestFirst)[0];
+      return m ? item(m, group) : null;
+    };
+    const counts = unread();
+    return {all: {last: latest(null), unread: counts.all}, groups: db.groups.map((g) => ({id: g.id, last: latest(g.id), unread: counts[g.id] ?? 0}))};
+  }
+
+  // Inbox.chat_unread：这几个会话各自现在的未读数（不分组，所有组里的都算），没有未读的是 0
+  const chatUnread = (chatIds) => Object.fromEntries([...new Set(chatIds)].map((c) => [c, db.messages.filter((m) => m.chat.id === c && !m.read).length]));
+  // Inbox.chats_of：这些消息所在的会话（不在记录里的 id 跳过）
+  const chatsOf = (ids) => db.messages.filter((m) => ids.includes(m.id)).map((m) => m.chat.id);
+
   function chats(group, unreadOnly) {  // Inbox.chats：按会话汇总，最新的在前（同一秒按会话 id）
     const groupsOf = new Map();  // 会话的消息所属的全部组（不按 group 筛），按第一次进组的先后
     for (const m of [...db.messages].sort((a, b) => a.timestamp - b.timestamp)) {
@@ -443,18 +598,23 @@
     return db.jobs.find((j) => j.id === body.job) ?? (() => { throw new Bad("没有这个提取历史的任务，刷新一下。"); })();
   };
 
-  // 查询历史的一行（wechat_sources._to_taipei 之后的样子）；媒体带上「⟦种类:标记⟧」
-  function historyRows(chat, keyword) {
+  // 微信里的消息（WeChatSource.query 给的结构化记录，旧的在前）：监控记录里的那些去掉收件箱的状态，加上只在微信里的历史。
+  // chat 是会话名或微信号（同上游），keyword 只在正文里找；起止日期、类型不筛（假数据用不着）
+  function wechatRows(chat, keyword) {
     const sess = db.sessions.find((s) => s.chat === chat || s.username === chat);
-    return db.messages.filter((m) => (!chat || m.chat.id === (sess?.username ?? chat)) && (!keyword || m.text.includes(keyword)))
+    return [...db.messages, ...db.history].filter((m) => (!chat || m.chat.id === (sess?.username ?? chat)) && (!keyword || m.text.includes(keyword)))
       .sort((a, b) => -newestFirst(a, b))
-      .map((m) => {
-        const q = new URLSearchParams((m.media?.url ?? "").split("?")[1] ?? "");
-        const text = m.text + (q.get("k") ? ` ⟦${q.get("k")}:${q.get("p")}⟧` : "");
-        const time = `${tp(m.timestamp).date} ${tp(m.timestamp).time.slice(0, 5)}`;
-        return {time, sender: m.sender.name, text, raw: `[${time}] ${m.sender.name}: ${text}`, ts: m.timestamp,
-          ...(keyword ? {chat: m.chat.name || m.chat.id} : {})};
-      });
+      .map(({read, starred, groups, deliveries, group, channels_state, ...r}) => structuredClone(r));
+  }
+  // wechat_records.assign_groups：同一会话里同一个人连着发、相邻两条不超过 120 秒的归成一组；没有发送人的（系统消息）各自一组
+  function assignGroups(rows) {
+    let last = null;
+    for (const r of rows) {
+      const sender = r.sender?.id || r.sender?.name || "", gap = r.timestamp - (last?.ts ?? 0);
+      if (last && sender && last.chat === r.chat.id && last.sender === sender && gap >= 0 && gap <= 120) last = {...last, ts: r.timestamp, index: last.index + 1};
+      else last = {chat: r.chat.id, sender, ts: r.timestamp, id: r.id, index: 0};
+      r.group = {id: last.id, index: last.index};
+    }
   }
   function query(body) {  // App.query 的校验
     const chat = body.chat || "", keyword = body.keyword || "";
@@ -462,6 +622,31 @@
     if (chat.startsWith("-") || keyword.trim().startsWith("-")) throw new Bad("会话名和关键词不能以 - 开头。");
     for (const day of [body.start, body.end]) if (day && !(str(day) && /^\d{4}-\d{2}-\d{2}$/.test(day))) throw new Bad("日期格式应为 YYYY-MM-DD");
     return {chat, keyword: keyword.trim(), title: db.sessions.find((s) => s.chat === chat || s.username === chat)?.chat || chat || "全部会话"};
+  }
+
+  // wechat_contacts：目录里的一项（_entry：名字是备注、昵称、微信号里第一个有的；拼音跟着名字取备注的或昵称的两列，转小写）、分组字母（initial_of）、
+  // 整个目录的排序（load：段、字母（# 最后）、全拼、名字）
+  const KINDS = ["group", "official", "openim", "friend"];
+  const initialOf = (pinyin, name) => [pinyin, name].map((s) => s.slice(0, 1)).find((ch) => /^[A-Za-z]$/.test(ch))?.toUpperCase() ?? "#";
+  function contactEntry(c) {
+    const [pinyin, abbr] = (c.remark ? [c.rqp, c.rpyi] : [c.qp, c.pyi]).map((s) => s.trim().toLowerCase());
+    const name = c.remark || c.nick || c.id;
+    return {id: c.id, name, remark: c.remark, nick: c.nick, alias: c.alias, kind: c.kind, initial: initialOf(pinyin, name), pinyin, abbr};
+  }
+  const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const contactList = () => db.contacts.map(contactEntry).sort((a, b) => KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind)
+    || cmp(a.initial === "#", b.initial === "#") || cmp(a.initial, b.initial) || cmp(a.pinyin, b.pinyin) || cmp(a.name.toLowerCase(), b.name.toLowerCase()));
+  // wechat_contacts.detail：名片字段；群另加总人数和前 40 个成员
+  function contactCard(id) {
+    const c = db.contacts.find((x) => x.id === id);
+    if (!c) throw new Bad("没有这个联系人", 404);
+    const {initial, pinyin, abbr, ...card} = contactEntry(c);
+    card.signature = c.signature;
+    if (c.kind === "group") {
+      const all = db.members[id] ?? [];
+      Object.assign(card, {count: all.length, members: all.slice(0, 40).map(([mid, name]) => ({id: mid, name}))});
+    }
+    return card;
   }
 
   function saveSettings(data) {  // Settings.save：给了的项盖上去，整体校验后才存
@@ -484,11 +669,19 @@
   const GET = {
     state: () => ({setup: db.setup, monitor: monitor(), destinations: db.dests, archive_dir: db.settings.archive_dir.replace(/^~/, "/Users/me"),
       settings: db.settings, unread: unread().all, feed: feedState(), outbox_error: db.outbox_error, app: db.app,
-      inbox_ver: db.inbox_ver, outbox_ver: db.outbox_ver, csrf: db.csrf}),
+      inbox_ver: db.inbox_ver, inbox_rev: inboxRev(), outbox_ver: db.outbox_ver, csrf: db.csrf}),
     setup: () => ({steps: db.steps, run: null, done: db.setup.done, attention: db.setup.attention, translocated: db.setup.translocated,
       app: db.app, wechat: db.wechat}),
     "setup-log": () => { throw new Bad("没有这次运行的记录", 404); },
     "setup-report": () => ({text: "微信监控转发 诊断报告（测试架）\n"}),
+    me: () => db.me,
+    // App.contacts / contact_card：联系人目录、名片（id 不对 400，不在目录里 404）
+    contacts: () => ({contacts: contactList()}),
+    contact: (q) => {
+      const id = q.id ?? "";
+      if (!id || id.length > 200 || /[\x00-\x1f\x7f]/.test(id)) throw new Bad("微信号不对。");
+      return contactCard(id);
+    },
     sessions: () => {
       const watched = new Set(db.groups.flatMap((g) => g.chats));
       return {sessions: db.sessions.map((s) => ({...s, watched: watched.has(s.username)}))};
@@ -502,6 +695,31 @@
       return {...page, unread: unread()};
     },
     "inbox-chats": (q) => ({chats: chats(q.group || null, q.unread === "1"), unread: unread()}),
+    // App.inbox_groups：监控页左栏的「全部」和各组
+    "inbox-groups": () => ({...groupsSummary(), unread: unread()}),
+    // messages()：会话页读的聊天记录，旧的在前；offset 从最新一条往前数。按会话翻页时往前多取 20 条（GROUP_CONTEXT）分组、只回最后 limit 条，
+    // 多取到了就是还有更早的；搜索结果不分组，取满 limit 条算还有。at（Unix 秒）：取到这一秒为止，回复多一个 focus（at 那一分钟里最后一条的下标，没有是 null）
+    messages: (q) => {
+      const num = (v) => (/^-?\d+$/.test(v) ? Number(v) : NaN);
+      const offset = num(q.offset ?? "0"), limit = num(q.limit ?? "50");
+      if (!(offset >= 0 && offset <= 1e6 && limit >= 1 && limit <= 500)) throw new Bad("offset、limit 不对（limit 1–500）。");
+      const at = q.at ? num(q.at) : null;  // 空值同没给（parse_qs 丢掉空值）
+      if (at !== null && !(at > 0 && at < 1e11)) throw new Bad("定位的时间不正确。");
+      const {chat, keyword, title} = query(q);
+      if (!chat && !keyword) throw new Bad("请先选择会话。");
+      if (db.failOlder && offset > 0) throw new Bad("读微信消息超时了，再试一次。", 502);  // 检查里设 db.failOlder：往前翻页读不出来
+      const extra = keyword ? 0 : 20;
+      const all = wechatRows(chat, keyword).filter((m) => at === null || m.timestamp <= at);
+      const rows = all.slice(Math.max(0, all.length - offset - limit - extra), Math.max(0, all.length - offset));
+      if (extra) assignGroups(rows);
+      const page = rows.slice(-limit);
+      const out = {schema: "wechat-message/1", title, offset, count: page.length, has_more: extra ? rows.length > limit : rows.length === limit, messages: page};
+      if (at !== null) {
+        const i = page.findLastIndex((m) => Math.floor(m.timestamp / 60) === Math.floor(at / 60));
+        out.focus = i < 0 ? null : i;
+      }
+      return out;
+    },
     events: (q) => { intArg(q, "after", 0, 1e12); return {seq: 0, events: []}; },
     destinations: () => ({destinations: db.dests}),
     outbox: () => {
@@ -524,29 +742,16 @@
       return b.action === "open" ? {} : {run_id: "20261216-100000-" + b.step};
     },
     "image-key": () => ({source: "内存"}),
-    history: (b) => {
-      if (b.offset !== undefined && (!Number.isInteger(b.offset) || b.offset < 0 || b.offset > 1e6)) throw new Bad("翻页参数不正确。");
-      const {chat, keyword, title} = query(b), offset = b.offset ?? 0, at = b.at ?? null;
-      const rows = historyRows(chat, keyword).filter((r) => at === null || r.ts <= at);
-      const msgs = rows.slice(Math.max(0, rows.length - offset - 50), rows.length - offset).map(({ts, ...r}) => r);
-      const out = {title, messages: msgs, offset, has_more: msgs.length === 50, search: Boolean(keyword)};
-      if (at !== null) {
-        const minute = `${tp(at).date} ${tp(at).time.slice(0, 5)}`;
-        out.focus = msgs.findLastIndex((m) => m.time.slice(0, 16) === minute);
-        if (out.focus < 0) out.focus = null;
-      }
-      return out;
-    },
     export: (b) => {
       if (!["txt", "md", "json"].includes(b.format)) throw new Bad("导出格式无效。");
-      const {chat, keyword, title} = query(b), count = historyRows(chat, keyword).length;
+      const {chat, keyword, title} = query(b), count = wechatRows(chat, keyword).length;
       if (b.format === "json") return {saved: `/Users/me/Downloads/${title}-20261216.zip`, filename: `${title}-20261216.zip`, count, truncated: false};
       return {filename: `${title}-20261216.${b.format}`, content: `${title} 聊天记录\n共 ${count} 条\n`, count, truncated: false};
     },
     "export-links": (b) => {
       const {chat, title} = query(b);
       if (!chat) throw new Bad("先在左边选一个会话。");
-      return {filename: `${title}-链接-20261216.md`, content: `# ${title} 的链接\n`, messages: historyRows(chat, "").length, count: 2, unique: 2, before: 0};
+      return {filename: `${title}-链接-20261216.md`, content: `# ${title} 的链接\n`, messages: wechatRows(chat, "").length, count: 2, unique: 2, before: 0};
     },
     "monitor-start": () => {
       if (!db.groups.some((g) => g.chats.length)) throw new Bad("先建一个监控组、加上会话。");
@@ -659,18 +864,20 @@
         if (group === "all" || (group && m.groups.includes(group)) || (chat && m.chat.id === chat) || ids?.includes(m.id)) m.read = true;
       }
       touchInbox();
-      return {unread: unread()};
+      // chat_unread：碰到的会话各自现在的未读数；整组标的（group）碰到的会话太多，给空的
+      const touched = group !== undefined ? {} : {...chatUnread(chatsOf(ids ?? [])), ...(chat !== undefined ? {[chat]: 0} : {})};
+      return {unread: unread(), chat_unread: touched};
     },
-    "inbox-unread": (b) => {
+    "inbox-unread": (b) => {  // App.inbox_unread
       checkIds(b.ids);
       for (const m of db.messages) if (b.ids.includes(m.id)) m.read = false;
       touchInbox();
-      return {unread: unread()};
+      return {unread: unread(), chat_unread: chatUnread(chatsOf(b.ids))};
     },
     "inbox-star": (b) => {
       if (!str(b.id) || typeof b.on !== "boolean") throw new Bad("请求格式不正确。");
       const m = db.messages.find((x) => x.id === b.id);
-      if (!m) throw new Bad("消息不在收件箱里");
+      if (!m) throw new Bad("这条消息不在监控记录里");
       m.starred = b.on;
       touchInbox();
       return {ok: true};
@@ -678,7 +885,7 @@
     "inbox-send": (b) => {  // App.inbox_send：结果记成这条对这个目的地的「手动发送」投递
       if (!str(b.id) || !str(b.dest)) throw new Bad("请求格式不正确。");
       const m = db.messages.find((x) => x.id === b.id);
-      if (!m) throw new Bad("消息不在收件箱里");
+      if (!m) throw new Bad("这条消息不在监控记录里");
       const d = findDest(b.dest);
       needOutbox();
       const r = d.type === "pull" ? {ok: true, detail: "已排进发件流，等对方来取", state: "queued"}
@@ -787,7 +994,9 @@
     // 和真请求一样，等到后面的任务里才回；没回来的时候 pending 不是 0（check.cjs 的 go() 等它连着两帧是 0）
     window.__mock.pending++;
     try {
-      await new Promise((resolve) => setTimeout(resolve, db.delay?.(url) ?? 0));  // db.delay 见变体 slow-older
+      // db.delay 见变体 slow-older：给毫秒数；给一个 Promise 的，等检查自己放行（看到即已读那批「停下之前发出、停下之后才回来」）
+      const wait = db.delay?.(url) ?? 0;
+      await (typeof wait === "number" ? new Promise((resolve) => setTimeout(resolve, wait)) : wait);
       return respond(url, init);
     } finally {
       window.__mock.pending--;

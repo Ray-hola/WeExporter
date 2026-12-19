@@ -2,12 +2,16 @@
 export const byId = (id) => document.getElementById(id);
 let csrf = "";
 
-// 各页面共享的状态：view 是 /api/state 的最新结果，sessions 是会话列表（选会话、查询历史共用）
-export const state = {view: {setup: {}, monitor: {}, destinations: []}, connected: false, sessions: []};
+// 各页面共享的状态：view 是 /api/state 的最新结果，sessions 是会话列表（选会话、会话页共用），
+// me 是本机登录的微信号和昵称（/api/me，跟着会话列表一起读；认不出是两个空串）
+export const state = {view: {setup: {}, monitor: {}, destinations: []}, connected: false, sessions: [], me: {id: "", name: ""}};
 
-// 本地改动的结果（存组、开停、删组、拨提醒、存设置、目的地增删）直接放进 state.view。
+// 是不是自己发的：认不出自己（me.id 是空串）时谁都不算——系统消息、拍一拍的发送人 id 也是空串，空串碰上空串不能算自己
+export const isSelf = (sender) => state.me.id !== "" && sender?.id === state.me.id;
+
+// 本地改动的结果（存组、开停、删组、拨提醒、存设置、目的地增删、监控页标已读未读后的总未读数）直接放进 state.view。
 // 改动之前发出去的那次轮询晚回来，带的是改之前的：这几项先用本地的，下一次轮询再换
-const LOCAL = ["monitor", "settings", "destinations"];
+const LOCAL = ["monitor", "settings", "destinations", "unread"];
 let localEdits = 0;
 export function setLocal(key, value) {
   state.view[key] = value;
@@ -101,9 +105,11 @@ function folderGlyph(size) {
   return svg;
 }
 
-// 微信 4.x 40x40（sm 为 36x36）圆角 6px 头像：文件传输助手/全部用微信绿文件夹图标，监控组（kind "folder"）浅色底 + 文件夹图标，其余按名称稳定着色 + 字首，右上角挂未读红标
+// 微信 4.x 40x40（sm 为 36x36）圆角 6px 头像：文件传输助手/全部用微信绿文件夹图标，监控组（kind "folder"）浅色底 + 文件夹图标，其余按名称稳定着色 + 字首，右上角挂未读红标。
+// opts.id 是微信号：字母方块上面叠一张真头像（/api/avatar），露出来才取；取不到（没有头像 404、数据坏的）就把图拿掉，露出方块，大小不变。
+// 监控组、「全部」「全部会话」、文件传输助手不用真头像
 export function avatarNode(name, kind = "", opts = {}) {
-  const {small = false, unread = 0} = opts;
+  const {small = false, unread = 0, id = ""} = opts;
   const box = el("span", small ? "wx-avatar sm" : "wx-avatar");
   box.setAttribute("aria-hidden", "true");
   const isTransfer = kind === "filehelper" || kind === "all" || name === "文件传输助手" || name === "File Transfer" || name === "全部" || name === "全部会话";
@@ -121,6 +127,15 @@ export function avatarNode(name, kind = "", opts = {}) {
     box.dataset.hue = String(nameHue(name));
     if (kind === "group-icon") box.append(groupGlyph(small ? 18 : 20));
     else box.textContent = monogram(name);
+  }
+  if (id && kind !== "folder" && !isTransfer) {
+    const img = el("img", "wx-avatar-img");
+    img.alt = "";
+    img.loading = "lazy";  // 先于 src：几千行的列表只取露出来的
+    img.decoding = "async";
+    img.addEventListener("error", () => img.remove());
+    img.src = "/api/avatar?u=" + encodeURIComponent(id);
+    box.append(img);
   }
   const n = Number(unread) || 0;
   if (n > 0) {

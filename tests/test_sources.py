@@ -362,6 +362,69 @@ rec = plus.build_record(FakeMessages, (1, 1, when, 0, "你好", 0), {"username":
 check("time 字段是台北时间", rec["time"].endswith("+08:00") and rec["time"] == taipei_iso(rec["timestamp"])
       and rec["time"] == "2026-12-13T00:30:00+08:00", rec["time"])
 
+# ---------- 缩略图宽高、链接缩略图（属性路径是暂定的，见 wechat_cli_plus.DIM_SOURCES） ----------
+IMG_XML = '<msg><img aeskey="k" length="100" hdlength="2000" cdnthumbwidth="300" cdnthumbheight="200"/></msg>'
+VID_XML = '<msg><videomsg playlength="9" length="1000" cdnthumbwidth="720" cdnthumbheight="1280"/></msg>'
+EMO_XML = '<msg><emoji cdnurl="http://vweixinf.tc.qq.com/x" width="240" height="240"/></msg>'
+FIN_XML = ('<msg><appmsg><title>t</title><type>51</type><finderFeed><nickname>n</nickname><mediaList><media>'
+           '<mediaType>4</mediaType><width>1080</width><height>1920</height></media></mediaList></finderFeed></appmsg></msg>')
+check("宽高", [plus.media_dims(b, x) for b, x in ((3, IMG_XML), (43, VID_XML), (47, EMO_XML), (49, FIN_XML))]
+      == [(300, 200), (720, 1280), (240, 240), (1080, 1920)], None)
+BAD = ['<msg><img length="1"/></msg>', '<msg><img cdnthumbwidth="0" cdnthumbheight="200"/></msg>',
+       '<msg><img cdnthumbwidth="abc" cdnthumbheight="200"/></msg>', '<msg><img cdnthumbwidth="20000" cdnthumbheight="200"/></msg>',
+       '<msg><img cdnthumbwidth="300"/></msg>', '<msg><img cdnthumbwidth="300.5" cdnthumbheight="200"/></msg>',
+       '<msg><img cdnthumbwidth="-3" cdnthumbheight="200"/></msg>', '<msg><img cdnthumbwidth="300" cdnthumbheight="10001"/></msg>',
+       '', '你好', '<msg><img cdnthumbwidth="30', '<!DOCTYPE x [<!ENTITY a "b">]>' + IMG_XML]
+check("宽高不合法就不要", all(plus.media_dims(3, x) is None for x in BAD), [plus.media_dims(3, x) for x in BAD])
+check("宽高：边界 1 和 10000 要，别的类型、空值不要不报错",
+      plus.media_dims(3, '<msg><img cdnthumbwidth="10000" cdnthumbheight="1"/></msg>') == (10000, 1)
+      and plus.media_dims(34, IMG_XML) is None and plus.media_dims(49, IMG_XML) is None and plus.media_dims(3, None) is None
+      and plus.media_dims(47, FIN_XML) is None, None)
+MEDIA_CTX = {"username": "wxid_a", "display_name": "张三", "is_group": False}
+rec = plus.build_record(FakeMessages, (2, 3, when, 0, IMG_XML, 0), MEDIA_CTX, {}, {}, None, media={"k": "img", "p": "x"})
+check("记录带宽高", rec["media"]["width"] == 300 and rec["media"]["height"] == 200 and wr.public(rec)["media"]["height"] == 200
+      and wr.public(rec)["media"]["width"] == 300 and "_ref" not in wr.public(rec)["media"], rec["media"])
+rec = plus.build_record(FakeMessages, (3, 3, when, 0, '<msg><img length="1"/></msg>', 0), MEDIA_CTX, {}, {}, None, media={"k": "img", "p": "x"})
+check("读不到宽高就没有这两个字段", "width" not in rec["media"] and "height" not in rec["media"], rec["media"])
+rec = plus.build_record(FakeMessages, (4, 3, when, 0, IMG_XML, 0), MEDIA_CTX, {}, {}, None)
+check("没有媒体的记录不凭空多出 media", "media" not in rec, rec.get("media"))
+rec = plus.build_record(FakeMessages, (5, 49, when, 0, FIN_XML, 0), MEDIA_CTX, {}, {}, None, media={"k": "finder", "p": "x"})
+check("视频号封面也带宽高", rec["media"]["kind"] == "cover" and (rec["media"]["width"], rec["media"]["height"]) == (1080, 1920), rec["media"])
+
+ART_XML = ('<msg><appmsg><title>标题</title><des>摘要</des><type>%d</type><url>http://mp.weixin.qq.com/s?x=1</url>'
+           '<thumburl>%s</thumburl></appmsg></msg>')
+THUMB = "https://mmbiz.qpic.cn/mmbiz_jpg/abc/0"
+check("链接缩略图", plus.structure(49, 5, ART_XML % (5, THUMB))[1]["thumb_url"] == THUMB, plus.structure(49, 5, ART_XML % (5, THUMB)))
+check("缩略图：链接、音乐、认不出的卡片都带，两头的空白去掉",
+      all(plus.structure(49, k, ART_XML % (k, "\n  " + THUMB + " \n"))[1].get("thumb_url") == THUMB for k in (3, 4, 5, 9999)), None)
+check("缩略图：不安全的地址不要", all("thumb_url" not in plus.structure(49, 5, ART_XML % (5, u))[1]
+      for u in ("javascript:alert(1)", "https://evil.example/a.jpg", "data:image/png;base64,AA", "http://127.0.0.1:8765/api/state",
+                "https://qpic.cn.evil.example/a.jpg", "")), None)
+check("缩略图：没有 thumburl 就没有这个字段，小程序、文件不带",
+      "thumb_url" not in plus.structure(49, 5, ART_XML.replace("<thumburl>%s</thumburl>", "") % 5)[1]
+      and all("thumb_url" not in plus.structure(49, k, ART_XML % (k, THUMB))[1] for k in (33, 6, 24)), None)
+
+# 没有 thumburl（或不合规）时取 appmsg 下任何层级的 coverpicimageurl（真库里链接卡片多半只有它，见 spec 4.4）；两个都要过 sticker_allowed
+COVER = "https://mmbiz.qpic.cn/mmbiz_jpg/cover/0"
+ART_HEAD = '<msg><appmsg><title>标题</title><des>摘要</des><type>%d</type><url>http://mp.weixin.qq.com/s?x=1</url>'
+def art(extra, kind=5):
+    return plus.structure(49, kind, (ART_HEAD % kind) + extra + "</appmsg></msg>")[1]
+cover_direct = "<coverpicimageurl>%s</coverpicimageurl>" % COVER
+cover_nested = "<mmreader><category><item><coverpicimageurl><![CDATA[%s]]></coverpicimageurl></item></category></mmreader>" % COVER
+check("缩略图：没有 thumburl、有 coverpicimageurl（appmsg 的直接子元素）→ 取它", art(cover_direct).get("thumb_url") == COVER, art(cover_direct))
+check("缩略图：coverpicimageurl 在 appmsg 更深的层级里也取得到（CDATA 也行）", art(cover_nested).get("thumb_url") == COVER, art(cover_nested))
+check("缩略图：coverpicimageurl 两头的空白去掉；链接、音乐、认不出的卡片都取",
+      all(art("<coverpicimageurl>\n  %s \n</coverpicimageurl>" % COVER, k).get("thumb_url") == COVER for k in (3, 4, 5, 9999)), None)
+check("缩略图：coverpicimageurl 是别的域名（或不安全的地址）→ 没有 thumb_url，不发网络请求的前提",
+      all("thumb_url" not in art("<coverpicimageurl>%s</coverpicimageurl>" % u)
+          for u in ("https://evil.example/a.jpg", "javascript:alert(1)", "data:image/png;base64,AA", "http://127.0.0.1:8765/api/state",
+                    "https://qpic.cn.evil.example/a.jpg", "https://mmbiz.qpic.cn:8443/a.jpg", "")), None)
+check("缩略图：thumburl 和 coverpicimageurl 都有 → 用 thumburl", art("<thumburl>%s</thumburl>%s" % (THUMB, cover_direct)).get("thumb_url") == THUMB, art("<thumburl>%s</thumburl>%s" % (THUMB, cover_direct)))
+check("缩略图：thumburl 不合规（别的域、空）、coverpicimageurl 合规 → 退到 coverpicimageurl",
+      all(art("<thumburl>%s</thumburl>%s" % (u, cover_direct)).get("thumb_url") == COVER for u in ("https://evil.example/a.jpg", "")), None)
+check("缩略图：两个都不合规 → 没有 thumb_url", "thumb_url" not in art("<thumburl>https://evil.example/a.jpg</thumburl><coverpicimageurl>https://evil.example/b.jpg</coverpicimageurl>"), None)
+check("缩略图：小程序、文件、笔记带 coverpicimageurl 也不写 thumb_url", all("thumb_url" not in art(cover_direct, k) for k in (33, 6, 24)), None)
+
 root = tmpdir() / "情报"
 record = {"schema": wr.SCHEMA, "id": "wxid_a:1", "chat": {"id": "wxid_a", "name": "张三", "kind": "private"},
           "sender": {"id": "", "name": "张三"}, "time": taipei_iso(when), "timestamp": when, "type": "text", "text": "你好", "links": []}

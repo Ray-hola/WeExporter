@@ -708,7 +708,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             if status.updateState == "ready" {
                 let a = NSAlert()
                 a.messageText = "重启并更新到 \(status.latest)？"
-                a.informativeText = "新版本已下载并校验就绪。替换并重启后你的密钥、收件箱和监控组都会保留；重启后若提示需要磁盘权限，在向导第 1 步重新勾选一次即可。"
+                a.informativeText = "新版本已下载并校验就绪。替换并重启后你的密钥、监控记录和监控组都会保留；重启后若提示需要磁盘权限，在向导第 1 步重新勾选一次即可。"
                 a.addButton(withTitle: "立即重启并更新")
                 a.addButton(withTitle: "查看更新设置")
                 a.addButton(withTitle: "取消")

@@ -24,7 +24,7 @@ mkdir -p "$B/web/js"
 # 只收这些（白名单），其余一律不进包
 for f in README.md LICENSE NOTICE .gitignore install.sh init.sh start.sh we-exporter \
          weexporter_cli.py wechat_cli_plus.py wechat_fastdb.py wechat_media.py weexporter_web.py wechat_pipeline.py wechat_destinations.py wechat_monitor.py \
-         wechat_settings.py wechat_inbox.py wechat_records.py wechat_links.py wechat_yuanbao.py \
+         wechat_settings.py wechat_inbox.py wechat_records.py wechat_links.py wechat_yuanbao.py wechat_contacts.py \
          wechat_sources.py wechat_outbox.py wechat_sender.py wechat_feed.py wechat_backfill.py \
          wechat_diagnose.py wechat_wxapp.py wechat_privileged.py wechat_keys.py wechat_setup.py wechat_updater.py VERSION; do
   cp "$SRC/$f" "$B/"

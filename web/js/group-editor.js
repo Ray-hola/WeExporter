@@ -1,25 +1,34 @@
-// 组设置：监控组的编辑页（地址 #monitor/<组id>；新建是 #monitor/new），在监控页（#monitor-view）的右栏。
-// 显示、隐藏由 monitor.js 的路由调 openEditor / closeEditor；离开前问不问：页面里换地址的地方先调 leaveOk，返回、前进键由 app.js 的路由调
-import {byId, el, svgEl, toast, api, changed, painted, state, groups, pill, recentError, POLL_CHOICES, fmtPoll, render, setLocal} from "./core.js";
-import {chatName, openChatPicker, onSessionsLoaded} from "./sessions.js";
+// 组设置：监控组的编辑页（地址 #monitor/<组id>/settings，消息流顶栏的齿轮进来；新建是 #monitor/new），在监控页（#monitor-view）的右栏。
+// 显示、隐藏由 monitor.js 的路由调 openEditor / closeEditor；离开前问不问：页面里换地址的地方先调 leaveOk，返回、前进键由 app.js 的路由调。
+// 顶栏左边「‹ 消息」回这个组的消息（新建没有）；窄窗口里换成「返回」，回上一层（消息；新建回列表）
+import {byId, el, svgEl, toast, api, changed, painted, state, groups, pill, recentError, POLL_CHOICES, fmtPoll, render, setLocal, avatarNode} from "./core.js";
+import {chatName, sessionInfo, openChatPicker, onSessionsLoaded} from "./sessions.js";
 import {destKind, queueOf} from "./destinations.js";
 import {openBackfill} from "./backfill.js";
+import {contactName} from "./contacts.js";
 
 let selected = null;  // 正在编辑的组 id；"new" 是还没保存的新组；null = 没在编辑
 let draft = null;     // 编辑中的组：会话、目的地在这里改，其余字段在表单里
 let dirty = false;
 let missing = 0;      // 连续几次轮询没看到这个组（被删了）；连着两次才算，免得被保存前发出的那次轮询骗了
 let focusOnFill = false;  // 读到这个组、显示出来以后把焦点放进设置（窄窗口是「返回」，宽窗口是标题）
+// 「加到监控组…」来的（地址里的 ?add=<会话>）：pendingAdd 是表单填好后要加进会话列表的那个（加一次就清掉，保存后重填不再加）；
+// adding 记着这次是带着它来的：组不在了要说一声
+let pendingAdd = "";
+let adding = false;
 const form = byId("group-form");
 const blankGroup = () => ({id: "", name: "", chats: [], destinations: [], types: [], include: [], exclude: [], senders: [],
   archive: true, channels: true, poll_sec: null, notify: false});
 
-// moveFocus：从别处点进来的（不是刚打开页面），焦点跟过来；只在设置原来没开着时才挪（别的页、窄窗口的列表进来），宽窗口里换组焦点留在列表上
-export function openEditor(id, moveFocus = false) {
+// moveFocus：从别处点进来的（不是刚打开页面），焦点跟过来；只在设置原来没开着时才挪（别的页、窄窗口的列表进来），宽窗口里换组焦点留在列表上。
+// add：「加到监控组…」带来的会话（微信号），填好表单后加进会话列表（见 fill）
+export function openEditor(id, moveFocus = false, add = "") {
   focusOnFill = moveFocus && selected === null;
   selected = id;
   draft = null;
   missing = 0;
+  pendingAdd = add;
+  adding = Boolean(add);
   byId("group-editor").hidden = true;  // 读到这个组才显示；地址里的组不在就一直不显示，等 renderEditor 回监控页
   fill();
 }
@@ -27,6 +36,8 @@ export function openEditor(id, moveFocus = false) {
 export function closeEditor() {
   selected = draft = null;
   dirty = false;
+  pendingAdd = "";
+  adding = false;
   byId("group-editor").hidden = true;
 }
 
@@ -48,6 +59,13 @@ function fill() {
   painted.activity = painted["g-alert"] = "";
   byId("group-editor").hidden = false;
   fillForm();
+  // 「加到监控组…」：这个会话还不在组里就加上，处于有改动没保存的状态（组名旁「未保存」），点「保存」才生效；已经在的不重复加
+  if (pendingAdd && !draft.chats.includes(pendingAdd)) {
+    draft.chats = [...draft.chats, pendingAdd];
+    renderChips();
+    setDirty(true);
+  }
+  pendingAdd = "";
   // 窄窗口有「返回」就放那里；宽窗口里「返回」不显示，放标题上（tabindex=-1）
   if (focusOnFill) (byId("g-back").getClientRects().length ? byId("g-back") : byId("g-title")).focus();
   focusOnFill = false;
@@ -69,6 +87,8 @@ function fillForm() {
   byId("g-archive-note").hidden = isNew;
   byId("g-delete").textContent = isNew ? "放弃新建" : "删除这个组";
   byId("g-save").textContent = isNew ? "保存并开始" : "保存";
+  byId("g-to-stream").hidden = isNew;
+  byId("g-to-stream").setAttribute("href", isNew ? "#monitor" : "#monitor/" + encodeURIComponent(draft.id));
   renderChips();
   renderDestChecks();
   syncArchivePath();
@@ -97,6 +117,16 @@ function setDirty(on) {
   dirty = on;
   byId("g-save-state").textContent = on ? "有改动未保存" : "";
   byId("g-save").disabled = !on && Boolean(draft?.id);
+  if (draft) syncStatus();
+}
+
+// 组名旁的状态：新建的、有改动没保存的写「未保存」，别的写监控中（每多久查一次）或已暂停
+function syncStatus() {
+  const live = groups().find((g) => g.id === selected);
+  const unsaved = !draft.id || dirty;
+  byId("g-status").dataset.unsaved = String(unsaved);  // 窄窗口里平时藏着，「未保存」照样露出来（style.css）
+  pill(byId("g-status"), !unsaved && live?.running ? "running" : "idle",
+    unsaved ? "未保存" : live?.running ? `监控中 · 每 ${fmtPoll(live.poll_sec_effective ?? live.poll_sec ?? 30)}` : "已暂停");
 }
 
 // 状态、活动、全局间隔跟着轮询变；表单里正在填的不动
@@ -108,6 +138,7 @@ export function renderEditor() {
   if (selected !== "new" && state.connected && !live) {
     if (++missing >= 2) {
       dirty = false;
+      if (adding) toast("这个监控组已经不在了", "error");  // 「加到监控组…」选的组刚在别处删了
       location.replace("#monitor");
     }
     return;
@@ -116,8 +147,7 @@ export function renderEditor() {
   if (!draft) return;
   fillPoll();
   syncQueues();
-  pill(byId("g-status"), live?.running ? "running" : "idle",
-    !draft.id ? "未保存" : live?.running ? `监控中 · 每 ${fmtPoll(live.poll_sec_effective ?? live.poll_sec ?? 30)}` : "已暂停");
+  syncStatus();
   renderAlert();
   const items = (state.view.monitor?.activity ?? []).filter((a) => a.group === draft.id || !a.group);
   byId("activity-empty").hidden = items.length > 0;
@@ -133,7 +163,7 @@ export function renderEditor() {
   }));
 }
 
-// 窄栏状态变红的那个错误是这个组的：顶栏下面写明原因（同原来记录页顶栏的那句），并展开「最近活动」让出错那行看得见。
+// 窄栏状态变红的那个错误是这个组的：顶栏下面写明原因（同第一阶段记录页顶栏的那句），并展开「最近活动」让出错那行看得见。
 // 进组时、或出了新错误时展开一次：用户收起来后，下一次轮询不再替他展开（fill 里把 painted["g-alert"] 清掉）
 function renderAlert() {
   const err = recentError();
@@ -145,9 +175,11 @@ function renderAlert() {
   if (changed("g-alert", mine ? [err.time, err.detail] : null) && mine) byId("g-activity-box").open = true;
 }
 
+// 会话标签：小头像（真头像，标签存的就是会话的微信号）、名字、×。不在会话列表里的（从联系人页加的、很久没聊过的）名字用联系人目录里的（读过才有）
 function renderChips() {
   byId("g-chats").replaceChildren(...draft.chats.map((user) => {
-    const name = chatName(user);
+    const name = chatName(user) !== user ? chatName(user) : contactName(user) || user;
+    const kind = user === "filehelper" ? "filehelper" : sessionInfo(user)?.is_group ? "group" : "";
     const li = el("li", "chip");
     const remove = el("button", "chip-x", "×");
     remove.type = "button";
@@ -157,7 +189,7 @@ function renderChips() {
       renderChips();
       setDirty(true);
     });
-    li.append(el("span", "", name), remove);
+    li.append(avatarNode(name, kind, {small: true, id: user}), el("span", "", name), remove);
     return li;
   }));
   byId("g-chats").hidden = !draft.chats.length;
@@ -272,9 +304,9 @@ async function saveGroup(backfill = false) {
     if (isNew && backfill) {
       dirty = false;
       const gid = r.group.id;
-      // 路由换页时会关掉开着的对话框：等它换完再打开（hashchange 按登记顺序，路由在前）
+      // 路由换页时会关掉开着的对话框：等它换完再打开（hashchange 按登记顺序，路由在前）。留在这个组的设置里：进度行在这里
       window.addEventListener("hashchange", () => openBackfill(gid, true), {once: true});
-      location.hash = "#monitor/" + gid;
+      location.hash = `#monitor/${encodeURIComponent(gid)}/settings`;
       render();
       return;
     }
@@ -283,11 +315,11 @@ async function saveGroup(backfill = false) {
       dirty = false;
       try {
         setLocal("monitor", await api("group-run", {id: r.group.id, running: true}));
-        toast(destinations.length ? "已保存，开始监控了。" : "已保存，开始监控了。没选目的地，新消息只收进记录。");
+        toast(destinations.length ? "已保存，开始监控了。" : "已保存，开始监控了。没选目的地，新消息只收进监控记录。");
       } catch (error) {
         toast(error.message, "error");
       }
-      location.hash = "#monitor/" + r.group.id;
+      location.hash = `#monitor/${encodeURIComponent(r.group.id)}/settings`;
       render();
       return;
     }
@@ -311,7 +343,7 @@ async function deleteGroup() {
     location.hash = "#monitor";
     return;
   }
-  if (!window.confirm(`删除监控组「${draft.name}」？只在这个组里、没收藏的消息从记录里拿掉；已经存下的 JSON 不会删。`)) return;
+  if (!window.confirm(`删除监控组「${draft.name}」？只在这个组里、没收藏的消息从监控记录里拿掉；已经存下的 JSON 不会删。`)) return;
   try {
     setLocal("monitor", await api("group-delete", {id: draft.id}));
     dirty = false;
@@ -334,9 +366,9 @@ export function init() {
   });
   byId("g-delete").addEventListener("click", deleteGroup);
   byId("g-save-backfill").addEventListener("click", () => saveGroup(true));
-  // 窄窗口顶栏左边的「返回」：回监控组列表；改了没保存先问
+  // 窄窗口顶栏左边的「返回」：回上一层——这个组的消息，新建的回列表；改了没保存先问
   byId("g-back").addEventListener("click", () => {
-    if (leaveOk()) location.hash = "#monitor";
+    if (leaveOk()) location.hash = selected && selected !== "new" ? "#monitor/" + encodeURIComponent(selected) : "#monitor";
   });
   // 选会话（对话框在 sessions.js）：点「完成」时合并进 draft（这时组可能已经在别处删了）
   byId("g-chats-add").addEventListener("click", () => draft && openChatPicker(draft.chats, (picked) => {

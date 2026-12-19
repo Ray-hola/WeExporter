@@ -639,7 +639,7 @@ class Monitor:
         try:
             return fn(*args)
         except (sqlite3.Error, OSError) as e:
-            self._log(group, session, "error", "收件箱%s失败：%s" % (what, getattr(e, "strerror", None) or str(e) or type(e).__name__))
+            self._log(group, session, "error", "监控记录%s失败：%s" % (what, getattr(e, "strerror", None) or str(e) or type(e).__name__))
 
     def _quiet(self, now: float) -> bool:
         return bool(self.settings and self.settings.in_quiet(datetime.fromtimestamp(now)))

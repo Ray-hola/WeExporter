@@ -74,9 +74,9 @@ function paint() {
 /* ---------- 组页上的一行进度 ---------- */
 const chatErrors = (job) => (job.chats ?? []).filter((c) => c.error);
 const scanned = (job) => (job.chats ?? []).filter((c) => c.count !== null && c.count !== undefined).length;
-// 条数（total、每个会话的 count、queued）只算还没放进过这个组的目的地发件流的；组没有目的地时一直是 0：只进记录（和存档），不推
+// 条数（total、每个会话的 count、queued）只算还没放进过这个组的目的地发件流的；组没有目的地时一直是 0：只进监控记录（和存档），不推
 const noDests = (job) => !(groups().find((g) => g.id === job.group_id)?.destinations?.length);
-const inboxOnly = (job) => `这个组没有目的地，只进记录${groups().find((g) => g.id === job.group_id)?.archive ? "和存档" : ""}，不推`;
+const inboxOnly = (job) => `这个组没有目的地，只进监控记录${groups().find((g) => g.id === job.group_id)?.archive ? "和存档" : ""}，不推`;
 const retention = () => state.view.settings?.retention_days ?? 0;
 // 起点早于保留期被夹到保留期里（clamped_from 是原来要的：台北日子或 "all"）：更早的写进去也会被清理掉
 function clampNote(job) {
@@ -98,13 +98,13 @@ function rowParts(job) {
     case "running": {
       // 推的时候这个组暂停监控（发件流先收到历史、再收到新消息），做完照原来的样子开回来；从新建来的（then_run）做完开始监控
       const pause = `（期间暂停监控，${job.then_run ? "做完开始监控" : "做完自动恢复"}）`;
-      return {mode: "", text: [(bare ? "提取历史：正在收进记录" : `提取历史：放进发件流 ${fmtNum(job.queued)} / ${fmtNum(job.total)} 条`) + pause + clamp],
+      return {mode: "", text: [(bare ? "提取历史：正在收进监控记录" : `提取历史：放进发件流 ${fmtNum(job.queued)} / ${fmtNum(job.total)} 条`) + pause + clamp],
         cancel: true, progress: !bare};
     }
     case "cancelled": return {mode: "", text: [bare ? "提取历史已取消。" : `提取历史已取消：已经放进发件流的 ${fmtNum(job.queued)} 条照发。`], done: true};
     default: {  // done
       // 完成了就是完成了：只把没打成的 zip、没读到的会话标红。条数是实际新放进发件流的（重跑重叠的区间可能是 0）
-      const what = bare ? `已收进记录（${inboxOnly(job)}）` : job.queued ? `${fmtNum(job.queued)} 条新放进了发件流` : "没有要新推送的（都已经放进过发件流）";
+      const what = bare ? `已收进监控记录（${inboxOnly(job)}）` : job.queued ? `${fmtNum(job.queued)} 条新放进了发件流` : "没有要新推送的（都已经放进过发件流）";
       const text = [`提取历史完成：${what}。${clamp}`];
       if (job.zip) text.push("zip 存到 ", el("code", "", job.zip), "。");
       else if (job.zip_error) text.push(el("span", "warn", `zip 没打成：${job.zip_error}。`));
@@ -197,7 +197,7 @@ function paintPreview(job, g) {
   const bare = noDests(job);
   // 条数是「要新推送的」：还没放进过这个组的目的地发件流的（重跑重叠的区间可能是 0）；没有目的地的组不推，不报条数
   byId("bf-summary").textContent = job.state === "scanning" ? `正在扫描：${scanned(job)} / ${n} 个会话`
-    : job.state === "running" ? (bare ? "正在收进记录…" : `正在放进发件流：${fmtNum(job.queued)} / ${fmtNum(job.total)} 条`)
+    : job.state === "running" ? (bare ? "正在收进监控记录…" : `正在放进发件流：${fmtNum(job.queued)} / ${fmtNum(job.total)} 条`)
     : bare ? `${n} 个会话 · ${inboxOnly(job)}` : job.total ? `${n} 个会话，共 ${fmtNum(job.total)} 条要新推送` : `${n} 个会话，没有要新推送的（都已经放进过发件流）`;
   const days = retention();
   const asked = job.clamped_from === "all" ? "「全部」" : job.clamped_from;
@@ -216,8 +216,8 @@ function paintPreview(job, g) {
   eta.hidden = !(job.eta_min > 0) || job.state === "scanning";
   eta.textContent = `前哨链接网关每分钟最多收 20 批，推完大约要 ${job.eta_min} 分钟。`;
   const names = (g?.destinations ?? []).map((id) => (state.view.destinations ?? []).find((d) => d.id === id)?.name).filter(Boolean);
-  byId("bf-dests").textContent = names.length ? `会推到：${names.join("、")}。每条也进记录（直接算已读、不弹通知）。`
-    : "这个组没选目的地：只收进记录（直接算已读、不弹通知），不推。";
+  byId("bf-dests").textContent = names.length ? `会推到：${names.join("、")}。每条也进监控记录（直接算已读、不弹通知）。`
+    : "这个组没选目的地：只收进监控记录（直接算已读、不弹通知），不推。";
 }
 
 function showError(message) {

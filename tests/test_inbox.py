@@ -43,7 +43,7 @@ check("没有目录会建，重新打开同一个文件数据还在", Inbox(box.
 check("list 每项 = 记录 + read、starred、groups、deliveries",
       box.list(None, "all", None, 50)["items"] == [{**rec, "read": False, "starred": False, "groups": ["g1"], "deliveries": []}],
       box.list(None, "all", None, 50)["items"])
-check("star 不存在的消息报错", raises(lambda: box.star("没有这条", True), ValueError, "消息不在收件箱里"))
+check("star 不存在的消息报错", raises(lambda: box.star("没有这条", True), ValueError, "这条消息不在监控记录里"))
 check("视图写错报错", raises(lambda: box.list(None, "bogus", None, 50), ValueError, "视图"))
 
 # 已读：按组只标这个组的，按 id、全部
@@ -406,5 +406,79 @@ check("会话汇总：记录里没有 chat、timestamp 也照常（名字用会�
       [(c["id"], c["name"], c["kind"], c["timestamp"], c["groups"]) for c in bare.chats()] == [("z@chatroom", "z@chatroom", "", 0, ["g"])], bare.chats())
 box_path = box.path
 check("会话索引在", "messages_chat_ts" in {r[0] for r in sqlite3.connect(box_path).execute("SELECT name FROM sqlite_master WHERE type='index'")})
+
+# 新消息计数 rev（给页面判断要不要重读组摘要）：收进新消息、已有的消息第一次进某个组才加；标已读、标未读、收藏不变
+box = Inbox(tmpdir() / "inbox.db")
+check("rev 从 0 起", box.rev == 0, box.rev)
+seen = []
+box.add("g1", [R(1, 100)]); seen.append(box.rev)
+box.add("g1", [R(1, 100)]); seen.append(box.rev)
+box.add("g2", [R(1, 100)]); seen.append(box.rev)
+box.mark_read(ids=["g@chatroom:1"]); seen.append(box.rev)
+box.mark_unread(["g@chatroom:1"]); seen.append(box.rev)
+box.star("g@chatroom:1", True); seen.append(box.rev)
+check("rev：新消息、已有消息进新组才加", seen == [1, 1, 2, 2, 2, 2], seen)
+before = box.rev
+box.add("g1", [R(2, 200), R(3, 300), R(4, 400)])
+check("rev：一次 add 最多加 1，不管收进几条", box.rev == before + 1, box.rev)
+before = box.rev
+box.add("g1", [R(2, 200), R(3, 300)]); box.add("g1", []); box.add("g1", [{"没有": "id"}, "不是记录"])
+check("rev：全是已有的、空的、不是记录的，不加", box.rev == before, box.rev)
+before = box.rev
+box.mark_read(group_id="g1"); box.mark_read(chat_id="g@chatroom"); box.mark_read(everything=True); box.forget_group("g2"); box.purge(0, 10**10)
+check("rev：标已读（按组、按会话、全部）、删组、清理都不动它", box.rev == before, box.rev)
+before = box.rev
+check("rev：写失败回滚了就不加（同一事务里前面插进去的也一起回滚）",
+      raises(lambda: box.add("g3", [R(7, 700), {"id": "x@chatroom:1", "bad": object()}]), TypeError) and box.rev == before and box.get("g@chatroom:7") is None,
+      (box.rev, before))
+
+# 组摘要：「全部」和每个组的最新一条、未读数，按传入顺序；没收过消息的组也在
+box = Inbox(tmpdir() / "inbox.db")
+box.add("g1", [{"id": "a@chatroom:1", "timestamp": 100, "type": "text", "text": "甲"}])
+box.add("g2", [{"id": "b@chatroom:2", "timestamp": 200, "type": "text", "text": "乙"}])
+s = box.groups_summary(["g1", "g2", "g3"])
+check("组摘要", (s["all"]["last"]["id"], s["all"]["unread"], [(g["id"], g["last"] and g["last"]["id"], g["unread"]) for g in s["groups"]])
+      == ("b@chatroom:2", 2, [("g1", "a@chatroom:1", 1), ("g2", "b@chatroom:2", 1), ("g3", None, 0)]), s)
+check("组摘要：last 和 chats() 的 last 同形（「全部」的同没按组筛的，各组的同按这个组筛的）",
+      s["all"]["last"] == box.chats()[0]["last"] and s["groups"][0]["last"] == box.chats("g1")[0]["last"]
+      and s["groups"][1]["last"] == box.chats("g2")[0]["last"], s)
+check("组摘要：传入的顺序就是给出的顺序，重复传也各给一份", [g["id"] for g in box.groups_summary(["g3", "g2", "g1", "g2"])["groups"]] == ["g3", "g2", "g1", "g2"])
+check("组摘要：空库、不传组", Inbox(tmpdir() / "inbox.db").groups_summary([]) == {"all": {"last": None, "unread": 0}, "groups": []})
+box.add("g2", [{"id": "a@chatroom:1", "timestamp": 100, "type": "text", "text": "甲"}, {"id": "a@chatroom:5", "timestamp": 150, "type": "text", "text": "戊"}])
+box.add("g1", [{"id": "c@chatroom:9", "timestamp": 200, "type": "text", "text": "己"}])  # 同一秒：按 id 大的为新
+box.mark_read(ids=["b@chatroom:2"])
+s = box.groups_summary(["g1", "g2"])
+check("组摘要：按组取最新一条（同一秒按 id 倒序，和 list 一致）；已读的也算最新；未读数跟着消息的已读走（共有的在两个组里都算）",
+      (s["all"]["last"]["id"], s["all"]["unread"], [(g["id"], g["last"]["id"], g["unread"]) for g in s["groups"]])
+      == ("c@chatroom:9", 3, [("g1", "c@chatroom:9", 2), ("g2", "b@chatroom:2", 2)]), s)
+check("组摘要：未读数就是 unread_counts 里的", (s["all"]["unread"], s["groups"][0]["unread"], s["groups"][1]["unread"]) == (
+      box.unread_counts()["all"], box.unread_counts()["g1"], box.unread_counts()["g2"]), box.unread_counts())
+# 每个组取最新一条的查询：用 IN (SELECT …) 会把整个组的 id 重建一遍，大库里慢到秒级；要走 EXISTS，按 (ts, id) 索引倒着找
+conn, ran = box._get_conn(), []
+conn.set_trace_callback(ran.append)
+try:
+    box.groups_summary(["g1", "g2", "g3"])
+finally:
+    conn.set_trace_callback(None)
+latest_sql = [q for q in ran if q.startswith("SELECT * FROM messages")]  # 「全部」一条、每个有消息的组一条，带上了实际的组
+plans = [" ".join(str(r[-1]) for r in conn.execute("EXPLAIN QUERY PLAN " + q)) for q in latest_sql]
+check("组摘要：每个组取最新一条的查询不重建组的 id 列表（不是 LIST SUBQUERY）", len(latest_sql) >= 3 and all("LIST SUBQUERY" not in p for p in plans), plans)
+
+# 这些消息所在的会话、各会话的未读数（标已读、标未读回复里带，页面就地改数）
+box = Inbox(tmpdir() / "inbox.db")
+box.add("g1", [{"id": "a@chatroom:1", "timestamp": 100, "type": "text", "text": "甲"}, {"id": "a@chatroom:3", "timestamp": 300, "type": "text", "text": "丙"}])
+box.add("g2", [{"id": "b@chatroom:2", "timestamp": 200, "type": "text", "text": "乙"}])
+box.mark_read(ids=["a@chatroom:3"])
+check("chats_of 去重、按第一次出现排", box.chats_of(["a@chatroom:1", "b@chatroom:2", "a@chatroom:1"]) == ["a@chatroom", "b@chatroom"], box.chats_of(["a@chatroom:1", "b@chatroom:2", "a@chatroom:1"]))
+check("chats_of：不在收件箱里的 id 跳过；空的是空的；同一会话的几条只出一次",
+      box.chats_of(["没有这条", "b@chatroom:2", "a@chatroom:3", "a@chatroom:1"]) == ["b@chatroom", "a@chatroom"] and box.chats_of([]) == [])
+check("chats_of：一次超过 500 个也行", box.chats_of(["a@chatroom:%d" % i for i in range(1200)] + ["b@chatroom:2"]) == ["a@chatroom", "b@chatroom"])
+check("chat_unread 每个都给，没有的是 0", box.chat_unread(["a@chatroom", "zzz"]) == {"a@chatroom": 1, "zzz": 0}, box.chat_unread(["a@chatroom", "zzz"]))
+check("chat_unread：已读光的是 0，重复的 id 只给一份，空的是空的；不分组（所有组里的都算）",
+      box.chat_unread(["b@chatroom", "a@chatroom", "a@chatroom"]) == {"b@chatroom": 1, "a@chatroom": 1} and box.chat_unread([]) == {}
+      and (box.mark_read(chat_id="b@chatroom"), box.chat_unread(["b@chatroom"]))[1] == {"b@chatroom": 0})
+box.add("g1", [{"id": "n@chatroom:%d" % i, "timestamp": i, "type": "text", "text": "x"} for i in range(1200)])
+many_chats = ["n@chatroom"] + ["no%d@chatroom" % i for i in range(1200)]
+check("chat_unread：一次超过 500 个也行", box.chat_unread(many_chats) == {**{c: 0 for c in many_chats}, "n@chatroom": 1200} and len(box.chat_unread(many_chats)) == 1201)
 
 summary()

@@ -181,7 +181,7 @@ function parkedList(d, parked, days) {
 }
 
 // 丢弃 = 这些消息不会再发到这个目的地（入过队的登记留着，「发到…」也不会再发；Ruling 11）
-const discardNote = (d) => `这些消息不会再发到「${d.name}」（「发到…」也不会再发）；记录里的消息还在。`;
+const discardNote = (d) => `这些消息不会再发到「${d.name}」（「发到…」也不会再发）；监控记录里的消息还在。`;
 
 async function parkedAction(action, d, b, button) {
   const discard = action === "outbox-discard";

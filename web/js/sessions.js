@@ -1,4 +1,4 @@
-// 会话列表（选会话、查询历史共用）和「选会话」对话框：O(1) Map 索引 + 200 行分块渐进渲染 + rAF 搜索合并
+// 会话列表（选会话、会话页共用）和「选会话」对话框：O(1) Map 索引 + 200 行分块渐进渲染 + rAF 搜索合并
 import {byId, el, toast, api, state, avatarNode} from "./core.js";
 
 const CHUNK = 200;
@@ -18,7 +18,7 @@ function indexSessions(list) {
   }
 }
 
-// 会话列表（重新）读完后要重绘的地方：查询历史的选择列、监控组里的会话标签，由用到的模块登记
+// 会话列表（重新）读完后要重绘的地方：会话页的选择列、监控组里的会话标签、监控的消息流（自己是谁跟着读到了），由用到的模块登记
 export const onSessionsLoaded = (fn) => loadedHooks.push(fn);
 
 // 就绪后第一次进来读一遍；已经读过（或正在读）就不动
@@ -26,16 +26,24 @@ export function ensureSessions() {
   if (!sessionsLoaded && !loadingSessions) loadSessions();
 }
 
-// 重新提取密钥后，下一次 ensureSessions 会再读
+// 重新提取密钥后，下一次 ensureSessions 会再读（自己是谁也跟着重新认）
 export function forgetSessions() {
   sessionsLoaded = false;
+  state.me = {id: "", name: ""};
 }
 
+const text = (v) => (typeof v === "string" ? v : "");
+
+// 会话列表和自己是谁（/api/me）一起读：认自己要拿读微信库的锁，不放进 2 秒一次的 /api/state。
+// 认不出（读失败）就让 me 保持原样（一开始、重新提取密钥后都是空串：谁都不算自己发的）
 async function loadSessions() {
   loadingSessions = true;
   byId("chat-refresh").disabled = true;
   try {
-    state.sessions = (await api("sessions")).sessions;
+    const [list, me] = await Promise.allSettled([api("sessions"), api("me")]);
+    if (me.status === "fulfilled") state.me = {id: text(me.value?.id), name: text(me.value?.name)};
+    if (list.status === "rejected") throw list.reason;
+    state.sessions = list.value.sessions;
   } catch (error) {
     // 读失败也算加载过，不自动重试刷屏；点「刷新列表」再来
     state.sessions = [];
@@ -149,7 +157,7 @@ function chatRow(s, i) {
     byId("chat-picked").textContent = `已选 ${picked.size}`;
   });
   const kind = s.username === "filehelper" ? "filehelper" : s.is_group ? "group" : "";
-  const avatar = avatarNode(name, kind, {small: true});
+  const avatar = avatarNode(name, kind, {small: true, id: s.username});
   const main = el("label", "session-main");
   main.htmlFor = id;
   const top = el("span", "session-top");

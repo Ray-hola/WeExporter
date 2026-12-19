@@ -20,16 +20,17 @@
         <h1 class="sr-only">微信监控转发</h1>
       </div>
 
-      <!-- 六个图标位：上面「看」（记录、联系人）和「配」（监控、视频号），下面设好就不常动的（目的地、设置）。只放图标，名字在 title / aria-label。
-           每个图标一对 wx-svg-outline（空心）/ wx-svg-solid（实心），选中显示实心；颜色都来自 currentColor -->
+      <!-- 六个图标位：上面会话、联系人、监控、视频号，下面设好就不常动的（目的地、设置）。只放图标，名字在 title / aria-label。
+           每个图标一对 wx-svg-outline（空心）/ wx-svg-solid（实心），选中显示实心；颜色都来自 currentColor。
+           「会话」用第一阶段「记录」的气泡，「联系人」用第一阶段「联系人」的人像。
+           监控收进来的消息的未读数挂在「监控」上（第一阶段挂在「记录」上，记录并进了监控） -->
       <nav class="views wx-nav" id="views" aria-label="功能" hidden>
-        <a href="#records" id="nav-records" class="wx-nav-item" title="记录" aria-label="记录">
+        <a href="#chats" id="nav-chats" class="wx-nav-item" title="会话" aria-label="会话">
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <path class="wx-svg-outline" d="M12 4.2c-4.86 0-8.8 3.27-8.8 7.3 0 2.18 1.15 4.14 2.98 5.48L5.3 20.1l3.38-1.68c1.04.25 2.16.38 3.32.38 4.86 0 8.8-3.27 8.8-7.3S16.86 4.2 12 4.2Z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
             <path class="wx-svg-solid" d="M12 4.2c-4.86 0-8.8 3.27-8.8 7.3 0 2.18 1.15 4.14 2.98 5.48L5.3 20.1l3.38-1.68c1.04.25 2.16.38 3.32.38 4.86 0 8.8-3.27 8.8-7.3S16.86 4.2 12 4.2Z" fill="currentColor"/>
           </svg>
-          <span class="rail-badge" id="rail-unread" hidden></span>
-          <span class="sr-only">记录</span>
+          <span class="sr-only">会话</span>
         </a>
 
         <a href="#contacts" id="nav-contacts" class="wx-nav-item" title="联系人" aria-label="联系人">
@@ -48,6 +49,7 @@
             <circle class="wx-svg-outline" cx="12" cy="12" r="2.9" fill="none" stroke="currentColor" stroke-width="1.65"/>
             <path class="wx-svg-solid" fill-rule="evenodd" d="M2.2 12c2.1-4.5 5.6-7.1 9.8-7.1s7.7 2.6 9.8 7.1c-2.1 4.5-5.6 7.1-9.8 7.1S4.3 16.5 2.2 12ZM12 8.8a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4Z" fill="currentColor"/>
           </svg>
+          <span class="rail-badge" id="rail-unread" hidden></span>
           <span class="sr-only">监控</span>
         </a>
 
@@ -81,8 +83,8 @@
         </a>
       </nav>
 
-      <!-- 几个组在监控、上次检查；出错时变红写原因，点它去相关的地方（某个组的消息、设置） -->
-      <a class="run-state wx-rail-status" id="run-state" href="#records" data-mode="idle" aria-live="polite" title="正在连接本机服务…">
+      <!-- 几个组在监控、上次检查；出错时变红写原因，点它去相关的地方（出错的组的设置、设置页） -->
+      <a class="run-state wx-rail-status" id="run-state" href="#monitor" data-mode="idle" aria-live="polite" title="正在连接本机服务…">
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
           <rect x="6.5" y="3.5" width="11" height="17" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
           <circle cx="12" cy="17.2" r=".9" fill="currentColor"/>
@@ -118,7 +120,7 @@
               <p class="quiet" id="setup-loading">正在检查…</p>
               <ol class="steps" id="setup-steps"></ol>
               <div class="setup-foot">
-                <a class="btn primary" id="setup-start" href="#records" hidden>开始使用</a>
+                <a class="btn primary" id="setup-start" href="#chats" hidden>开始使用</a>
                 <button class="btn" type="button" id="setup-report">复制诊断报告</button>
               </div>
               <!-- 剪贴板写不进去时：报告放在这里选中，按 ⌘C 复制 -->
@@ -135,67 +137,9 @@
       <!-- 就绪后的工作台：左列 260px 列表 + 右列内容画布 -->
       <div class="console wx-console" id="console" hidden>
 
-        <!-- 记录（原来的收件箱）：左边置顶「全部」和每个会话（按最新消息倒序），「全部组 ▾」筛组、只看有未读；右边选中的会话（或「全部」）的消息流（js/records.js、js/stream.js）。
+        <!-- 会话（第一阶段的「联系人」，更早叫查询历史）：左边会话、右边这个会话的聊天记录（js/chats.js，只读消息流 js/stream.js）。
              窄窗口里列表和消息只显示一个（data-pane），消息顶栏左边出「返回」 -->
-        <div class="split" id="records-view" data-pane="list">
-          <section class="pane wx-list-col" aria-labelledby="chats-title">
-            <div class="pane-head wx-list-head wx-drag-bar">
-              <h2 id="chats-title" class="sr-only">会话</h2>
-              <div class="wx-search-box">
-                <svg class="wx-search-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-                  <circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.4"/>
-                  <path d="m10.5 10.5 3.1 3.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-                </svg>
-                <label class="sr-only" for="records-search">搜索会话</label>
-                <input id="records-search" type="search" maxlength="120" placeholder="搜索" autocomplete="off">
-              </div>
-              <button class="wx-filter-btn" type="button" id="chat-filter" aria-haspopup="menu" aria-expanded="false">
-                <span id="chat-filter-label">全部组</span>
-                <svg viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><path d="m2 3.5 3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              </button>
-            </div>
-            <ul class="rows wx-list-scroll" id="records-chats"></ul>
-          </section>
-
-          <section class="pane inbox wx-chat-col" id="inbox-pane" aria-labelledby="inbox-title">
-            <div class="pane-head inbox-head wx-chat-head wx-drag-bar">
-              <div class="wx-head-main">
-                <button class="wx-back" type="button" id="records-back"><span aria-hidden="true">‹</span>返回</button>
-                <h2 id="inbox-title" tabindex="-1">全部</h2>
-                <span class="wx-head-sub" id="records-sub" hidden></span>
-              </div>
-              <div class="head-actions wx-head-tools">
-                <fieldset class="seg seg-wx">
-                  <legend class="sr-only">显示哪些消息</legend>
-                  <label><input type="radio" name="records-view" value="all" checked><span>全部</span></label>
-                  <label><input type="radio" name="records-view" value="starred"><span>收藏</span></label>
-                </fieldset>
-                <button class="wx-icon-btn" type="button" id="records-read-all" title="全部标为已读" aria-label="全部标为已读">
-                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-                    <path d="m1.6 8.4 3 3 6.2-6.6M7.4 11.1l.3.3 6.2-6.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-                  </svg>
-                </button>
-              </div>
-            </div>
-            <p class="inbox-alert" id="inbox-alert" role="alert" hidden></p>
-            <!-- 消息流同微信：旧的在上、新的在下，打开停在最底；滚到顶自动往前读一页，顶上一行小字写「正在读更早的消息…」「没有更早的了」 -->
-            <div class="results-scroll inbox-scroll wx-chat-scroll" id="inbox-scroll" tabindex="-1">
-              <p class="wx-stream-edge" id="inbox-older"></p>
-              <ol class="messages inbox-list wx-stream" id="inbox-list"></ol>
-              <p class="empty" id="inbox-empty" hidden></p>
-            </div>
-            <!-- 往上翻着时来了新消息：消息区底部居中「N 条新消息」，点它回到最底（读屏礼貌地念出来） -->
-            <div class="wx-new-wrap" aria-live="polite">
-              <button class="wx-new-pill" type="button" id="records-new" hidden>
-                <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="m2.5 4.5 3.5 3.5 3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                <span id="records-new-count"></span>
-              </button>
-            </div>
-          </section>
-        </div>
-
-        <!-- 联系人（原来的查询历史）：左边会话、右边历史（js/history.js）。窄窗口里列表和历史只显示一个（data-pane），历史顶栏左边出「返回」 -->
-        <div class="split" id="contacts-view" data-pane="list" hidden>
+        <div class="split" id="chats-view" data-pane="list" hidden>
           <section class="pane wx-list-col" aria-labelledby="picker-title">
             <div class="pane-head wx-list-head wx-drag-bar">
               <h2 id="picker-title" class="sr-only">会话</h2>
@@ -217,9 +161,9 @@
           <section class="pane results wx-chat-col" aria-labelledby="history-title">
             <div class="results-head wx-chat-head wx-drag-bar">
               <div class="wx-head-main">
-                <button class="wx-back" type="button" id="contacts-back"><span aria-hidden="true">‹</span>返回</button>
-                <a class="btn ghost back-link" id="history-back" href="#records" hidden><span aria-hidden="true">‹</span>返回记录</a>
-                <h2 id="history-title" tabindex="-1">联系人</h2>
+                <button class="wx-back" type="button" id="chats-back"><span aria-hidden="true">‹</span>返回</button>
+                <a class="btn ghost back-link" id="history-back" href="#monitor" hidden><span aria-hidden="true">‹</span>返回监控</a>
+                <h2 id="history-title" tabindex="-1">会话</h2>
                 <span class="quiet" id="history-count" role="status"></span>
               </div>
               <span class="export wx-head-tools">
@@ -260,20 +204,53 @@
                 <button class="btn small primary" type="submit" id="history-run">查询</button>
               </div>
             </form>
+            <!-- 同微信：旧的在上、新的在下，打开停在最底；滚到顶自动往前读一页，顶上一行小字写「正在读更早的消息…」「没有更早的了」 -->
             <div class="results-scroll wx-chat-scroll" id="results-scroll">
-              <div class="more-row"><button class="btn small" type="button" id="history-more" hidden>加载更早</button></div>
+              <p class="wx-stream-edge" id="chats-older"></p>
               <ol class="messages wx-stream" id="history-list"></ol>
               <p class="empty" id="history-empty">左边选一个会话按时间翻看；或输入关键词，在选中的会话（或全部会话）里搜索。</p>
             </div>
           </section>
         </div>
 
-        <!-- 监控：左边监控组列表（搜索、「+」新建），右边选中组的设置（顶栏组名 + 「监控中」开关、五块分组表单、底栏删除 / 保存）。js/monitor.js、js/group-editor.js。
-             窄窗口里列表和设置只显示一个（data-pane），设置顶栏左边出「返回」 -->
+        <!-- 联系人（微信「通讯录」）：左边目录（js/contacts.js）——群聊、公众号、企业微信三段（点段头展开、收起，默认收起），
+             再往下好友按字母分组（小标题吸顶）；搜索框有字时不分段。右边名片：人、群（成员墙）、公众号，监控状态，「看聊天记录」「加到监控组…」。
+             窄窗口里列表和名片只显示一个（data-pane="list|card"），名片顶栏左边出「返回」 -->
+        <div class="split" id="contacts-view" data-pane="list" hidden>
+          <section class="pane wx-list-col" aria-labelledby="contacts-title">
+            <div class="pane-head wx-list-head wx-drag-bar">
+              <h2 id="contacts-title" class="sr-only">联系人</h2>
+              <div class="wx-search-box">
+                <svg class="wx-search-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+                  <circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.4"/>
+                  <path d="m10.5 10.5 3.1 3.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+                </svg>
+                <label class="sr-only" for="contact-search">搜索联系人</label>
+                <input id="contact-search" type="search" maxlength="120" placeholder="搜索" autocomplete="off">
+              </div>
+            </div>
+            <ul class="rows contact-list wx-list-scroll" id="contact-list"></ul>
+            <p class="empty" id="contact-hint" hidden></p>
+          </section>
+
+          <section class="pane wx-chat-col contact-pane" aria-label="名片">
+            <div class="pane-head wx-chat-head wx-drag-bar contact-head">
+              <button class="wx-back" type="button" id="contacts-back"><span aria-hidden="true">‹</span>返回</button>
+            </div>
+            <div class="contact-scroll">
+              <article class="contact-card" id="contact-card" aria-labelledby="contact-name" hidden></article>
+              <p class="empty" id="contact-empty">在左边选一个联系人</p>
+            </div>
+          </section>
+        </div>
+
+        <!-- 监控：左边置顶「全部」和每个监控组（搜索、「+」新建，js/monitor.js）；右边三块换着显示：
+             选中的组（或「全部」）收进来的消息流（第一阶段的记录页，js/records.js、js/stream.js），齿轮打开的组设置（js/group-editor.js），
+             一个组都没有时的引导。窄窗口里列表、消息、设置三层只显示一个（data-pane="list|stream|settings"），每层顶栏左边出「返回」回上一层 -->
         <div class="split" id="monitor-view" data-pane="list" hidden>
           <section class="pane wx-list-col" aria-labelledby="groups-title">
             <div class="pane-head wx-list-head wx-drag-bar">
-              <h2 id="groups-title" class="sr-only">监控组</h2>
+              <h2 id="groups-title" class="sr-only">监控</h2>
               <div class="wx-search-box">
                 <svg class="wx-search-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
                   <circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.4"/>
@@ -294,6 +271,69 @@
             </div>
           </section>
 
+          <!-- 消息流：同微信，旧的在上、新的在下，打开停在最底；滚到顶自动往前读一页，顶上一行小字写「正在读更早的消息…」「没有更早的了」。
+               顶栏：组名（或「全部」）、小字「N 个会话 · 发到…」；右边「全部会话 ▾」（筛会话）、「全部 / 收藏」、「全部标为已读」、齿轮（去组设置，「全部」没有） -->
+          <section class="pane inbox wx-chat-col" id="monitor-stream" aria-labelledby="monitor-title" hidden>
+            <div class="pane-head inbox-head wx-chat-head wx-drag-bar">
+              <div class="wx-head-main">
+                <button class="wx-back" type="button" id="monitor-back"><span aria-hidden="true">‹</span>返回</button>
+                <h2 id="monitor-title" tabindex="-1">全部</h2>
+                <span class="wx-head-sub" id="monitor-sub" hidden></span>
+              </div>
+              <div class="head-actions wx-head-tools">
+                <button class="wx-filter-btn" type="button" id="monitor-chat-filter" aria-haspopup="menu" aria-expanded="false">
+                  <span id="monitor-chat-filter-label">全部会话</span>
+                  <svg viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><path d="m2 3.5 3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <fieldset class="seg seg-wx" id="records-view-seg">
+                  <legend class="sr-only">显示哪些消息</legend>
+                  <label><input type="radio" name="records-view" value="all" checked><span>全部</span></label>
+                  <label><input type="radio" name="records-view" value="starred"><span>收藏</span></label>
+                </fieldset>
+                <!-- 顶栏窄到放不下「全部 / 收藏」（style.css 的容器查询）：换成「⋯」，点开的菜单里是「全部」「收藏」 -->
+                <button class="wx-icon-btn" type="button" id="monitor-more" title="全部 / 收藏" aria-label="显示哪些消息" aria-haspopup="menu" aria-expanded="false">
+                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                    <circle cx="3.5" cy="8" r="1.3" fill="currentColor"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/><circle cx="12.5" cy="8" r="1.3" fill="currentColor"/>
+                  </svg>
+                </button>
+                <button class="wx-icon-btn" type="button" id="records-read-all" title="全部标为已读" aria-label="全部标为已读">
+                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                    <path d="m1.6 8.4 3 3 6.2-6.6M7.4 11.1l.3.3 6.2-6.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </button>
+                <a class="wx-icon-btn" id="monitor-gear" href="#monitor" title="组设置" aria-label="组设置" hidden>
+                  <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+                    <path d="M10.31 4.69L10.66 2.49L13.34 2.49L13.69 4.69L15.97 5.64L17.78 4.33L19.67 6.22L18.36 8.03L19.31 10.31L21.51 10.66L21.51 13.34L19.31 13.69L18.36 15.97L19.67 17.78L17.78 19.67L15.97 18.36L13.69 19.31L13.34 21.51L10.66 21.51L10.31 19.31L8.03 18.36L6.22 19.67L4.33 17.78L5.64 15.97L4.69 13.69L2.49 13.34L2.49 10.66L4.69 10.31L5.64 8.03L4.33 6.22L6.22 4.33L8.03 5.64Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                    <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/>
+                  </svg>
+                </a>
+              </div>
+            </div>
+            <p class="inbox-alert" id="inbox-alert" role="alert" hidden></p>
+            <!-- 组暂停了：消息流顶上一条细提示，后面「开始监控」（POST /api/group-run） -->
+            <p class="monitor-paused" id="monitor-paused" hidden>
+              <span>这个组已暂停，新消息不会收进来</span>
+              <button class="btn small" type="button" id="monitor-resume">开始监控</button>
+            </p>
+            <!-- 看到即已读连着 3 次标失败：停下自动标，同样一条细提示；「重试」马上把没标成的再发一次（js/records.js） -->
+            <p class="monitor-paused" id="monitor-seen-paused" hidden>
+              <span>标已读失败，已暂停自动标记</span>
+              <button class="btn small" type="button" id="monitor-seen-retry">重试</button>
+            </p>
+            <div class="results-scroll inbox-scroll wx-chat-scroll" id="inbox-scroll" tabindex="-1">
+              <p class="wx-stream-edge" id="inbox-older"></p>
+              <ol class="messages inbox-list wx-stream" id="inbox-list"></ol>
+              <p class="empty" id="inbox-empty" hidden></p>
+            </div>
+            <!-- 往上翻着时来了新消息：消息区底部居中「N 条新消息」，点它回到最底（读屏礼貌地念出来） -->
+            <div class="wx-new-wrap" aria-live="polite">
+              <button class="wx-new-pill" type="button" id="records-new" hidden>
+                <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="m2.5 4.5 3.5 3.5 3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span id="records-new-count"></span>
+              </button>
+            </div>
+          </section>
+
           <!-- 一个监控组都没有（宽窗口）：右边是引导 -->
           <section class="pane wx-chat-col" id="monitor-empty" aria-labelledby="monitor-empty-title" hidden>
             <div class="pane-head wx-chat-head wx-drag-bar">
@@ -301,7 +341,7 @@
             </div>
             <div class="monitor-guide">
               <p class="monitor-guide-title">还没有监控组</p>
-              <p class="quiet">监控组盯住几个微信会话，新消息按你设的条件筛一遍，收进「记录」，再发到你选的目的地。</p>
+              <p class="quiet">监控组盯住几个微信会话，新消息按你设的条件筛一遍，收进「监控」，再发到你选的目的地。</p>
               <a class="btn primary" href="#monitor/new">新建监控组</a>
             </div>
           </section>
@@ -309,7 +349,9 @@
           <section class="pane editor wx-chat-col" id="group-editor" aria-labelledby="g-title" hidden>
             <div class="pane-head editor-head wx-chat-head wx-drag-bar">
               <div class="wx-head-main">
+                <!-- 宽窗口：「‹ 消息」回这个组的消息（新建时没有）；窄窗口换成「返回」，回上一层（消息，新建回列表） -->
                 <button class="wx-back" type="button" id="g-back"><span aria-hidden="true">‹</span>返回</button>
+                <a class="btn ghost back-link" id="g-to-stream" href="#monitor"><span aria-hidden="true">‹</span>消息</a>
                 <h2 id="g-title" tabindex="-1">组设置</h2>
                 <span class="pill" id="g-status" data-mode="idle"><i aria-hidden="true"></i><span></span></span>
               </div>
@@ -399,7 +441,7 @@
                   <h3 class="wx-group-title" id="g-sec-dests">发到</h3>
                   <div class="wx-card">
                     <ul class="checklist" id="g-dests"></ul>
-                    <p class="quiet wx-card-note" id="g-dests-empty">还没有目的地。不发也行，新消息照样收进记录。</p>
+                    <p class="quiet wx-card-note" id="g-dests-empty">还没有目的地。不发也行，新消息照样收进监控记录。</p>
                     <div class="wx-card-action">
                       <button class="btn small" type="button" id="g-dest-add">添加目的地</button>
                     </div>
@@ -651,7 +693,7 @@
                         <option value="365">365 天</option>
                         <option value="0">一直留</option>
                       </select>
-                      <p class="quiet hint">记录和存下的 JSON 都按这个清（控制台启动时，和有组在监控时每天一次）。记录里收藏的消息会留着；存下的 JSON 只按日期清。
+                      <p class="quiet hint">监控记录和存下的 JSON 都按这个清（控制台启动时，和有组在监控时每天一次）。监控记录里收藏的消息会留着；存下的 JSON 只按日期清。
                         发件流里拉取口没人来取的、搁置的批次也按这个删（每小时看一次）；一直留就不删。</p>
                     </div>
                   </div>
@@ -698,7 +740,7 @@
                   <div class="form-row" role="group" aria-labelledby="s-menubar-label">
                     <div class="row-label" id="s-menubar-label">菜单栏</div>
                     <div class="row-body switches">
-                      <label class="switch"><input type="checkbox" id="s-badge" role="switch"><span>图标旁显示记录未读数</span></label>
+                      <label class="switch"><input type="checkbox" id="s-badge" role="switch"><span>图标旁显示监控未读数</span></label>
                     </div>
                   </div>
                   <div class="form-row" role="group" aria-labelledby="s-errors-label">
@@ -802,7 +844,7 @@
                   </div>
                   <dl class="facts">
                     <dt>JSON 文件夹</dt><dd><code id="archive-dir">~/Downloads/微信消息</code>/组名/日期.jsonl，图片文件的副本放同名文件夹</dd>
-                    <dt>本机接口</dt><dd><code id="api-example">GET /api/messages?chat=会话名&amp;limit=50</code>，参数同联系人页</dd>
+                    <dt>本机接口</dt><dd><code id="api-example">GET /api/messages?chat=会话名&amp;limit=50</code>，参数同会话页</dd>
                     <dt>格式说明</dt><dd>项目里的 <code>docs/message-json.md</code></dd>
                   </dl>
                   <p class="quiet pane-note">拉取口（给「拉取口（拉）」目的地用）的开关、地址和取数示例，现在在「<a href="#destinations">目的地</a>」页。</p>
@@ -846,7 +888,7 @@
     </div>
   </dialog>
 
-  <!-- 发到…：把记录里的一条（连着发的一块）手动发给任一目的地，还在排队的当场再发；丢弃过的不会再发到那个目的地 -->
+  <!-- 发到…：把监控记录里的一条（连着发的一块）手动发给任一目的地，还在排队的当场再发；丢弃过的不会再发到那个目的地 -->
   <dialog id="send-dialog" closedby="any" aria-labelledby="send-title">
     <div class="dialog-head">
       <h1 id="send-title">发到…</h1>
@@ -982,7 +1024,7 @@
           <input type="date" id="bf-date">
         </div>
         <p class="quiet" id="bf-end"></p>
-        <p class="quiet">先按这个组的过滤条件把每个会话数一遍给你看，确认之前什么都不推。提取的消息进记录（直接算已读、不弹通知）、开了存 JSON 的照存，推完打一个 zip 放进「下载」。</p>
+        <p class="quiet">先按这个组的过滤条件把每个会话数一遍给你看，确认之前什么都不推。提取的消息进监控记录（直接算已读、不弹通知）、开了存 JSON 的照存，推完打一个 zip 放进「下载」。</p>
       </div>
       <div class="bf-step" id="bf-preview" hidden>
         <p class="bf-summary" id="bf-summary"></p>

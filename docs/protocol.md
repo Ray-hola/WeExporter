@@ -22,6 +22,7 @@
 ## 1. 约定
 
 - 记录格式是 `wechat-message/1`，字段见 [message-json.md](message-json.md)。推出去的记录去掉本机才有意义的 `media.file`、`media.url`，不带内部字段；媒体文件本身不在协议里传。
+- 记录里 `media.width`、`media.height`、`link.thumb_url`（`music`、`card` 同）是可选字段：读得到才有，收端必须容忍它们不存在，也别当成必有。
 - **全网唯一键 = `source_id` + 记录 `id`**。收端以此给记录去重；以 `batch_id` 给批次去重。
 - 请求和响应都是 `application/json`、UTF-8。
 - **时间**：`timestamp`（Unix 秒）是唯一的时间真相，去重、游标、排序只用它。记录里给人看的 `time` 是台北时间（固定 +08:00），见第 8 节。

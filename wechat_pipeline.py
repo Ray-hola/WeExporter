@@ -207,6 +207,21 @@ def voice_wav(wechat_cli: str, server_id: str, timeout: int = 120) -> bytes:
     return proc.stdout
 
 
+def wechat_db(wechat_cli: str, rel_key: str) -> str | None:
+    """某个微信库（相对 db_storage，如 contact/contact.db、head_image/head_image.db）解开后的本机路径；
+    不在进程内查库的环境（测试替身、没装上游）或取不到是 None。"""
+    if can_run_inprocess(wechat_cli):
+        return wechat_fastdb.get_reader().db_path(rel_key)
+    return None
+
+
+def self_username(wechat_cli: str) -> str:
+    """本机登录的微信号；不在进程内查库的环境或认不出是空串。"""
+    if can_run_inprocess(wechat_cli):
+        return wechat_fastdb.get_reader().self_username()
+    return ""
+
+
 def init_argv(wechat_cli: str) -> list:
     """提取数据库密钥的命令：发行版 <包内 python> -I -m wechat_cli.main init --force，开发版 <wechat-cli> init --force。
 

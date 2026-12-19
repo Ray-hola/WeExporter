@@ -17,6 +17,7 @@ from threading import Event, Lock, Thread
 import time
 from urllib.parse import parse_qs, quote, urlsplit
 
+import wechat_contacts
 import wechat_links
 import wechat_records
 import wechat_sources
@@ -40,11 +41,13 @@ ASSETS = {
     "/app.js": ("app.js", "text/javascript"),
     "/js/core.js": ("js/core.js", "text/javascript"),
     "/js/sessions.js": ("js/sessions.js", "text/javascript"),
-    "/js/history.js": ("js/history.js", "text/javascript"),
+    "/js/chats.js": ("js/chats.js", "text/javascript"),
+    "/js/contacts.js": ("js/contacts.js", "text/javascript"),
     "/js/channels.js": ("js/channels.js", "text/javascript"),
     "/js/destinations.js": ("js/destinations.js", "text/javascript"),
     "/js/records.js": ("js/records.js", "text/javascript"),
     "/js/stream.js": ("js/stream.js", "text/javascript"),
+    "/js/keyed.js": ("js/keyed.js", "text/javascript"),
     "/js/menu.js": ("js/menu.js", "text/javascript"),
     "/js/group-editor.js": ("js/group-editor.js", "text/javascript"),
     "/js/monitor.js": ("js/monitor.js", "text/javascript"),
@@ -54,9 +57,11 @@ ASSETS = {
     "/js/routes.js": ("js/routes.js", "text/javascript"),
     "/js/stamps.js": ("js/stamps.js", "text/javascript"),
     "/js/seen.js": ("js/seen.js", "text/javascript"),
+    "/js/media.js": ("js/media.js", "text/javascript"),
+    "/js/fit.js": ("js/fit.js", "text/javascript"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
-POST_ACTIONS = {"setup-run", "image-key", "history", "export", "export-links", "monitor-start", "monitor-stop",
+POST_ACTIONS = {"setup-run", "image-key", "export", "export-links", "monitor-start", "monitor-stop",
                 "group-save", "group-delete", "group-run", "archive-reveal", "settings-save",
                 "channels-add", "channels-reveal", "yuanbao-cookie",
                 "destination-add", "destination-delete", "destination-test",
@@ -73,6 +78,7 @@ SUMMARY_HEAD = 20  # 视频号配元宝总结：文案去掉空白后取前几�
 EXPORT_MAX = 20000  # 按会话导出的上限
 EXPORT_SEARCH_MAX = 5000  # 关键词导出的上限（search 每页 500，越往后越慢）
 SESSION_LIST_MAX = 5000  # 页面上列全部会话；监控轮询仍只看最近 50 个（有新消息的一定排在前面）
+AVATAR_DB_TTL = 60  # 头像库解开后的路径记这么多秒（见 App.avatar_db）
 SPECIAL_NAMES = {"filehelper": "文件传输助手"}  # 通讯录里没有备注时，上游只显示 username
 DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # 提取历史的起始日期（台北）
 BIND_REASONS = {errno.EADDRINUSE: "端口已被占用", errno.EADDRNOTAVAIL: "本机没有这个地址", errno.EACCES: "没有权限监听这个端口"}  # 拉取口起不来的原因
@@ -123,6 +129,14 @@ def error_message(error) -> str:
     return "操作失败，请检查设置或重试。"
 
 
+def wxid_arg(q: dict, name: str) -> str:
+    """查询串里的微信号参数（id、u）：空、超过 200 字、有控制字符抛 ValueError。"""
+    value = q.get(name, "")
+    if not value or len(value) > 200 or re.search(r"[\x00-\x1f\x7f]", value):
+        raise ValueError("微信号不对。")
+    return value
+
+
 def check_ids(ids) -> None:
     """请求里的消息 id 列表：不是列表、有不是字符串或太长的 id 抛 ValueError。"""
     if not isinstance(ids, list) or not all(isinstance(i, str) and len(i) <= 200 for i in ids):
@@ -157,7 +171,7 @@ def taipei_now() -> str:
 
 
 def upstream_time(day, end: bool = False) -> str:
-    """查询历史的起止日期是台北的日子；上游 wechat-cli 按本机时区读 --start-time / --end-time，这里换成本机时间：
+    """会话页、导出的起止日期是台北的日子；上游 wechat-cli 按本机时区读 --start-time / --end-time，这里换成本机时间：
     起 = 那天台北 0 点，止（end）= 那天台北 23:59:59。空 = 不限。不是 YYYY-MM-DD 的真日子抛 ValueError。"""
     if day is None or day == "":
         return ""
@@ -212,6 +226,10 @@ class App:
         self.feed = None  # 拉取口（wechat_feed.FeedServer），设置里开了才起
         self.feed_error = ""  # 拉取口起不来的原因
         self.feed_lock = Lock()
+        self.contacts_cache = None  # ((路径, mtime_ns, size), 联系人目录)，见 contacts()
+        self.contacts_lock = Lock()
+        self.head_memo = None  # (头像库解开后的路径或 None, 取到的时刻 time.monotonic())，见 avatar_db()
+        self.head_lock = Lock()
         self.feed_thread = None  # 拉取口开着但没起来时，每 FEED_RETRY_SEC 秒再试一次
         self.closing = Event()  # 控制台退出（close）
         self.on_shutdown = None  # serve() 绑上 server.shutdown，自更新替换完成后优雅停下 HTTP 服务
@@ -265,10 +283,11 @@ class App:
             self.monitor._log(None, None, "error", "清理旧消息失败：%s" % type(e).__name__)
 
     def versions(self) -> dict:
-        inbox_v = getattr(self.inbox, "version", 0)
+        inbox_v, inbox_rev = getattr(self.inbox, "version", 0), getattr(self.inbox, "rev", 0)
         outbox_v = 0 if isinstance(self.outbox, BrokenOutbox) else getattr(self.outbox, "version", 0)
         return {
             "inbox_ver": inbox_v if isinstance(inbox_v, int) else 0,
+            "inbox_rev": inbox_rev if isinstance(inbox_rev, int) else 0,  # 只在收进新消息时变（标已读不动），页面靠它判断要不要重读组摘要
             "outbox_ver": outbox_v if isinstance(outbox_v, int) else 0,
         }
 
@@ -477,7 +496,7 @@ class App:
                 if group and ids:
                     self.inbox.record_delivery(ids, group, [result], force=state == "queued")
         except (sqlite3.Error, OSError) as e:
-            self.monitor._log(None, None, "error", "%s没记进收件箱：%s" % (what, type(e).__name__))
+            self.monitor._log(None, None, "error", "%s没记进监控记录：%s" % (what, type(e).__name__))
 
     def update_token(self, data: dict) -> dict:
         """「更新令牌」：WeImporter、前哨存进钥匙串，webhook 换对方令牌；目的地 id 不变，发件流里排队、搁置的都还在。回 {ok}，不回令牌。"""
@@ -546,6 +565,10 @@ class App:
         """/api/inbox-chats 的内容：按会话汇总（见 Inbox.chats）、各组未读数。q 里 group 只列这个组的会话，unread=1 只列有未读的。"""
         return {"chats": self.inbox.chats(q.get("group") or None, q.get("unread") == "1"), "unread": self.unread()}
 
+    def inbox_groups(self, q: dict) -> dict:
+        """/api/inbox-groups 的内容：「全部」和每个监控组（没收过消息的也在）的最新一条、未读数（见 Inbox.groups_summary），外加各组未读数。"""
+        return {**self.inbox.groups_summary([g["id"] for g in self.monitor.groups()]), "unread": self.unread()}
+
     def channels_states(self, items: list) -> None:
         """每条加 channels_state：记录里视频号分享链接的短码，对下载任务和已下载的看一遍。
         任务排队、进行中（说成「下载中」）、失败、要登录就是这个状态；其余看下载目录里有没有；一条里几个链接取最要紧的。"""
@@ -592,13 +615,20 @@ class App:
         if chat is not None and not isinstance(chat, str):
             raise ValueError("会话不对。")
         self.inbox.mark_read(ids, None if group in (None, "all") else group, everything=group == "all", chat_id=chat)
-        return {"unread": self.unread()}
+        # chat_unread：碰到的会话各自现在的未读数，页面就地改列表里的数
+        if group is not None:  # 整组标已读碰到的会话太多：给空的，页面整个重读
+            touched = {}
+        else:
+            touched = self.inbox.chat_unread(self.inbox.chats_of(ids or []))
+            if chat is not None:
+                touched[chat] = 0  # 这个会话刚整个标成已读
+        return {"unread": self.unread(), "chat_unread": touched}
 
     def inbox_unread(self, data: dict) -> dict:
-        """把这几条标回未读。"""
+        """把这几条标回未读。chat_unread：这几条所在的会话各自现在的未读数。"""
         check_ids(data.get("ids"))
         self.inbox.mark_unread(data["ids"])
-        return {"unread": self.unread()}
+        return {"unread": self.unread(), "chat_unread": self.inbox.chat_unread(self.inbox.chats_of(data["ids"]))}
 
     def inbox_send(self, data: dict) -> dict:
         """把收件箱里的一条手动发给一个目的地：放进这个目的地的发件流（kind=manual，组 manual，见 wechat_inbox.MANUAL），
@@ -610,7 +640,7 @@ class App:
             raise ValueError("请求格式不正确。")
         record = self.inbox.get(msg_id)
         if record is None:
-            raise ValueError("消息不在收件箱里")
+            raise ValueError("这条消息不在监控记录里")
         dest = self.destinations.get(dest_id)
         self.need_outbox()
         name, now = dest.get("name") or dest_id, time.time()
@@ -638,7 +668,7 @@ class App:
             try:
                 self.inbox.record_delivery(self.outbox.record_ids(batch_id, dest_id), batch["group_id"], [result])
             except (sqlite3.Error, OSError) as e:  # 已经排进去了：别让页面报错、用户重发一遍；记一条活动（不带消息内容）就行
-                self.monitor._log(None, None, "error", "手动发送的结果没记进收件箱：%s" % type(e).__name__)
+                self.monitor._log(None, None, "error", "手动发送的结果没记进监控记录：%s" % type(e).__name__)
         return {"ok": result["ok"], "detail": result["detail"], "name": result["name"]}
 
     def sessions(self) -> dict:
@@ -650,6 +680,68 @@ class App:
             "unread": r.get("unread", 0), "last_message": r.get("last_message", ""),
             "time": session_time(r), "watched": r["username"] in watched,
         } for r in rows if not folder_entry(r["username"])]}
+
+    def me(self) -> dict:
+        """/api/me 的内容：本机登录的微信号和昵称；认不出（没有密钥、读不到库）两个都是空串。昵称按微信号直接查联系人库
+        （不经过联系人目录：自己那一行的 local_type 不一定是好友，列表里没有它）；库拿不到、读不出来、没有这个号都是空串。"""
+        uid = pipeline.self_username(cli_bin())
+        if not uid:
+            return {"id": "", "name": ""}
+        path = pipeline.wechat_db(cli_bin(), wechat_contacts.CONTACT_DB)
+        try:
+            name = wechat_contacts.nick_of(path, uid) if path else ""
+        except sqlite3.Error:
+            name = ""
+        return {"id": uid, "name": name}
+
+    def contacts(self) -> dict:
+        """/api/contacts 的内容：联系人目录（见 wechat_contacts.load）。按联系人库解开的那个文件的 (路径, mtime_ns, size) 缓存，
+        库变了才重读；库拿不到（没有密钥、微信没装）是空列表。库读不出来抛 sqlite3.Error，那次的结果不缓存。
+        认出的自己不列出来：自己那一行的 local_type 说不定是好友（探测没能确定），那样自己会出现在自己的通讯录里。"""
+        path = pipeline.wechat_db(cli_bin(), wechat_contacts.CONTACT_DB)
+        try:
+            st = os.stat(path) if path else None
+        except OSError:
+            st = None
+        if st is None:
+            return {"contacts": []}
+        sig = (path, st.st_mtime_ns, st.st_size)
+        with self.contacts_lock:
+            if self.contacts_cache is None or self.contacts_cache[0] != sig:
+                self.contacts_cache = (sig, wechat_contacts.load(path))
+            listed = self.contacts_cache[1]
+        me = pipeline.self_username(cli_bin())
+        return {"contacts": [c for c in listed if c["id"] != me] if me else listed}
+
+    def contact(self, username: str) -> dict | None:
+        """/api/contact 的内容：一个人、群、公众号的名片（见 wechat_contacts.detail）；库拿不到或不在目录里是 None。"""
+        path = pipeline.wechat_db(cli_bin(), wechat_contacts.CONTACT_DB)
+        return wechat_contacts.detail(path, username) if path else None
+
+    def avatar_db(self) -> str | None:
+        """头像库解开后的路径，记 AVATAR_DB_TTL 秒（取不到的 None 也记）。每次现取要拿读微信库的锁，而那把锁在长查询（监控轮询、
+        搜索、语音转码）期间一直被占着：一屏几十张头像同时来取，会把浏览器每个主机就那几条连接全挂在锁上，页面别的请求跟着排队。
+        过期后同一时间只放一个请求去刷新；它在刷新时别的请求先用上一回的路径（FastDBCache 的工作文件路径对同一个库是定的，重解靠 os.replace 换文件，
+        旧路径一直有效）；一回都没有过才等它。"""
+        memo = self.head_memo
+        if memo and time.monotonic() - memo[1] < AVATAR_DB_TTL:
+            return memo[0]
+        if not self.head_lock.acquire(blocking=memo is None):
+            return memo[0]  # 别的请求正在刷新，先用上一回的
+        try:
+            memo = self.head_memo  # 等锁的时候别人可能已经刷新好了
+            if memo and time.monotonic() - memo[1] < AVATAR_DB_TTL:
+                return memo[0]
+            path = pipeline.wechat_db(cli_bin(), wechat_contacts.HEAD_DB)
+            self.head_memo = (path, time.monotonic())
+            return path
+        finally:
+            self.head_lock.release()
+
+    def avatar(self, username: str):
+        """/api/avatar 的内容：(图片字节, MIME)；头像库拿不到或没有这个人的头像是 None。"""
+        path = self.avatar_db()
+        return wechat_contacts.avatar(path, username) if path else None
 
     def action(self, name: str, data: dict) -> dict:
         if name == "setup-run":
@@ -682,18 +774,6 @@ class App:
                 self.monitor.last_cleanup = 0.0
             self.apply_feed()  # 拉取口按新设置起停；起不来不算保存失败，原因在 state.feed.error
             return {**saved, "feed_state": self.feed_state()}  # 页面按拉取口实际起没起来说，不按设置说
-        if name == "history":
-            offset = data.get("offset", 0)
-            if type(offset) is not int or not 0 <= offset <= 1_000_000:
-                raise ValueError("翻页参数不正确。")
-            query, at = self.query(data), data.get("at")  # at：取到这一秒为止（定位到某条），由 pipeline 校验
-            title, msgs = self.source.query(display=True, **query, offset=offset, at=at)  # 每行的时间是台北时间
-            out = {"title": title, "messages": msgs, "offset": offset,
-                   "has_more": len(msgs) == pipeline.PAGE_SIZE, "search": bool(query["keyword"])}
-            if at is not None:  # 前端高亮的那条：at 那一分钟里最后一条（页是取到 at 为止的，也就是 at 当时或之前最新的）
-                minute = datetime.fromtimestamp(at, wechat_records.TAIPEI).strftime("%Y-%m-%d %H:%M")
-                out["focus"] = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i]["time"][:16] == minute), None)
-            return out
         if name == "export":
             return self.export(data)
         if name == "channels-add":
@@ -776,7 +856,7 @@ class App:
 
     @staticmethod
     def query(data: dict) -> dict:
-        """查询历史的条件：会话、关键词、起止日期、消息类型。起止是台北的日子，这里换成传给上游的本机时间（见 upstream_time）；
+        """会话页和导出的条件：会话、关键词、起止日期、消息类型。起止是台北的日子，这里换成传给上游的本机时间（见 upstream_time）；
         类型由 pipeline 再校验。"""
         chat, keyword = data.get("chat") or "", data.get("keyword") or ""
         if not isinstance(chat, str) or not isinstance(keyword, str) or len(chat) > 200 or len(keyword) > 100:
@@ -855,11 +935,11 @@ def make_server(config_path: Path, port: int):
             self.responded = True
             super().send_response(*args, **kw)
 
-        def send(self, status, raw, content_type):
+        def send(self, status, raw, content_type, cache="no-store"):
             self.send_response(status)
             self.send_header("Content-Type", content_type + "; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy",
@@ -867,8 +947,8 @@ def make_server(config_path: Path, port: int):
             self.end_headers()
             self.wfile.write(raw)
 
-        def reply(self, status, data):
-            self.send(status, json.dumps(data, ensure_ascii=False).encode(), "application/json")
+        def reply(self, status, data, cache="no-store"):
+            self.send(status, json.dumps(data, ensure_ascii=False).encode(), "application/json", cache)
 
         def host_allowed(self):
             if self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}":
@@ -928,6 +1008,8 @@ def make_server(config_path: Path, port: int):
                 self.inbox_list(app.inbox_page)
             elif self.path == "/api/inbox-chats" or self.path.startswith("/api/inbox-chats?"):
                 self.inbox_list(app.inbox_chats)
+            elif self.path == "/api/inbox-groups" or self.path.startswith("/api/inbox-groups?"):
+                self.inbox_list(app.inbox_groups)
             elif self.path == "/api/events" or self.path.startswith("/api/events?"):
                 self.events()
             elif self.path == "/api/destinations":
@@ -939,6 +1021,14 @@ def make_server(config_path: Path, port: int):
                 self.outbox_read(lambda: app.backfill_job(q.get("group")))
             elif self.path == "/api/sources":
                 self.reply(200, self.sources())
+            elif self.path == "/api/me":
+                self.reply(200, app.me())
+            elif self.path == "/api/contacts":
+                self.contacts_list()
+            elif self.path == "/api/contact" or self.path.startswith("/api/contact?"):
+                self.contact_card()
+            elif self.path == "/api/avatar" or self.path.startswith("/api/avatar?"):
+                self.avatar()
             elif self.path.startswith("/api/media?"):
                 self.media()
             elif self.path == "/api/messages" or self.path.startswith("/api/messages?"):
@@ -1021,18 +1111,19 @@ def make_server(config_path: Path, port: int):
             except (ValueError, DestinationError, OSError, wechat_yuanbao.YuanbaoError) as e:
                 self.reply(400, {"error": error_message(e)})
             except sqlite3.Error:
-                self.reply(500, {"error": "本机数据库（收件箱、发件流）读写失败，请重试。"})
+                self.reply(500, {"error": "本机数据库（监控记录、发件流）读写失败，请重试。"})
 
         def inbox_list(self, build):
             """/api/inbox?group=&chat=&view=unread|all|starred&before=&limit=：收件箱一页，新的在前。group、chat 为空是全部。
-            /api/inbox-chats?group=&unread=1：按会话汇总。build 是拼内容的函数（app.inbox_page / app.inbox_chats）。"""
+            /api/inbox-chats?group=&unread=1：按会话汇总。/api/inbox-groups：「全部」和各监控组的最新一条、未读数。
+            build 是拼内容的函数（app.inbox_page / app.inbox_chats / app.inbox_groups）。"""
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             try:
                 self.reply(200, build(q))
             except ValueError as e:
                 self.reply(400, {"error": str(e)})
             except sqlite3.Error:
-                self.reply(500, {"error": "收件箱读取失败，请重试。"})
+                self.reply(500, {"error": "监控记录读取失败，请重试。"})
 
         def events(self):
             """/api/events?after=：给菜单栏 app 的事件。不带 after（第一次来）只给最新游标，不给事件。"""
@@ -1042,11 +1133,13 @@ def make_server(config_path: Path, port: int):
             except ValueError as e:
                 self.reply(400, {"error": str(e)})
             except sqlite3.Error:
-                self.reply(500, {"error": "收件箱读取失败，请重试。"})
+                self.reply(500, {"error": "监控记录读取失败，请重试。"})
 
         def messages(self):
-            """/api/messages?chat=&keyword=&start=&end=&type=&offset=&limit=：结构化记录（wechat-message/1），
-            媒体带 /api/media 的地址。和其他 GET 一样只认本机控制台地址，不要令牌。"""
+            """/api/messages?chat=&keyword=&start=&end=&type=&offset=&limit=&at=：结构化记录（wechat-message/1），
+            媒体带 /api/media 的地址。和其他 GET 一样只认本机控制台地址，不要令牌。控制台的会话页也读它。
+            at（Unix 秒）：取到这一秒为止（盖过 end），回复多一个 focus：这页 messages 里 at 那一分钟里最后一条的下标
+            （「看上下文」要高亮的那条），那一分钟里一条都没有、或空页，是 null。"""
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             try:
                 offset, limit = int(q.get("offset", 0)), int(q.get("limit", pipeline.PAGE_SIZE))
@@ -1055,10 +1148,14 @@ def make_server(config_path: Path, port: int):
             except ValueError:
                 return self.reply(400, {"error": "offset、limit 不对（limit 1–500）。"})
             try:
+                at = int(q["at"]) if "at" in q else None  # 范围交给 pipeline.query_args
+            except ValueError:
+                return self.reply(400, {"error": "定位的时间不正确。"})
+            try:
                 query = App.query(q)
                 # 按会话翻页时往前多取几条，这页开头那组要是从上一页开始的，组号也接得上；搜索结果不分组
                 extra = 0 if query["keyword"] else wechat_records.GROUP_CONTEXT
-                title, rows = app.source.query(**query, offset=offset, limit=limit + extra)
+                title, rows = app.source.query(**query, offset=offset, limit=limit + extra, at=at)
             except pipeline.PipelineError as e:
                 return self.reply(502, {"error": str(e)})
             except ValueError as e:
@@ -1066,13 +1163,57 @@ def make_server(config_path: Path, port: int):
             if extra:
                 wechat_records.assign_groups(rows)
             has_more, rows = (len(rows) > limit if extra else len(rows) == limit), rows[-limit:]
-            self.reply(200, {"schema": wechat_records.SCHEMA, "title": title, "offset": offset, "count": len(rows),
-                             "has_more": has_more,
-                             "messages": [wechat_records.public(r, media_url=True) for r in rows]})
+            out = {"schema": wechat_records.SCHEMA, "title": title, "offset": offset, "count": len(rows),
+                   "has_more": has_more, "messages": [wechat_records.public(r, media_url=True) for r in rows]}
+            if at is not None:  # at 那一分钟里最后一条，那一分钟里没有（含空页）是 null；台北和 UTC 差整点、没有夏令时，按 Unix 秒整除 60 比分钟就行
+                out["focus"] = next((i for i in range(len(rows) - 1, -1, -1)
+                                     if isinstance(rows[i].get("timestamp"), int) and rows[i]["timestamp"] // 60 == at // 60), None)
+            self.reply(200, out)
+
+        def contacts_list(self):
+            """/api/contacts：联系人目录。联系人库读出错回 500，不回空列表（页面会当成「一个联系人都没有」）。"""
+            try:
+                self.reply(200, app.contacts())
+            except sqlite3.Error:
+                self.reply(500, {"error": "联系人读取失败，请重试。"})
+
+        def contact_card(self):
+            """/api/contact?id=<微信号>：名片；id 不合法 400，不在联系人目录里 404。"""
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            try:
+                uid = wxid_arg(q, "id")
+            except ValueError as e:
+                return self.reply(400, {"error": str(e)})
+            try:
+                card = app.contact(uid)
+            except sqlite3.Error:
+                return self.reply(500, {"error": "联系人读取失败，请重试。"})
+            if card is None:
+                return self.reply(404, {"error": "没有这个联系人"})
+            self.reply(200, card)
+
+        def avatar(self):
+            """/api/avatar?u=<微信号>：真头像，缓存头同 /api/media；没有（含头像库读不出来）404、浏览器记 5 分钟，
+            页面重画列表时不会再问一遍，那时露出字母方块。"""
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            try:
+                uid = wxid_arg(q, "u")
+            except ValueError as e:
+                return self.reply(400, {"error": str(e)})
+            try:
+                got = app.avatar(uid)
+            except sqlite3.Error:
+                got = None
+            if got is None:
+                return self.reply(404, {"error": "没有头像"}, "private, max-age=300")
+            raw, mime = got
+            self.send_response(200)
+            self.media_headers(mime, len(raw))
+            self.wfile.write(raw)
 
         def media(self):
-            """/api/media?k=img|video|sticker|finder|voice|file&p=相对路径或标记&v=thumb|full：
-            解密后的图片、视频缩略图、可拖动的视频、代取的表情、视频号封面、转好的语音，或下载原文件。"""
+            """/api/media?k=img|video|sticker|thumb|finder|voice|file&p=相对路径或标记&v=thumb|full：
+            解密后的图片、视频缩略图、可拖动的视频、代取的表情和链接缩略图、视频号封面、转好的语音，或下载原文件。"""
             q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             if q.get("k") == "channels":  # 下载好的视频号，不用读微信
                 try:
@@ -1087,7 +1228,7 @@ def make_server(config_path: Path, port: int):
                     raise wechat_media.MediaError("未初始化")
                 if q.get("k") == "img":
                     raw, mime = wechat_media.image(msg, q.get("p", ""), q.get("v") == "full", wechat_media.load_key())
-                elif q.get("k") == "sticker":
+                elif q.get("k") in ("sticker", "thumb"):  # 链接卡片的缩略图和表情是同一套取法、同一套规则（spec 4.4）
                     raw, mime = wechat_media.sticker(q.get("p", ""))
                 elif q.get("k") == "finder":
                     raw, mime = wechat_media.finder(msg, q.get("p", ""), q.get("v") == "full")

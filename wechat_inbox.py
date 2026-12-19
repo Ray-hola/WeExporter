@@ -79,7 +79,8 @@ class Inbox:
         self._tls = threading.local()
         self._conns: dict[int, tuple[tuple, sqlite3.Connection]] = {}
         self._has_state_col = False
-        self.version = 0
+        self.version = 0  # 每写一次库加 1（含标已读、收藏）
+        self.rev = 0  # 只数「库里多了消息」：收进新消息、已有的消息第一次进某个组；标已读、标未读、收藏、清理都不动它
         self.recovered = ""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         for other in list(_INSTANCES):
@@ -97,9 +98,9 @@ class Inbox:
                     if old.exists():
                         os.replace(old, broken.with_name(broken.name + suffix))
                 self._open()
-                self.recovered = "收件箱数据库坏了（%s），已改名为 %s 留着，新建了一个空的" % (e, broken.name)
+                self.recovered = "监控记录数据库坏了（%s），已改名为 %s 留着，新建了一个空的" % (e, broken.name)
             else:
-                self.recovered = "收件箱数据库现在写不进去（%s），没动它，先照原样用着" % (getattr(e, "strerror", None) or e)
+                self.recovered = "监控记录数据库现在写不进去（%s），没动它，先照原样用着" % (getattr(e, "strerror", None) or e)
             print(self.recovered, file=sys.stderr)
 
     def close(self) -> None:
@@ -213,8 +214,9 @@ class Inbox:
         """记录进收件箱，返回对这个组是新的消息 id（按传入顺序）：消息别的组早收过、只是第一次进这个组的也算，
         这个组里已有的不算（重复传、重试都不会再返回）。消息已有的只补上这个组，已读、收藏不动。
         read：第一次进收件箱的消息直接算已读（回填用；和插入同一个事务，不会先冒一下未读）。已有的消息不管它，
-        已读跟着消息走：别的组没读的还是没读。"""
-        new = []
+        已读跟着消息走：别的组没读的还是没读。
+        rev：这次有消息或组关系真的写进去了，事务提交之后加 1（一次最多加 1）；写失败回滚了不加。"""
+        new, changed = [], False
         with self._db(write=True) as db:
             for r in records:
                 if not isinstance(r, dict) or not isinstance(r.get("id"), str):
@@ -225,10 +227,15 @@ class Inbox:
                     ts = int(r.get("timestamp") or 0)
                 except (TypeError, ValueError):
                     ts = 0
-                db.execute("INSERT OR IGNORE INTO messages (id, ts, chat_id, record, read, added) VALUES (?, ?, ?, ?, ?, ?)",
-                           (r["id"], ts, chat_id, json.dumps(r, ensure_ascii=False), int(bool(read)), time.time()))
-                if db.execute("INSERT OR IGNORE INTO memberships (msg_id, group_id) VALUES (?, ?)", (r["id"], group_id)).rowcount == 1:
+                inserted = db.execute("INSERT OR IGNORE INTO messages (id, ts, chat_id, record, read, added) VALUES (?, ?, ?, ?, ?, ?)",
+                                      (r["id"], ts, chat_id, json.dumps(r, ensure_ascii=False), int(bool(read)), time.time())).rowcount == 1
+                joined = db.execute("INSERT OR IGNORE INTO memberships (msg_id, group_id) VALUES (?, ?)", (r["id"], group_id)).rowcount == 1
+                if joined:
                     new.append(r["id"])
+                changed = changed or inserted or joined
+        if changed:  # 提交之后才加：页面看到 rev 变了再去读，一定读得到这批
+            with self._lock:  # 上面的写锁已经放开；加在锁里，几个线程同时 add 也不丢
+                self.rev += 1
         return new
 
     def members(self, group_id: str, ids: list) -> set:
@@ -356,6 +363,39 @@ class Inbox:
                            "timestamp": r["latest"], "unread": r["unread"], "last": last})
         return result
 
+    def groups_summary(self, group_ids: list) -> dict:
+        """左栏「全部会话 ▾」要的摘要：{"all": {"last", "unread"}, "groups": [{"id", "last", "unread"}]}，groups 按传入的顺序（没收过消息的组也给）。
+        last 是最新一条（同 chats() 的 last：「全部」的同没按组筛，各组的同按这个组筛）、没有消息是 None；unread 取自 unread_counts。
+        每个组取最新一条的组条件写成按这条消息查 memberships 的 EXISTS，同 chats()：别用 IN (SELECT …)，那样每个组都把整个组的 id 重建一遍。"""
+        counts = self.unread_counts()
+        with self._db() as db:
+            db.execute("BEGIN")  # 几个组看同一个快照，「全部」的最新一条不会和各组的错开
+
+            def latest(group_id):
+                cond, args = ("1", []) if group_id is None else (
+                    "EXISTS (SELECT 1 FROM memberships WHERE msg_id = m.id AND group_id = ?)", [group_id])
+                row = db.execute(f"SELECT * FROM messages m WHERE {cond} ORDER BY m.ts DESC, m.id DESC LIMIT 1", args).fetchone()
+                return self._items(db, [row], group_id)[0] if row else None
+            everything = {"last": latest(None), "unread": counts["all"]}
+            groups = [{"id": gid, "last": latest(gid), "unread": counts.get(gid, 0)} for gid in group_ids]
+        return {"all": everything, "groups": groups}
+
+    def chats_of(self, ids: list) -> list:
+        """这些消息所在的会话 id，去重，按第一次出现的顺序；不在收件箱里的 id 跳过（只读）。"""
+        chat_of = {}
+        with self._db() as db:
+            for part, marks in _chunks(list(ids)):
+                chat_of.update(db.execute(f"SELECT id, chat_id FROM messages WHERE id IN ({marks})", part).fetchall())
+        return list(dict.fromkeys(chat_of[i] for i in ids if i in chat_of))
+
+    def chat_unread(self, chat_ids: list) -> dict:
+        """{会话 id: 这个会话现在的未读数}，传进来的每个都有，没有未读的是 0。不分组：这个会话所有组里的未读都算（同 unread_counts 的 all）。"""
+        found = {chat: 0 for chat in chat_ids}
+        with self._db() as db:
+            for part, marks in _chunks(list(found)):  # 先去了重再分批：同一个会话不会跨两批算两遍
+                found.update(db.execute(f"SELECT chat_id, COUNT(*) FROM messages WHERE read = 0 AND chat_id IN ({marks}) GROUP BY chat_id", part).fetchall())
+        return found
+
     def _items(self, db, rows: list, group_id) -> list:
         """记录 + read、starred、groups、deliveries。投递结果：看某个组给这个组的加上手动发送的；「全部」里是所有的；
         同一目的地都只留最新一次（按写入先后）。每个投递带 state，空的（旧版的行）按 ok 补成 sent / failed；
@@ -394,7 +434,7 @@ class Inbox:
     def star(self, msg_id: str, on: bool) -> None:
         with self._db(write=True) as db:
             if db.execute("UPDATE messages SET starred = ? WHERE id = ?", (int(bool(on)), msg_id)).rowcount == 0:
-                raise ValueError("消息不在收件箱里")
+                raise ValueError("这条消息不在监控记录里")
 
     def unread_total(self) -> int:
         """总未读数（同一条在几个组里只算一次）。"""

@@ -1,28 +1,35 @@
-// 记录页右边的消息流：已读到的消息画成微信式的聊天：旧的在上、新的在下，隔 5 分钟以上插一条时间，别人的白气泡在左、自己的绿气泡在右，
+// 消息流（监控页右边、会话页右边）：消息画成微信式的聊天：旧的在上、新的在下，隔 5 分钟以上插一条时间，别人的白气泡在左、自己的绿气泡在右，
 // 链接、文件、语音、视频号这些是微信式卡片；悬停出工具条（收藏、发到…、原文、看上下文），右键是「复制」加同样几项；收藏过的旁边一颗星，发送失败的一个红感叹号。
-// Keyed DOM 增量对账：没变的消息 <li>（及其内部已解码的 <img>、正在播放的语音）跨轮询原地复用，不闪烁不重置。
-// 不碰记录页的状态：收藏、发到… 交给调用方（opts.onAction），发送时的本地改动计数由调用方给（openSend 的 mutate）
-import {byId, el, svgEl, api, toast, state, webUrl, foldToggle, isLong, avatarNode, fileCardNode, fmtBytes, setupFlags} from "./core.js";
-import {linkify, mediaNode, linkGlyphSvg} from "./history.js";
+// 会话页用只读模式（opts.readonly）：没有未读、星、红感叹号，工具条只有「原文」，搜索结果多「看上下文」。
+// Keyed DOM 增量对账（keyed.js 的 reconcileChildren）：没变的消息 <li>（及其内部已解码的 <img>、正在播放的语音）跨轮询原地复用，不闪烁不重置。
+// 不碰调用方的状态：收藏、发到… 交给调用方（opts.onAction），发送时的本地改动计数由调用方给（openSend 的 mutate）
+import {byId, el, svgEl, api, toast, state, webUrl, foldToggle, isLong, avatarNode, fileCardNode, fmtBytes, setupFlags, isSelf} from "./core.js";
+import {linkify, highlight, mediaNode, linkGlyphSvg} from "./media.js";
+import {fitImage, fitSticker, thumbToken} from "./fit.js";
 import {destKind} from "./destinations.js";
 import {openMenu} from "./menu.js";
 import {needsStamp, stampLabel} from "./stamps.js";
+import {reconcileChildren} from "./keyed.js";
 
-// 每个容器各记一份：scope 换了（换会话、组、视图）就全部重建；blocks 是块 key → entry，stamps 是块 key → 它上方的时间条
+// 每个容器各记一份：scope 换了（换会话、组、视图）就全部重建；blocks 是块 key → entry，stamps 是块 key → 它上方的时间条。
+// me：画这些块时认出的自己（state.me.id）；认出来了、重新提取密钥后忘了，左右和头像都要变，也全部重建
 const views = new WeakMap();
 
 /* ---------- 画流 ---------- */
 // items：已加载的消息（旧的在前）。opts：
-//   mixed：「全部」流（好几个会话混在一起，名字行写「会话名 · 发送人」）；scope：换了就不复用旧的元素；focus：高亮的那条消息 id
-//   onAction(kind, block)：「收藏」（"star"）、「发到…」（"send"，红感叹号也是）；block 是 {key, parts, newest}，parts 是这一块的消息
+//   mixed：「全部」流、搜索结果（好几个会话混在一起，名字行写「会话名 · 发送人」）；scope：换了就不复用旧的元素；focus：高亮的那条消息 id
+//   readonly：只读（会话页：微信里的聊天记录，没有已读、收藏、投递）：不画未读标记、星、红感叹号，工具条只有「原文」（有网址才有），右键「复制」「原文」
+//   search：搜的关键词，正文、卡片、引用里高亮；只读时有它才多「看上下文」（监控页一直有）
+//   onAction(kind, block)：「收藏」（"star"）、「发到…」（"send"，红感叹号也是）、右键「标为未读」（"unread"）；block 是 {key, parts, newest}，parts 是这一块的消息
 //   onBlockAdded(li)、onBlockRemoved(li)：块元素放进流里、从流里拿走；onBlockChanged(li)：复用的块 data-unread 变了
 // 每块是 li.msg：data-ids 是这块的消息 id（空格分开），data-unread 是还有没有未读
 export function renderStream(container, items, opts) {
   let view = views.get(container);
-  if (!view) views.set(container, view = {scope: null, blocks: new Map(), stamps: new Map(), opts});
+  if (!view) views.set(container, view = {scope: null, me: "", blocks: new Map(), stamps: new Map(), opts});
   view.opts = opts;
-  if (opts.scope !== view.scope) {
+  if (opts.scope !== view.scope || state.me.id !== view.me) {
     view.scope = opts.scope;
+    view.me = state.me.id;
     view.blocks.clear();
     view.stamps.clear();
   }
@@ -41,9 +48,9 @@ export function renderStream(container, items, opts) {
     prev = b.newest.timestamp;
 
     const contentSig = blockContentSig(b);
-    const dlvSig = blockDlvSig(b);
-    const unread = b.parts.some((m) => !m.read);
-    const starred = b.parts.some((m) => Boolean(m.starred));
+    const dlvSig = opts.readonly ? "" : blockDlvSig(b);
+    const unread = !opts.readonly && b.parts.some((m) => !m.read);
+    const starred = !opts.readonly && b.parts.some((m) => Boolean(m.starred));
     const focused = Boolean(opts.focus && b.parts.some((m) => m.id === opts.focus));
 
     let entry = view.blocks.get(b.key);
@@ -116,24 +123,6 @@ const blockDlvSig = (b) => b.parts.flatMap((m) => m.deliveries ?? [])
 // 这块的原文网址：正文里的、卡片里的，第一个 http(s) 的
 const blockUrl = (b) => [...b.parts.flatMap((m) => (m.links ?? []).map((l) => l.url)), ...b.parts.map((m) => m[m.type]?.url)].map(webUrl).find(Boolean) || "";
 
-// 按 desired 的先后对齐容器的子元素：不要了的就地删掉，留着的只在位置真的变了时才挪。
-// 挪 = 拿下来再插回去，会丢掉里面的键盘焦点、选中的字，所以上面拼进一页更早的、原来最上面那条时间条不要了，也只是在前面插、就地删，不把下面整排往后挪
-function reconcileChildren(container, desired) {
-  const keep = new Set(desired);
-  const drop = (node) => {
-    const next = node.nextSibling;
-    node.remove();
-    return next;
-  };
-  let cursor = container.firstChild;
-  for (const node of desired) {
-    while (cursor && !keep.has(cursor)) cursor = drop(cursor);
-    if (cursor === node) cursor = cursor.nextSibling;
-    else container.insertBefore(node, cursor);
-  }
-  while (cursor) cursor = drop(cursor);
-}
-
 function syncUnread(li, unread) {
   li.dataset.unread = String(unread);
   const col = li.querySelector(".wx-msg-col");
@@ -143,11 +132,14 @@ function syncUnread(li, unread) {
 }
 
 /* ---------- 一块：头像、名字行、气泡和卡片、旁边的星和红感叹号、悬停工具条 ---------- */
-// 画好放在 entry.li
+// 真头像用谁的微信号：自己的用 me.id，群里用发送人的，一对一（还有公众号、文件传输助手）用会话的
+const avatarId = (m, isOut) => (isOut ? state.me.id : m.chat?.kind === "group" ? m.sender?.id : m.chat?.id) || "";
+
+// 画好放在 entry.li。自己发的（isSelf：按 /api/me 认出的微信号，认不出时谁都不算）在右边
 function buildBlockRow(entry, view) {
   const {block: b} = entry;
   const m0 = b.parts[0];
-  const isOut = m0.sender?.name === "我";
+  const isOut = isSelf(m0.sender);
   const li = entry.li = el("li", "msg wx-msg");
   li.dataset.ids = b.parts.map((m) => m.id).join(" ");
   li.dataset.ts = String(b.newest.timestamp);
@@ -163,12 +155,14 @@ function buildBlockRow(entry, view) {
   const name = nameLine(m0, view.opts.mixed, isOut);
   if (name) col.append(el("div", "wx-msg-name", name));
   const partsWrap = el("div", "wx-parts");
-  for (const m of b.parts) partsWrap.append(partNode(m));
+  for (const m of b.parts) partsWrap.append(partNode(m, view.opts.search || "", Boolean(view.opts.readonly)));
   col.append(partsWrap);
 
   const side = el("div", "wx-msg-side");
-  side.append(el("span", "wx-marks"), toolsNode(entry, view));
-  li.append(avatarNode(senderLabel, avatarKind, {small: true}), col, side);
+  side.append(el("span", "wx-marks"));
+  const tools = toolsNode(entry, view);
+  if (tools) side.append(tools);
+  li.append(avatarNode(senderLabel, avatarKind, {small: true, id: avatarId(m0, isOut)}), col, side);
   syncMarks(entry, view);
   li.addEventListener("contextmenu", (event) => toolsMenu(event, entry, view));
 }
@@ -190,8 +184,9 @@ function failures(b) {
   return [...out.values()];
 }
 
-// 旁边的标记跟着收藏、投递变：收藏过的一颗星；发送失败的一个红感叹号（点开就是「发到…」，对话框顶上写原因）；工具条上「收藏」换成「取消收藏」
+// 旁边的标记跟着收藏、投递变：收藏过的一颗星；发送失败的一个红感叹号（点开就是「发到…」，对话框顶上写原因）；工具条上「收藏」换成「取消收藏」。只读的都没有
 function syncMarks(entry, view) {
+  if (view.opts.readonly) return;
   const marks = entry.li.querySelector(".wx-marks");
   const nodes = [];
   if (entry.starred) {
@@ -218,24 +213,34 @@ function syncMarks(entry, view) {
   star.setAttribute("aria-label", text);
 }
 
-// 工具条和右键菜单的几项：收藏（收藏过的写「取消收藏」）、发到…、原文（有网址才有）、看上下文（去联系人页看这个会话、定位到这一条）
+// 工具条和右键菜单的几项：收藏（收藏过的写「取消收藏」）、发到…、原文（有网址才有）、看上下文（去会话页看这个会话、定位到这一条）。
+// 只读的只有原文，搜索结果再加看上下文
 function toolItems(entry, view) {
+  const {readonly, search} = view.opts;
   const act = (kind) => () => view.opts.onAction(kind, entry.block);
   const {chat, timestamp} = entry.block.newest;
   return [
-    {act: "star", text: entry.starred ? "取消收藏" : "收藏", run: act("star")},
-    {act: "send", text: "发到…", run: act("send")},
+    !readonly && {act: "star", text: entry.starred ? "取消收藏" : "收藏", run: act("star")},
+    !readonly && {act: "send", text: "发到…", run: act("send")},
     entry.url && {act: "open", text: "原文", href: entry.url},
-    {act: "context", text: "看上下文", run: () => { location.hash = `#contacts?chat=${encodeURIComponent(chat?.id || chat?.name || "")}&at=${timestamp}`; }},
+    (!readonly || search) && {act: "context", text: "看上下文", run: () => go(`#chats?chat=${encodeURIComponent(chat?.id || chat?.name || "")}&at=${timestamp}`)},
   ].filter(Boolean);
 }
 
-// 悬停（或键盘移进来）才看得见的小工具条；「原文」是真链接（新标签页、默认浏览器打开）
+// 换地址；和现在的一样（「看上下文」进来后在这个会话里搜，又点回同一条）不会有 hashchange，自己补一个，照样重新打开
+function go(hash) {
+  if (location.hash === hash) dispatchEvent(new HashChangeEvent("hashchange"));
+  else location.hash = hash;
+}
+
+// 悬停（或键盘移进来）才看得见的小工具条；「原文」是真链接（新标签页、默认浏览器打开）。一项都没有（只读、没有网址）就不放
 function toolsNode(entry, view) {
+  const items = toolItems(entry, view);
+  if (!items.length) return null;
   const bar = el("div", "wx-msg-tools");
   bar.setAttribute("role", "group");
   bar.setAttribute("aria-label", "这条消息");
-  for (const item of toolItems(entry, view)) {
+  for (const item of items) {
     const node = el(item.href ? "a" : "button", "wx-tool");
     if (item.href) Object.assign(node, {href: item.href, target: "_blank", rel: "noopener noreferrer"});
     else {
@@ -251,8 +256,8 @@ function toolsNode(entry, view) {
   return bar;
 }
 
-// 右键一块：「复制」+ 工具条那几项的浮层菜单（「原文」点工具条上那个链接）。键盘（菜单键、Shift+F10）打开的没有鼠标位置：放在这块左上。
-// 选着字、点在链接或图片上的不管：让浏览器自己的菜单出来（拷贝、拷贝链接、拷贝图片）
+// 右键一块：「复制」+ 工具条那几项的浮层菜单（「原文」点工具条上那个链接），读过的块（不是只读）最后多「标为未读」。
+// 键盘（菜单键、Shift+F10）打开的没有鼠标位置：放在这块左上。选着字、点在链接或图片上的不管：让浏览器自己的菜单出来（拷贝、拷贝链接、拷贝图片）
 function toolsMenu(event, entry, view) {
   if (!getSelection().isCollapsed || event.target.closest("a[href], img")) return;
   event.preventDefault();
@@ -260,6 +265,7 @@ function toolsMenu(event, entry, view) {
   const items = toolItems(entry, view).map((item) => ({text: item.text,
     run: item.href ? () => entry.li.querySelector(".wx-tool[data-act=open]").click() : item.run}));
   items.unshift({text: "复制", run: () => copyBlock(entry.block)});
+  if (!view.opts.readonly && !entry.unread) items.push({text: "标为未读", run: () => view.opts.onAction("unread", entry.block)});
   openMenu(items, event.clientX || r.left + 48, event.clientY || r.top + 8, {from: event.target.closest("a, button"), label: "这条消息"});
 }
 
@@ -308,7 +314,8 @@ function parseFileFallback(text) {
 // 控制台取文件的地址里带着种类（k）和 token（p）
 const mediaQuery = (m) => new URLSearchParams((m.media?.url || "").split("?")[1] || "");
 
-function partNode(m) {
+// kw：搜的关键词，正文、文件名、卡片标题和摘要、引用里高亮（没有就是空串）；readonly：只读的不写控制台自己的状态（视频号下载）
+function partNode(m, kw, readonly) {
   const part = el("div", "part");
   part.dataset.id = m.id;
   part.dataset.type = m.type || "";
@@ -325,7 +332,9 @@ function partNode(m) {
     const q = mediaQuery(m);
     const href = q.get("k") === "file" && q.get("p") ? m.media.url : "";
     const bare = el("div", "wx-bubble bare");
-    bare.append(fileCardNode({name, sizeText, href, ext}));
+    const card = fileCardNode({name, sizeText, href, ext});
+    if (kw) card.querySelector(".wx-file-name").replaceChildren(...highlight(name, kw));
+    bare.append(card);
     part.append(bare);
     if (!href && m.media?.available === false) {
       const absent = mediaNode("absent", "file");
@@ -337,32 +346,34 @@ function partNode(m) {
     part.append(bubble);
     if (m.voice?.transcript) {
       const said = el("div", "wx-bubble");
-      said.append(richTextNode(m.voice.transcript, "voice:" + m.id));
+      said.append(richTextNode(m.voice.transcript, "voice:" + m.id, kw));
       part.append(said);
     }
   } else if (m.type === "channels" || m.type === "channels_live") {
     const cover = mediaFor(m, null);
-    const [card, note] = channelsCard(m, cover);
+    const [card, note] = channelsCard(m, cover, kw);
     const bare = el("div", "wx-bubble bare");
     bare.append(card);
     part.append(bare);
     if (note) part.append(note);
   } else if (CARDS.has(m.type)) {
     const bare = el("div", "wx-bubble bare");
-    bare.append(linkCard(m));
+    bare.append(linkCard(m, kw));
     part.append(bare);
   } else if (m.type === "quote" && m.quote) {
     const replyText = m.quote.reply || (m.text || "").split("\n  ↳ ")[0] || "";
     const bubble = el("div", "wx-bubble");
-    bubble.append(richTextNode(replyText, "text:" + m.id));
+    bubble.append(richTextNode(replyText, "text:" + m.id, kw));
     part.append(bubble);
     const q = m.quote.quoted;
     if (q?.text || q?.sender) {
-      part.append(el("div", "wx-quote", (q.sender ? `${q.sender}：` : "") + (q.text || "")));
+      const quote = el("div", "wx-quote");
+      quote.append(...highlight((q.sender ? `${q.sender}：` : "") + (q.text || ""), kw));
+      part.append(quote);
     }
   } else if (THUMB_ONLY.has(m.type)) {
     const fallbackBubble = el("div", "wx-bubble");
-    const text = textNode(m);
+    const text = textNode(m, kw);
     fallbackBubble.append(text);
     const media = mediaFor(m, fallbackBubble);
     if (media) {
@@ -376,15 +387,16 @@ function partNode(m) {
     }
   } else {
     const bubble = el("div", "wx-bubble");
-    const text = textNode(m);
+    const text = textNode(m, kw);
     bubble.append(text);
     const media = mediaFor(m, text);
     if (media) bubble.append(media);
     part.append(bubble);
   }
 
-  // 正文里的视频号分享链接：下载状态，点进视频号页（要登录的直接去「设置 → 账号」）
-  if (m.links?.some((l) => l.kind === "channels")) {
+  // 正文里的视频号分享链接：下载状态，点进视频号页（要登录的直接去「设置 → 账号」）。
+  // 状态（channels_state）是 /api/inbox 按下载任务加的，会话页读的 /api/messages 没有：只读的不写这一行，免得一律写成「未下载」
+  if (!readonly && m.links?.some((l) => l.kind === "channels")) {
     const st = el("a", "ch-state", "视频号下载：" + (m.channels_state || "未下载"));
     st.href = m.channels_state === "要登录" ? "#settings/account" : "#channels";
     st.dataset.state = m.channels_state || "";
@@ -393,7 +405,16 @@ function partNode(m) {
   return part;
 }
 
-// 图片、视频、文件、表情、视频号封面：交给查询历史那套缩略图
+// 记录里带了缩略图宽高的（media.width / height，整数像素）：图片、视频等比缩进 220×220（细长的短边 60、裁掉多的），表情缩进 132×120；
+// 视频号封面照旧固定 68×90；没带的（旧记录）照第一阶段 160px 高
+function frameOf(m) {
+  const {width: w, height: h} = m.media ?? {};
+  if (!(Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0)) return null;
+  if (m.type === "image" || m.type === "video") return fitImage(w, h);
+  return m.type === "emoji" ? fitSticker(w, h) : null;
+}
+
+// 图片、视频、文件、表情、视频号封面：交给 media.js 那套缩略图
 function mediaFor(m, textContainer) {
   const media = m.media;
   if (!media) return null;
@@ -402,7 +423,7 @@ function mediaFor(m, textContainer) {
     const absent = {image: "img", video: "video", file: "file"}[media.kind];
     return media.available === false && absent ? mediaNode("absent", absent) || null : null;
   }
-  const node = mediaNode(q.get("k"), q.get("p"), textContainer) || null;
+  const node = mediaNode(q.get("k"), q.get("p"), textContainer, frameOf(m)) || null;
   if (node && textContainer && THUMB_ONLY.has(m.type)) {
     textContainer.hidden = true;
     node.querySelector?.("img")?.addEventListener("error", () => { textContainer.hidden = false; });
@@ -442,17 +463,17 @@ function voiceNode(m) {
   return button;
 }
 
-function richTextNode(text, foldKey) {
+function richTextNode(text, foldKey, kw = "") {
   const body = el("p", "body");
-  body.append(...linkify(text, ""));
+  body.append(...linkify(text, kw));
   if (!isLong(text)) return body;
   const wrap = el("div", "fold");
   wrap.append(body, foldToggle(wrap, foldKey, "fold-toggle", ["展开全文", "收起"]));
   return wrap;
 }
 
-function textNode(m) {
-  return richTextNode(m.text || "", "text:" + m.id);
+function textNode(m, kw) {
+  return richTextNode(m.text || "", "text:" + m.id, kw);
 }
 
 // 链接、小程序、笔记：微信式卡片，标题最多两行，下面摘要 + 右边缩略图位，底部细线下写来源；不写网址
@@ -468,32 +489,52 @@ const cardTitle = (m) => {
   return d.title || d.source || d.app_name || plainLine(m.text) || CARD_NAMES[m.type];
 };
 
-function linkCard(m) {
+function linkCard(m, kw) {
   const d = m[m.type] || {};
   const url = cardUrl(m);
   const card = el(url ? "a" : "div", "card wx-link-card");
   if (url) Object.assign(card, {href: url, target: "_blank", rel: "noopener noreferrer"});
-  card.append(el("span", "card-title", cardTitle(m)));
+  card.append(marked("card-title", cardTitle(m), kw));
   const mid = el("div", "card-mid");
   const desc = (d.description || "").replace(URLS_RE, "").trim();
-  if (desc) mid.append(el("span", "card-desc", desc));
-  mid.append(linkGlyphSvg());
+  if (desc) mid.append(marked("card-desc", desc, kw));
+  mid.append(webUrl(d.thumb_url) ? cardThumb(d.thumb_url) : linkGlyphSvg());
   card.append(mid);
   card.append(el("span", "card-source", d.source || d.app_name || (m.type === "miniprogram" ? "微信小程序" : m.type === "note" ? "笔记" : "网页链接")));
   return card;
 }
 
+// 卡片右边的缩略图位：记录带 thumb_url 的（链接、音乐、名片）放 48×48 的缩略图，后端代取（/api/media?k=thumb，令牌见 fit.js，同表情的规则）；
+// 没带的、取不到的是链接图标
+function cardThumb(url) {
+  const img = el("img", "card-thumb");
+  img.alt = "";
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.width = img.height = 48;
+  img.addEventListener("error", () => img.replaceWith(linkGlyphSvg()));
+  img.src = `/api/media?k=thumb&p=${thumbToken(url)}`;
+  return img;
+}
+
 const duration = (sec) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
 
+// 一段字（卡片标题、摘要）：关键词高亮
+function marked(cls, text, kw) {
+  const node = el("span", cls);
+  node.append(...highlight(text, kw));
+  return node;
+}
+
 // 视频号卡片：封面、作者、文案、时长。聊天里的卡片没有分享链接，下载不了（视频号页能下的是分享链接）
-function channelsCard(m, cover) {
+function channelsCard(m, cover, kw) {
   const c = m[m.type] || {};
   const card = el("div", "card channels-card");
   const grid = el("div", "card-body-grid");
   if (cover) grid.append(cover);
   const text = el("div", "card-text");
-  text.append(el("span", "card-title", c.author || "视频号"));
-  if (c.description) text.append(el("span", "card-desc", c.description));
+  text.append(marked("card-title", c.author || "视频号", kw));
+  if (c.description) text.append(marked("card-desc", c.description, kw));
   grid.append(text);
   card.append(grid);
   const bits = [m.type === "channels_live" ? "视频号直播" : "视频号"];

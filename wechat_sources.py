@@ -1,5 +1,5 @@
 """来源层：控制台从哪儿取消息。现在只有本机微信（WeChatSource，包住 wechat_pipeline 和 wechat_cli_plus 的结构化模式）；
-监控取增量、回填取历史、导出和查询历史都经它取。按组过滤（passes）也放这里，监控、回填、导出共用这一个。
+监控取增量、回填取历史、导出和会话页都经它取。按组过滤（passes）也放这里，监控、回填、导出共用这一个。
 
 时间：记录的 timestamp（Unix 秒）是唯一真相；按天切窗、给页面看的时间一律台北时间（wechat_records.TAIPEI）。
 只有传给上游 wechat-cli 的 --start-time / --end-time 按本机时区写（上游这么读）。
@@ -212,10 +212,11 @@ class WeChatSource:
         nxt["hashes"] = (cursor["hashes"] + new_hashes)[-HASHES_MAX:]
         return fresh, nxt
 
-    # ---- 查询历史、导出 ----
+    # ---- 会话页、导出 ----
     def query(self, display: bool = False, **kwargs) -> tuple:
         """(标题, 消息列表)，参数原样转给 pipeline.query_messages。display=False：结构化记录（导出 JSON、/api/messages）；
-        display=True：查询历史页的「行 + 媒体标记」，每行的时间（上游给的是本机时区）换成台北时间。"""
+        display=True：「行 + 媒体标记」的展示行（原来给查询历史页；会话页现在读 display=False 的结构化记录，这一路目前只有测试在用），
+        每行的时间（上游给的是本机时区）换成台北时间。"""
         if not display:
             return pipeline.query_messages(self.cli_bin, **kwargs, records=True)
         title, msgs = pipeline.query_messages(self.cli_bin, **kwargs, media=True)
@@ -227,7 +228,8 @@ def default_source(cli_bin: str) -> WeChatSource:
 
 
 def _to_taipei(message: dict) -> dict:
-    """查询历史页的一行：时间从本机时区换成台北（精度不变），raw 开头的 [时间] 跟着换。认不出时间的原样给。"""
+    """「行」形式的一条（display=True 的查询、导出 txt / md 都用，见 weexporter_web.App.export）：时间从本机时区换成台北（精度不变），
+    raw 开头的 [时间] 跟着换。认不出时间的原样给。"""
     old = message.get("time") or ""
     stamp = line_time(old)
     if not stamp:

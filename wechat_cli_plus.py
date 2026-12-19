@@ -320,9 +320,17 @@ def _card_fields(kind: int, app, root) -> dict:
     """卡片消息（类型 49）里各类的字段。"""
     title = _clean(app.findtext("title"))
     if kind in (3, 4, 5) or kind not in CARD_TYPES:
-        return {"title": title, "description": _clean(app.findtext("des")), "url": (app.findtext("url") or "").strip(),
-                "source": _clean(app.findtext("sourcedisplayname") or app.findtext(".//mmreader/category/name")
-                                 or app.findtext("appinfo/appname"))}
+        out = {"title": title, "description": _clean(app.findtext("des")), "url": (app.findtext("url") or "").strip(),
+               "source": _clean(app.findtext("sourcedisplayname") or app.findtext(".//mmreader/category/name")
+                                or app.findtext("appinfo/appname"))}
+        # 缩略图：先 thumburl；没有或不合规就取 appmsg 下任何层级的 coverpicimageurl（真库里多数链接卡片只有它，thumburl 只有一成）。
+        # 两个都要过 sticker_allowed：页面经 /api/media?k=thumb 代取，只认腾讯的域名；别的不写
+        for tag in ("thumburl", ".//coverpicimageurl"):
+            thumb = (app.findtext(tag) or "").strip()
+            if thumb and wechat_media.sticker_allowed(thumb):
+                out["thumb_url"] = thumb
+                break
+        return out
     if kind in (6, 74):
         return {"name": title, "size": _int(app.findtext("appattach/totallen")),
                 "ext": _clean(app.findtext("appattach/fileext"))}
@@ -440,6 +448,38 @@ def structure(base: int, sub: int, body: str) -> tuple:
     return name, detail, 0
 
 
+# 缩略图宽高在消息 XML 里的位置：基础类型 → (元素路径, 宽高放在属性还是子元素文字里, 宽的名字, 高的名字)。
+# 四条路径都在 2026-12-18 的真微信库上核实过（每类最新的 50 条、视频号 80 条，九成以上有正整数宽高，见 spec 4.3）；微信改了写法只改这一张表。
+DIM_SOURCES = {
+    3: (".//img", "attr", "cdnthumbwidth", "cdnthumbheight"),  # 图片
+    43: (".//videomsg", "attr", "cdnthumbwidth", "cdnthumbheight"),  # 视频
+    47: (".//emoji", "attr", "width", "height"),  # 表情
+    49: (".//finderFeed/mediaList/media", "text", "width", "height"),  # 视频号封面（第一个 media）
+}
+DIM_VALUE = re.compile(r"[0-9]{1,5}")
+DIM_MAX = 10000
+
+
+def media_dims(base: int, body: str):
+    """图片、视频、表情、视频号封面的缩略图宽高 (宽, 高)，页面据此先定好框；读不到、不合法（不是 1–10000 的整数）、
+    XML 不安全都是 None，从不抛。逐条消息都会调，只解析一次（_parse 有缓存，structure 刚解析过同一段）。"""
+    source = DIM_SOURCES.get(base)
+    if source is None or not body or UNSAFE.search(body):
+        return None
+    try:
+        root = _parse(body)
+        node = None if root is None else root.find(source[0])
+        if node is None:
+            return None
+        get = node.get if source[1] == "attr" else node.findtext
+        dims = [(get(name) or "").strip() for name in source[2:]]
+    except Exception:
+        return None
+    if not all(DIM_VALUE.fullmatch(d) and 1 <= int(d) <= DIM_MAX for d in dims):
+        return None
+    return int(dims[0]), int(dims[1])
+
+
 def links_of(detail: dict, text: str) -> list:
     """卡片里的链接、合并转发里的链接、正文里的链接；公众号文章去掉跟踪参数，同一个只留一次。"""
     found = {}
@@ -515,6 +555,9 @@ def build_record(messages, row, ctx, names, id_to_username, display_name_fn, lin
         record[kind] = detail
     if media:
         record["media"] = {"kind": MEDIA_NAMES.get(media["k"], media["k"]), "available": bool(media["p"]), "_ref": media}
+        dims = media_dims(base, body)
+        if dims:
+            record["media"]["width"], record["media"]["height"] = dims
     return record
 
 

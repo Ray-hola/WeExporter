@@ -230,7 +230,7 @@ class Sender:
             if ids:
                 self.inbox.record_delivery(ids, b["group_id"], [dict(result)])
         except Exception as e:  # noqa: BLE001
-            self._log("error", "%s · 收件箱记投递结果失败：%s" % (result["name"], type(e).__name__))
+            self._log("error", "%s · 监控记录记投递结果失败：%s" % (result["name"], type(e).__name__))
 
     # —— 维护 ——
 

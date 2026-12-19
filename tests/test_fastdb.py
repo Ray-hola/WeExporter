@@ -416,6 +416,42 @@ if core is not None and real_venv_cli.is_file() and os.path.samefile(real_venv_c
                             env={**os.environ, "WECHAT_CLI_CONFIG": str(cfg_path)})
     check("进程内 search 命中 WAL 增量新消息", srch["count"] == 1 and "WAL 增量新消息" in srch["results"][0], srch)
 
+    # 联系人页用的两个口子：解开后的库路径（db_path）、本机登录的微信号（self_username）；账号目录名 wxid_me_1a2b → 微信号 wxid_me
+    import wechat_contacts
+    from wechat_fixtures import make_contact_db, make_head_db, JPEG, LISTED_IDS
+    e3 = tmpdir()
+    e3_db = e3 / "wxid_me_1a2b" / "db_storage"
+    plain_c, plain_h = e3 / "plain_contact.db", e3 / "plain_head.db"
+    make_contact_db(plain_c)
+    make_head_db(plain_h)
+    for plain, rel in ((plain_c, "contact/contact.db"), (plain_h, "head_image/head_image.db")):
+        raw = bytearray(plain.read_bytes())
+        raw[20] = fdb.RESERVE_SZ  # 页尾预留 80 字节（同 init_reserved_sqlite）：先改头、再 VACUUM 重排，加密才对得上
+        plain.write_bytes(bytes(raw))
+        with sqlite3.connect(plain) as conn:
+            conn.execute("VACUUM")
+        encrypt_sqlite_file(plain, e3_db / rel)
+    (e3 / "keys.json").write_text(json.dumps({"contact/contact.db": {"enc_key": ENC_HEX}, "head_image/head_image.db": {"enc_key": ENC_HEX}}))
+    (e3 / "config.json").write_text(json.dumps({"db_dir": str(e3_db), "keys_file": str(e3 / "keys.json"), "decrypted_dir": str(e3 / "decrypted")}))
+    saved_cfg = os.environ.get("WECHAT_CLI_CONFIG")
+    try:
+        os.environ["WECHAT_CLI_CONFIG"] = str(e3 / "config.json")
+        cli = str(real_venv_cli)
+        got_contact, got_head = pipeline.wechat_db(cli, "contact/contact.db"), pipeline.wechat_db(cli, "head_image/head_image.db")
+        check("进程内：wechat_db 给出解开后的库，联系人和头像都读得出",
+              bool(got_contact) and bool(got_head) and len(wechat_contacts.load(got_contact)) == len(LISTED_IDS)
+              and wechat_contacts.avatar(got_head, "wxid_a") == (JPEG, "image/jpeg"), (got_contact, got_head))
+        check("进程内：自己的微信号取自账号目录名", pipeline.self_username(cli) == "wxid_me", pipeline.self_username(cli))
+        check("进程内：库不在密钥里是 None", pipeline.wechat_db(cli, "nope/nope.db") is None, None)
+        os.environ["WECHAT_CLI_CONFIG"] = str(e3 / "no-such-config.json")
+        check("进程内：配置读不到，wechat_db 是 None、self_username 是空串，不抛",
+              pipeline.wechat_db(cli, "contact/contact.db") is None and pipeline.self_username(cli) == "", None)
+    finally:
+        if saved_cfg is None:
+            os.environ.pop("WECHAT_CLI_CONFIG", None)
+        else:
+            os.environ["WECHAT_CLI_CONFIG"] = saved_cfg
+
 # ---------- 5. 基准测速对比（整库重解 vs FastDBCache WAL 增量，以及子进程 vs 进程内） ----------
 bench_dir = tmpdir()
 bench_plain = bench_dir / "bench_plain.db"

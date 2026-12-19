@@ -254,7 +254,7 @@ html[data-host="macos"] .wx-rail { padding-top: 46px; }
 }
 
 .wx-nav { display: contents; }
-#nav-records { order: 2; }
+#nav-chats { order: 2; }
 #nav-contacts { order: 3; }
 #nav-monitor { order: 4; }
 #nav-channels { order: 5; }
@@ -371,7 +371,6 @@ html[data-host="macos"] .wx-rail { padding-top: 46px; }
 :is(.row-button[aria-current="true"], .row-button[aria-current="page"], .pick:has(input:checked)) :is(.row-sub, .pick-sub, .wx-row-time, .pick-time) {
   color: color-mix(in srgb, var(--wx-on-accent) 80%, transparent);
 }
-:is(.row-button[aria-current="true"], .row-button[aria-current="page"], .pick:has(input:checked)) .live-dot { background: var(--wx-on-accent); }
 :is(.row-button[aria-current="true"], .row-button[aria-current="page"], .pick:has(input:checked)) .wx-avatar {
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--wx-on-accent) 45%, transparent);
 }
@@ -391,6 +390,9 @@ html[data-host="macos"] .wx-rail { padding-top: 46px; }
 .wx-avatar[data-hue="6"] { background: var(--wx-hue-6); }
 .wx-avatar[data-hue="7"] { background: var(--wx-hue-7); }
 .wx-avatar .wx-glyph-ink { stroke: var(--wx-hue-0); }   /* 文件传输助手、全部：白文件夹上的绿箭头，就是头像的底色 */
+/* 真头像（core.js 的 avatarNode 给了微信号时）：盖住字母方块，同样大小、同样圆角；取不到就拿掉，露出方块。
+   自己垫一层不透明的底：透明的 PNG 头像不透出下面的字母 */
+.wx-avatar-img { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: inherit; object-fit: cover; background: var(--wx-card-bg); }
 
 .wx-avatar-badge {
   position: absolute; top: -5px; right: -5px; box-shadow: 0 0 0 1.5px var(--wx-list-bg); pointer-events: none;
@@ -415,7 +417,6 @@ html[data-host="macos"] .wx-rail { padding-top: 46px; }
   flex: 1; min-width: 0; font-size: var(--wx-fs-2); color: var(--wx-text-2);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.live-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--wx-accent); }
 
 /* ---------- 第三栏：聊天与内容画布 ---------- */
 .wx-chat-col, .wx-settings-col {
@@ -472,25 +473,19 @@ html[data-host="macos"] .wx-rail { padding-top: 46px; }
   color: var(--wx-red); font-size: var(--wx-fs-2); overflow-wrap: anywhere;
 }
 
-/* ---------- 微信聊天消息画布（记录 & 联系人共用） ---------- */
+/* ---------- 微信聊天消息画布（记录 & 会话共用） ---------- */
 .wx-chat-scroll {
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   padding: 16px 22px 28px; background: var(--wx-pane-bg);
 }
-.more-row { display: flex; justify-content: center; padding: 8px 0 12px; }
-.more-row:has(.btn[hidden]) { display: none; }
 
 .wx-stream { display: flex; flex-direction: column; gap: 14px; }
 .wx-stream > li { padding: 0; border: 0; }
 
-/* 居中的时间分隔与系统提示 */
-.wx-stream > li.day, .wx-time-pill {
+/* 居中的时间分隔 */
+.wx-time-pill {
   align-self: center; padding: 2px 10px; color: var(--wx-text-3);
   font-size: var(--wx-fs-3); font-weight: 400; text-align: center; user-select: none;
-}
-.wx-stream > li.wx-sys-msg {
-  align-self: center; max-width: 78%; padding: 3px 12px; border-radius: 4px;
-  color: var(--wx-text-2); font-size: var(--wx-fs-2); text-align: center; overflow-wrap: anywhere;
 }
 
 /* 聊天气泡行 */
@@ -509,15 +504,6 @@ html[data-host="macos"] .wx-rail { padding-top: 46px; }
 }
 .wx-msg[data-side="out"] .wx-msg-col { align-items: flex-end; }
 
-.msg-meta {
-  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px;
-  font-size: var(--wx-fs-2); color: var(--wx-text-2); font-variant-numeric: tabular-nums; line-height: 1.35;
-}
-.msg-meta b { font-weight: 400; color: var(--wx-text-2); overflow-wrap: anywhere; }
-.msg-meta .msg-sender { color: var(--wx-text-2); }
-.msg-meta .msg-sender::before { content: "·"; margin-right: 6px; color: var(--wx-text-3); }
-.msg-meta time { color: var(--wx-text-3); font-size: var(--wx-fs-3); }
-.chat-tag { color: var(--wx-text-2); }
 .msg-groups { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .tag {
   font-size: var(--wx-fs-3); color: var(--wx-text-2); background: var(--wx-fill);
@@ -752,10 +738,13 @@ a.card:hover { background-image: linear-gradient(var(--wx-hover), var(--wx-hover
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip {
   display: inline-flex; align-items: center; gap: 2px; max-width: 100%; min-height: 28px;
-  padding: 0 4px 0 10px; border: 1px solid var(--wx-line-strong); border-radius: 4px;
+  padding: 0 4px; border: 1px solid var(--wx-line-strong); border-radius: 4px;
   background: var(--wx-fill); font-size: var(--wx-fs-2);
 }
-.chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip > span:not(.wx-avatar) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 会话标签前的小头像（20px，真头像叠在字母方块上，同 .wx-avatar） */
+.chip > .wx-avatar { --wx-avatar: 20px; margin-right: 4px; border-radius: 3px; font-size: var(--wx-fs-3); }
+.chip > .wx-avatar svg { width: 14px; height: 14px; }
 .chip-x {
   width: 22px; height: 22px; border: 0; border-radius: 4px; background: none;
   color: var(--wx-text-2); cursor: pointer; font-size: var(--wx-fs-title); line-height: 1;
@@ -1103,7 +1092,7 @@ dialog p.bf-summary { color: var(--wx-text); font-size: var(--wx-fs-title); font
 .secret-row input { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: var(--wx-fs-2); }
 
 /* ---------- 窄窗口（宽度小于 760px）：左侧栏不变，列表和内容只显示一个 ----------
-   容器 .split 上的 data-pane="list|detail" 决定看哪一边：list 只有列表，detail 只有内容（顶栏左边出 .wx-back「返回」）。
+   容器 .split 上的 data-pane 决定看哪一边：list 只有列表，别的（会话页的 detail，监控页的 stream、settings）只有右边那块（顶栏左边出 .wx-back「返回」）。
    没标 data-pane 的页（视频号、设置）列表在上、内容在下，各自滚动。 */
 @media (max-width: 759px) {
   .wx-chat-scroll, .wx-sheet-scroll { padding: 14px 16px 24px; }
@@ -1115,27 +1104,30 @@ dialog p.bf-summary { color: var(--wx-text); font-size: var(--wx-fs-title); font
 
   .split[data-pane] { grid-template-columns: minmax(0, 1fr); }
   .split[data-pane="list"] > :not(.wx-list-col) { display: none; }
-  .split[data-pane="detail"] > .wx-list-col { display: none; }
+  .split[data-pane]:not([data-pane="list"]) > .wx-list-col { display: none; }
   .wx-back { display: inline-flex; }
 
   .split:not([data-pane]) { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .split:not([data-pane]) > .wx-list-col { max-height: 44vh; border-right: 0; border-bottom: 1px solid var(--wx-line); }
 }
 
-/* ---------- 记录页（js/records.js、js/stream.js、js/menu.js）：会话列表的「全部组 ▾」、右键和筛选用的浮层菜单、右栏顶栏、消息流 ---------- */
-/* 搜索框旁「全部组 ▾」：凹底小按钮，选了组写组名，放不下省略 */
+/* ---------- 监控页的消息流（js/records.js、js/stream.js、js/menu.js）：顶栏的「全部会话 ▾」、右键和筛选用的浮层菜单、右栏顶栏、消息流 ---------- */
+/* 顶栏「全部会话 ▾」：凹底小按钮，筛了会话写会话名，放不下省略 */
 .wx-filter-btn {
   flex: none; display: inline-flex; align-items: center; gap: 4px; max-width: 96px; height: 28px; padding: 0 8px;
   border: 0; border-radius: var(--wx-radius); background: var(--wx-fill); color: var(--wx-text-2);
   font-size: var(--wx-fs-2); cursor: pointer;
 }
 .wx-filter-btn:hover, .wx-filter-btn[aria-expanded="true"] { background-image: linear-gradient(var(--wx-hover), var(--wx-hover)); color: var(--wx-text); }
-#chat-filter-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#monitor-chat-filter { max-width: min(140px, 25cqw); }  /* 不超过顶栏的四分之一（cqw 按下面的 monitor-head 容器算）：筛着名字长的会话时，窄窗口里「返回」和组名照样放得下 */
+#monitor-chat-filter-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wx-filter-btn svg { flex: none; }
 
-/* 浮层菜单：白底圆角块，一项一行；单选、勾选项左边留一格画勾（边框拼的，不进读屏的名字） */
+/* 浮层菜单：白底圆角块，一项一行；单选、勾选项左边留一格画勾（边框拼的，不进读屏的名字）。
+   项多的（「全部会话 ▾」几十个会话）不超过窗口高、在菜单里自己滚，滚到头不带着后面的页面滚 */
 .wx-menu {
-  position: fixed; z-index: 15; min-width: 148px; max-width: min(260px, calc(100vw - 8px)); padding: 4px;
+  position: fixed; z-index: 15; min-width: 148px; max-width: min(260px, calc(100vw - 8px)); max-height: calc(100vh - 8px); padding: 4px;
+  overflow-y: auto; overscroll-behavior: contain;
   border: 1px solid var(--wx-line); border-radius: var(--wx-radius); background: var(--wx-card-bg);
   box-shadow: 0 8px 24px var(--wx-shadow-lg);
 }
@@ -1145,13 +1137,29 @@ dialog p.bf-summary { color: var(--wx-text); font-size: var(--wx-fs-title); font
   border: 0; border-radius: 4px; background: none; color: var(--wx-text); font-size: var(--wx-fs-body);
   text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
 }
-.wx-menu-item:hover, .wx-menu-item:focus-visible { background: var(--wx-hover); outline: none; }
+.wx-menu-item:hover:not(:disabled), .wx-menu-item:focus-visible { background: var(--wx-hover); outline: none; }
+.wx-menu-item:disabled { color: var(--wx-text-3); cursor: default; }  /* 「加到监控组…」里已经有这个会话的组：打勾、点不了 */
 .wx-menu-item[aria-checked]::before { content: ""; flex: none; width: 10px; height: 5px; margin-top: -3px; }
 .wx-menu-item[aria-checked="true"]::before {
   border-left: 1.5px solid var(--wx-accent); border-bottom: 1.5px solid var(--wx-accent); rotate: -45deg;
 }
+/* 带头像、未读数的项（「全部会话 ▾」里的会话）：24px 小头像、名字放不下省略、未读数靠右 */
+.wx-menu-item > .wx-avatar { --wx-avatar: 24px; border-radius: 4px; font-size: var(--wx-fs-3); }
+.wx-menu-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
-/* 右栏顶栏：会话名后面小字写所属组和目的地（放不下先省略小字，会话名留着；窄窗口不写）；「全部标为已读」是图标按钮 */
+/* 右栏顶栏：组名后面小字写会话数和目的地（放不下先省略小字，组名留着；窄窗口不写）；「全部标为已读」、齿轮是图标按钮。
+   右边的工具不换行、不溢出（spec 10.4）：按顶栏自己的宽度（容器查询，不按窗口）依次收——组名一直单行、放不下省略；
+   窄于 480px 藏小字；窄于 420px「全部 / 收藏」收进「⋯」（#monitor-more，菜单在 js/records.js） */
+#monitor-stream .wx-chat-head { container: monitor-head / inline-size; }
+#monitor-stream .wx-head-tools { flex-wrap: nowrap; }
+#monitor-more { display: none; }
+@container monitor-head (width < 480px) {
+  #monitor-sub { display: none; }
+}
+@container monitor-head (width < 420px) {
+  #records-view-seg { display: none; }
+  #monitor-more { display: grid; }
+}
 .wx-head-sub {
   flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: var(--wx-fs-2); color: var(--wx-text-3);
@@ -1163,23 +1171,23 @@ dialog p.bf-summary { color: var(--wx-text); font-size: var(--wx-fs-title); font
 .wx-icon-btn:hover:not(:disabled) { background: var(--wx-hover); color: var(--wx-text); }
 .wx-icon-btn:disabled { color: var(--wx-text-3); cursor: default; }
 
-/* 消息流（js/stream.js）：时间条用上面共用的 .wx-time-pill；名字行；气泡旁边的星、红感叹号和悬停工具条 */
-#inbox-list { container: stream / inline-size; }
-/* 旧的在上、新的在下：往上拼一页、图片晚到时眼前不跳，由 js/records.js 自己补位置（WebKit 没有 scroll anchoring，关掉让两边一个样） */
-#inbox-scroll { overflow-anchor: none; }
+/* 消息流（js/stream.js，监控页 #inbox-list、会话页 #history-list）：时间条用上面共用的 .wx-time-pill；名字行；气泡旁边的星、红感叹号和悬停工具条 */
+.wx-stream { container: stream / inline-size; }
+/* 旧的在上、新的在下：往上拼一页、图片晚到时眼前不跳，由 js/records.js、js/chats.js 自己补位置（WebKit 没有 scroll anchoring，关掉让两边一个样） */
+#inbox-scroll, #results-scroll { overflow-anchor: none; }
 #inbox-scroll:focus-visible { outline-offset: -2px; }
-/* 缩略图先占好高度（记录里没有图片尺寸）：一律 160px 高、宽按比例（窄的补到 96px、宽的到 220px 为止，裁掉两边），
-   晚到也只变宽不变高，往上翻历史时上面的图陆续出来不把眼前挤走；视频号封面、表情同理 */
-#inbox-list .media-thumb img { width: auto; min-width: 96px; max-width: 220px; height: 160px; max-height: none; object-fit: cover; }
-#inbox-list .channels-card .media-thumb img { width: 68px; min-width: 0; height: 90px; }
-#inbox-list img.sticker { width: auto; max-width: 132px; height: 120px; object-fit: contain; }
+/* 缩略图先占好框，图晚到不挤动（往上翻历史时上面的图陆续出来不把眼前挤走）。记录里带宽高的，stream.js 按 fit.js 在 <img> 上写好 width、height；
+   没带的（旧记录）一律 160px 高、宽按比例（窄的补到 96px、宽的到 220px 为止，裁掉两边），晚到也只变宽不变高；视频号封面固定 68×90，表情同理 */
+.wx-stream .media-thumb img:not([width]) { width: auto; min-width: 96px; max-width: 220px; height: 160px; max-height: none; object-fit: cover; }
+.wx-stream .channels-card .media-thumb img { width: 68px; min-width: 0; height: 90px; }
+.wx-stream img.sticker:not([width]) { width: auto; max-width: 132px; height: 120px; object-fit: contain; }
 /* 顶上一行小字：正在读更早的、没有更早的了；没字时也占着这一行，换字不挤动下面 */
 .wx-stream-edge {
   min-height: 20px; margin: 0 0 8px; color: var(--wx-text-3); font-size: var(--wx-fs-3);
   line-height: 20px; text-align: center; user-select: none;
 }
 /* 「N 条新消息」：消息区底部居中的绿色小胶囊，往上翻着时来了新消息才出；点它回到最底 */
-#inbox-pane { position: relative; }
+#monitor-stream { position: relative; }
 .wx-new-wrap { position: absolute; z-index: 2; left: 50%; bottom: 16px; translate: -50% 0; }
 .wx-new-pill {
   display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 12px;
@@ -1247,6 +1255,8 @@ dialog p.bf-summary { color: var(--wx-text); font-size: var(--wx-fs-title); font
 /* 链接卡片（.card 的定宽 300px、两行标题、底部来源都在上面共用的规则里）：摘要最多三行，右边缩略图位靠右 */
 .wx-link-card .card-desc { -webkit-line-clamp: 3; line-clamp: 3; }
 .wx-link-card .card-glyph { margin-left: auto; width: 44px; height: 44px; }
+/* 带缩略图的（记录里有 thumb_url）：48×48、裁成正方形、圆角 2px；取不到换回上面的链接图标 */
+.wx-link-card .card-thumb { margin-left: auto; width: 48px; height: 48px; flex: none; border-radius: 2px; object-fit: cover; background: var(--wx-fill); }
 
 /* 「发到…」对话框顶上的失败原因（点红感叹号进来的） */
 #send-failed {
@@ -1269,10 +1279,16 @@ dialog p.bf-summary { color: var(--wx-text); font-size: var(--wx-fs-title); font
 .wx-avatar.folder[data-hue="6"] { --tint: var(--wx-hue-6); }
 .wx-avatar.folder[data-hue="7"] { --tint: var(--wx-hue-7); }
 
-/* 列表行：第二行「点 + N 个会话 · 监控中」，已暂停的点是灰的 */
+/* 左栏：置顶「全部」+ 每个组一行；第二行组暂停了灰字「已暂停」，出错了红字写原因（选中行上照旧跟着变白，见上面选中行的规则） */
 .group-list .row-button:focus-visible { outline-offset: -2px; }
-.group-list .live-dot[data-on="false"] { background: var(--wx-text-3); }
-.group-list .row-button[aria-current="true"] .live-dot[data-on="false"] { background: color-mix(in srgb, var(--wx-on-accent) 55%, transparent); }
+.row-sub[data-tone="paused"] { color: var(--wx-text-3); }
+.row-sub[data-tone="error"] { color: var(--wx-red); }
+
+/* 组暂停了：消息流顶上一条细提示，后面「开始监控」 */
+.monitor-paused {
+  flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 6px 20px;
+  background: var(--wx-fill); border-bottom: 1px solid var(--wx-line); color: var(--wx-text-2); font-size: var(--wx-fs-2);
+}
 
 /* 一个监控组都没有：右边的引导 */
 .monitor-guide { flex: 1; display: grid; align-content: center; justify-items: center; gap: 10px; padding: 24px; text-align: center; }
@@ -1318,9 +1334,12 @@ details.wx-group > summary.wx-group-title:hover { color: var(--wx-text); }
 /* 提示文字是空的就不占位；它不在时由「保存并提取历史」把右边两个按钮顶到最右，在时提示自己（.form-foot .quiet 的 margin-left: auto）顶 */
 #g-save-state:empty { display: none; }
 #g-save-state:empty + #g-save-backfill { margin-left: auto; }
-#g-title:focus-visible { outline: none; }  /* 打开设置时程序把焦点放到标题上（tabindex=-1），不画框 */
+#g-title:focus-visible, #monitor-title:focus-visible { outline: none; }  /* 打开设置、窄窗口进消息时程序把焦点放到标题上（tabindex=-1），不画框 */
+#g-to-stream { flex: none; }
 @media (max-width: 759px) {
-  #group-editor .editor-head #g-status { display: none; }  /* 顶栏放不下：开关已经说明在不在监控 */
+  /* 顶栏放不下：「监控中 · 每 N 秒」「已暂停」不写，开关已经说明在不在监控；「未保存」照写（spec 7.3） */
+  #group-editor .editor-head #g-status:not([data-unsaved="true"]) { display: none; }
+  #g-to-stream { display: none; }  /* 窄窗口里「返回」就是回消息 */
   .wx-group .check { grid-template-columns: auto auto minmax(0, 1fr); }
   .wx-group .check > .dest-queue { grid-column: 3; }
   .wx-form-bar { padding: 10px 16px; }
@@ -1328,16 +1347,16 @@ details.wx-group > summary.wx-group-title:hover { color: var(--wx-text); }
   .wx-form-bar #g-save-backfill { margin-left: auto; }  /* 提示独占上一行，右边两个按钮照样靠右 */
 }
 
-/* ---------- 联系人（js/history.js）、视频号（js/channels.js）：用上面共用的列表行、选中行、白底圆角块，内部布局不动 ---------- */
-/* 联系人顶栏：标题放不下就省略，「已显示 N 条」先让位，不一个字一行地折 */
+/* ---------- 会话（js/chats.js）、视频号（js/channels.js）：用上面共用的列表行、选中行、白底圆角块，内部布局不动 ---------- */
+/* 会话顶栏：标题放不下就省略，「已显示 N 条」先让位，不一个字一行地折 */
 #history-count { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .back-link { flex: none; }
 #history-title:focus-visible { outline: none; }  /* 窄窗口点了会话，程序把焦点放到标题上（tabindex=-1），不画框 */
 @media (max-width: 759px) {
   /* 窄窗口：顶栏放不下导出按钮，换到第二行；从记录进来时回记录的链接已经是返回，不再叠一个回列表的「返回」 */
-  #contacts-view .wx-chat-head { flex-wrap: wrap; row-gap: 6px; }
-  #contacts-view .wx-head-main, #contacts-view .wx-head-tools { flex: 1 1 100%; }
-  .wx-head-main:has(#history-back:not([hidden])) #contacts-back { display: none; }
+  #chats-view .wx-chat-head { flex-wrap: wrap; row-gap: 6px; }
+  #chats-view .wx-head-main, #chats-view .wx-head-tools { flex: 1 1 100%; }
+  .wx-head-main:has(#history-back:not([hidden])) #chats-back { display: none; }
 }
 
 /* 视频号：下载记录是一整块白底圆角块，一条一行、细线隔开（和目的地、监控的分组表单一个样），不再一条一张卡 */
@@ -1348,3 +1367,63 @@ details.wx-group > summary.wx-group-title:hover { color: var(--wx-text); }
 /* 左边贴链接：文本框圆角同头像、气泡；「下载」通栏，和微信里的主按钮一样 */
 #channels-input { border-radius: var(--wx-radius); }
 #channels-form .btn.primary { width: 100%; }
+
+/* ---------- 联系人（js/contacts.js）：左边目录（三段可收起、字母小标题吸顶），右边名片 ---------- */
+/* 目录本身就是滚动框（字母小标题贴着它的顶吸住）；行比会话列表矮：36px 头像加名字，没有第二行 */
+.contact-list { position: relative; }
+.ct-row { min-height: 56px; padding: 10px 12px; }
+.ct-row:focus-visible { outline-offset: -2px; }
+/* 段头（群聊、公众号、企业微信）：左边小箭头（收起朝右、展开朝下），右边人数 */
+.ct-section-btn {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 0 12px;
+  border: 0; background: none; color: var(--wx-text-2); font-size: var(--wx-fs-2); text-align: left; cursor: pointer;
+}
+.ct-section-btn::before {
+  content: ""; flex: none; width: 5px; height: 5px; margin: 0 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  rotate: -45deg; transition: rotate .12s;
+}
+.ct-section-btn[aria-expanded="true"]::before { rotate: 45deg; }
+.ct-section-btn:hover { background: var(--wx-hover); color: var(--wx-text); }
+.ct-section-btn:focus-visible { outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) { .ct-section-btn::before { transition: none; } }
+.ct-count { margin-left: auto; color: var(--wx-text-3); font-size: var(--wx-fs-3); font-variant-numeric: tabular-nums; }
+/* 字母小标题：滚动时贴在列表顶上，后面的盖住前面的（同一个滚动框里，后出的画在上面） */
+.ct-letter {
+  position: sticky; top: 0; z-index: 1; padding: 3px 12px; background: var(--wx-list-bg);
+  color: var(--wx-text-2); font-size: var(--wx-fs-3); line-height: 18px; user-select: none;
+}
+.contact-list:empty { display: none; }  /* 空目录、搜不到：下面那句提示顶上来，不沉到列表底 */
+#contact-hint { flex: none; }
+
+/* 名片：顶栏只有窄窗口的「返回」（不写标题，名字在名片里）；名片在右边居中，最宽 460px */
+.contact-head { border-bottom-color: transparent; }
+.contact-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 24px 32px 40px; }
+.contact-card { display: grid; gap: 22px; width: 100%; max-width: 460px; margin: 0 auto; }
+.ct-head { display: flex; align-items: center; gap: 16px; min-width: 0; }
+.ct-face .wx-avatar { --wx-avatar: 64px; font-size: var(--wx-fs-display); }
+.ct-titles { display: grid; gap: 4px; min-width: 0; }
+.ct-name { font-size: var(--wx-fs-display); font-weight: 500; color: var(--wx-text); overflow-wrap: anywhere; }
+.ct-name:focus-visible { outline: none; }  /* 窄窗口点了一行，程序把焦点放到名字上（tabindex=-1），不画框 */
+.ct-sub { color: var(--wx-text-2); font-size: var(--wx-fs-2); }
+/* 字段：左边名目、右边值，细线隔开；签名照原样换行 */
+.ct-facts { border-top: 1px solid var(--wx-line); }
+.ct-facts > div { display: grid; grid-template-columns: 5.5em minmax(0, 1fr); gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--wx-line); }
+.ct-facts dt { color: var(--wx-text-2); }
+.ct-facts dd { margin: 0; color: var(--wx-text); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+/* 监控状态：前面一个点（监控中绿、已暂停灰），组名是链接 */
+.ct-monitor-box { display: grid; gap: 4px; }
+.ct-monitor-box:empty { display: none; }
+.ct-monitor { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 2px; color: var(--wx-text-2); font-size: var(--wx-fs-2); }
+.ct-monitor::before { content: ""; flex: none; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--wx-text-3); translate: 0 -1px; }
+.ct-monitor[data-mode="running"]::before { background: var(--wx-accent); }
+.ct-monitor a { color: var(--wx-link); text-decoration: none; }
+.ct-monitor a:hover { text-decoration: underline; }
+/* 群成员墙：一行 5 个，头像下面一行名字（放不下省略） */
+.ct-members { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px 8px; }
+.ct-member { display: grid; justify-items: center; gap: 5px; min-width: 0; }
+.ct-member-name { max-width: 100%; color: var(--wx-text-2); font-size: var(--wx-fs-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ct-more { margin-top: -10px; color: var(--wx-text-2); font-size: var(--wx-fs-2); text-align: center; }
+.ct-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 10px; padding-top: 4px; }
+@media (max-width: 759px) {
+  .contact-scroll { padding: 16px 16px 32px; }
+}

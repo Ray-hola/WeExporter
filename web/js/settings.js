@@ -126,7 +126,7 @@ function renderUpdateCard(app) {
     showPill = true;
     pillMode = "running";
     pillText = `新版本 ${latest} 已下载就绪`;
-    descText = "安装包已下载并校验通过。重启后若提示需要磁盘权限，在设置向导第 1 步重新勾选一次即可，数据库密钥和记录都会保留。";
+    descText = "安装包已下载并校验通过。重启后若提示需要磁盘权限，在设置向导第 1 步重新勾选一次即可，数据库密钥和监控记录都会保留。";
     pLabel = "重启并更新";
     pMode = "apply";
     showLink = Boolean(url);
@@ -331,7 +331,7 @@ async function saveRetention(select) {
   const days = Number(select.value);
   const now = current?.retention_days;
   if (days && !(now && days >= now) && !window.confirm(`保留改成 ${days} 天：下一次清理（控制台启动时，和有组在监控时每天一次）`
-    + `会删掉 ${days} 天前的记录消息和存下的 JSON。记录里收藏的消息会留着。继续？`)) {
+    + `会删掉 ${days} 天前的监控记录和存下的 JSON。监控记录里收藏的消息会留着。继续？`)) {
     select.value = String(now ?? 30);
     return;
   }
@@ -519,8 +519,8 @@ const ENV_TIPS = {
   wechat: ["正在运行", "没在运行：提取密钥时才需要"],
   keys: ["已提取", "到「设置向导」里提取"],
   cards: ["链接、文件、合并转发等卡片还原成完整内容", "当前 wechat-cli 不支持；运行 ./install.sh 后重启控制台"],
-  images: ["记录、联系人里能看图片", "点下面「获取图片密钥」；视频不需要"],
-  voice: ["记录、联系人里能播语音", "运行 ./install.sh 装语音解码库，再重启控制台"],
+  images: ["监控、会话里能看图片", "点下面「获取图片密钥」；视频不需要"],
+  voice: ["监控、会话里能播语音", "运行 ./install.sh 装语音解码库，再重启控制台"],
 };
 
 function renderEnv() {
