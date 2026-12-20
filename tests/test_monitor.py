@@ -1,5 +1,5 @@
 """监控引擎单测：同一分钟里先后到的消息不丢、两次查询之间来很多条不丢、清理只动控制台标记过的组文件夹、
-设置文件坏了不删文件、两次清理不重叠、改了组下一轮就对齐新会话、存 JSONL 的权限；
+设置文件坏了不删文件、两次清理不重叠、改了组下一轮就对齐新会话、排在会话列表最近 50 个以外的会话加进组后来的第一条照发、存 JSONL 的权限；
 接发件流：每个目的地入队一次、入队后游标才前进、发件流写不进去游标不动、目的地坏了不挡监控；组的 source_id、seed_marks、
 cursor_ts、alert；每日核查（迟到的消息补进收件箱、存档、发件流，什么时候做、做过记住，见最后一段，在美西时区跑）。
 
@@ -51,8 +51,9 @@ def stamp(text):  # 和上游一样：到秒、或到分钟
             pass
     sys.exit(2)
 
-if args[0] == "sessions":
-    print(json.dumps(state["sessions"], ensure_ascii=False))
+if args[0] == "sessions":  # 和上游一样：按最后一条的时间从新到旧，只给 --limit 个
+    rows = sorted(state["sessions"], key=lambda r: r["timestamp"], reverse=True)
+    print(json.dumps(rows[:int(opts.get("--limit", "50"))], ensure_ascii=False))
 elif args[0] == "history":
     if pos[0] not in state["history"]:  # 监控按 username 问上游，不按会话名（重名、名字互相包含时会问错会话）
         sys.stderr.write("找不到聊天对象: %s\\n" % pos[0])
@@ -78,6 +79,7 @@ ARGV = Path(str(STATE) + ".argv")
 NAMES = {"a@chatroom": "群A", "b@chatroom": "群B", "c@chatroom": "群C", "d@chatroom": "群D", "e@chatroom": "群E"}
 HIST = {u: [] for u in NAMES}
 SESSION = {}  # 会话列表里的时间戳；没写就取最后一条消息的
+OTHERS = []  # 会话列表里别的会话（不在哪个组里），把监控的会话挤出最近的 50 个用
 SLOW = {}  # {"slow_over": N}：history 一次给超过 N 条时假 wechat-cli 要 5 秒；{"fail_end": [会话]}：核查读这些会话时出错
 
 def at(h, m, s):
@@ -92,7 +94,7 @@ def msg(chat, n, when, text, who="张三"):
 def feed():
     STATE.write_text(json.dumps({
         "sessions": [{"chat": NAMES[u], "username": u, "is_group": True,
-                      "timestamp": SESSION.get(u) or (rs[-1]["timestamp"] if rs else 1000)} for u, rs in HIST.items()],
+                      "timestamp": SESSION.get(u) or (rs[-1]["timestamp"] if rs else 1000)} for u, rs in HIST.items()] + OTHERS,
         "history": {u: rs for u, rs in HIST.items()}, **SLOW}, ensure_ascii=False), encoding="utf-8")
 
 def add(chat, when, text, **kw):
@@ -259,6 +261,21 @@ g3 = m3.save_group({**g3, "chats": ["a@chatroom", "e@chatroom"]})
 check("改组后下一轮就查（不用等 30 分钟）", m3.due(g3, 5005), m3.last_run)
 m3._tick(5005)
 check("新加的会话下一轮就对齐了高水位", g3["id"] + "/e@chatroom" in m3.marks, list(m3.marks))
+
+# ---------- 会话列表只给最近的 50 个：加进组时排在 50 个以外的会话，之后来的第一条照发 ----------
+OTHERS[:] = [{"chat": "别的%d" % i, "username": "x%d@chatroom" % i, "is_group": True, "timestamp": int(at(13, 0, i).timestamp())}
+             for i in range(50)]
+feed()
+rec5 = RecordingStore()
+m5 = monitor.Monitor(str(STUB), rec5, tmpdir() / "monitor-state.json", outbox=rec5)
+g5 = started(m5, "d@chatroom", name="不常说话")
+tick(m5, at(13, 30, 0).timestamp())
+check("排在 50 个以外的会话：这一轮就有游标，从现在开始（这一秒和更早的算历史）",
+      m5.marks.get(g5["id"] + "/d@chatroom") == {"ts": int(at(13, 30, 0).timestamp()), "hashes": [], "floor": int(at(13, 30, 0).timestamp())},
+      m5.marks)
+add("d@chatroom", at(13, 31, 0), "加进组后第一条"); tick(m5, at(13, 31, 5).timestamp())
+check("……之后来的第一条照发（原来当成开始监控那一秒、不发），加进组前的不发", rec5.sent("群D") == ["加进组后第一条"], rec5.sent("群D"))
+OTHERS.clear(); feed()
 
 # ---------- 存 JSONL：文件夹 700、文件 600，写过的组文件夹带标记 ----------
 pic, src = b"\x89PNG-fake", tmpdir() / "clip.mp4"

@@ -342,10 +342,13 @@ class Monitor:
         marks_dirty = False
         for g in groups:
             for user in g["chats"]:
-                s = sessions.get(user)
-                if not s:
+                s, key = sessions.get(user), f"{g['id']}/{user}"
+                if not s:  # 会话列表只给最近的 50 个：排在外面、还没有游标的从这一秒开始，不然它来的第一条会被当成开始那一秒、不发
+                    if key not in self.marks:
+                        self.marks[key] = {"ts": int(now), "hashes": [], "floor": int(now)}
+                        marks_dirty = True
                     continue
-                ts, key = int(s.get("timestamp") or 0), f"{g['id']}/{user}"
+                ts = int(s.get("timestamp") or 0)
                 mark = self.marks.get(key)
                 if mark is None:  # 新加进组的会话从现在开始，不把历史消息当新消息外发：这一秒和更早的都算历史（floor）
                     self.marks[key] = {"ts": ts, "hashes": [], "floor": ts}
