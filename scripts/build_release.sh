@@ -12,6 +12,10 @@ V="${1:-}"
 # 1. 版本参数和 VERSION 不一致就停
 [ "$V" = "$(tr -d '[:space:]' < VERSION)" ] || { echo "版本 $V 和 VERSION 里的 $(cat VERSION) 不一致，已停止"; exit 1; }
 
+# 出包前先跑全部测试（Python、node 单测、Swift 类型检查），有不过的就停
+echo "== 测试"
+"$ROOT/scripts/test_all.sh" || { echo "测试没通过，已停止（scripts/test_all.sh）"; exit 1; }
+
 HOSTPY=/usr/bin/python3  # 跑 release_tools.py、写 Info.plist（同 app/build.sh）
 TOOLS="$ROOT/scripts/release_tools.py"
 NAME="微信监控转发"

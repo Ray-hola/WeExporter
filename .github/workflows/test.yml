@@ -1,0 +1,33 @@
+# 跑 scripts/test_all.sh：19 个 Python 测试脚本、node 单测、Swift 类型检查。都不碰真的微信、不联网、不跑 sudo。
+# 页面检查 tests/ui/check.cjs 不在这里跑：它要本机的 playwright-core 路径（npm install --prefix tests/ui，
+# 或 PLAYWRIGHT_CORE 指到别处装的那份）和本机的 Google Chrome，见 tests/ui/README.md。
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # 3.15 和发行版包里的 Python 同一个大版本
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # 同 install.sh：建 .venv，从 vendor/ 的临时副本装 wechat-cli 0.2.4（不在 vendor/ 里留 build/、*.egg-info），再装 silk-python
+      - name: 建 .venv、装依赖
+        run: |
+          python -m venv .venv
+          cp -R vendor/wechat-cli-0.2.4 "$RUNNER_TEMP/"
+          .venv/bin/pip install --quiet --disable-pip-version-check "$RUNNER_TEMP/wechat-cli-0.2.4" "silk-python>=0.2.9,<0.3"
+      - run: scripts/test_all.sh
