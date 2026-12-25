@@ -36,9 +36,8 @@ import wechat_pipeline as pipeline
 import wechat_records
 from wechat_records import TAIPEI, taipei_day, taipei_midnight
 from wechat_sender import QIANSHAO_PER_MIN
-from wechat_sources import keep as _keep  # 一窗里过了组过滤的（监控的每日核查也用）
+from wechat_sources import SESSIONS_ALL, keep as _keep  # keep：一窗里过了组过滤的（监控的每日核查也用）
 
-SESSIONS_MAX = 5000  # 会话名从会话列表里找：组里的会话不一定在最近 50 个里
 ZIP_TITLE_MAX = 40  # export_zip 只留标题前 40 个字：组名长了先截组名，别把日期截掉
 VIEW = ("id", "group_id", "state", "start_ts", "then_run", "chats", "total", "queued", "zip", "zip_error", "error", "eta_min", "clamped_from")
 # chats 列里一起存的：会话进度、预计分钟数、zip 出错原因、确认时组在不在跑、确认后游标挪到哪一秒（开始时组没在跑才有）、
@@ -450,7 +449,7 @@ class Backfill:
     def _names(self) -> dict:
         """username → 会话名（给人看的：任务里、活动里、运行记录里）。读不出会话列表就显示 username。"""
         try:
-            return {s["username"]: s.get("chat") or s["username"] for s in self.source.sessions(SESSIONS_MAX)}
+            return {s["username"]: s.get("chat") or s["username"] for s in self.source.sessions(SESSIONS_ALL)}
         except pipeline.PipelineError:
             return {}
 

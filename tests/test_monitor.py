@@ -1,5 +1,5 @@
 """监控引擎单测：同一分钟里先后到的消息不丢、两次查询之间来很多条不丢、清理只动控制台标记过的组文件夹、
-设置文件坏了不删文件、两次清理不重叠、改了组下一轮就对齐新会话、排在会话列表最近 50 个以外的会话加进组后来的第一条照发、存 JSONL 的权限；
+设置文件坏了不删文件、两次清理不重叠、改了组下一轮就对齐新会话、监控取全部会话（排在最近 50 个以外的照查）、有消息库没有密钥时整轮停下等补提、存 JSONL 的权限；
 接发件流：每个目的地入队一次、入队后游标才前进、发件流写不进去游标不动、目的地坏了不挡监控；组的 source_id、seed_marks、
 cursor_ts、alert；每日核查（迟到的消息补进收件箱、存档、发件流，什么时候做、做过记住，见最后一段，在美西时区跑）。
 
@@ -262,20 +262,62 @@ check("改组后下一轮就查（不用等 30 分钟）", m3.due(g3, 5005), m3.
 m3._tick(5005)
 check("新加的会话下一轮就对齐了高水位", g3["id"] + "/e@chatroom" in m3.marks, list(m3.marks))
 
-# ---------- 会话列表只给最近的 50 个：加进组时排在 50 个以外的会话，之后来的第一条照发 ----------
+# ---------- 被监控的会话不一定在最近 50 个会话里：监控取全部会话 ----------
 OTHERS[:] = [{"chat": "别的%d" % i, "username": "x%d@chatroom" % i, "is_group": True, "timestamp": int(at(13, 0, i).timestamp())}
              for i in range(50)]
 feed()
 rec5 = RecordingStore()
 m5 = monitor.Monitor(str(STUB), rec5, tmpdir() / "monitor-state.json", outbox=rec5)
-g5 = started(m5, "d@chatroom", name="不常说话")
+g5 = started(m5, "d@chatroom", "z@chatroom", name="不常说话")
 tick(m5, at(13, 30, 0).timestamp())
-check("排在 50 个以外的会话：这一轮就有游标，从现在开始（这一秒和更早的算历史）",
-      m5.marks.get(g5["id"] + "/d@chatroom") == {"ts": int(at(13, 30, 0).timestamp()), "hashes": [], "floor": int(at(13, 30, 0).timestamp())},
+d_last = HIST["d@chatroom"][-1]["timestamp"]
+check("排在 50 个以外的会话：这一轮就按它自己的最后一条建游标（那一条和更早的算历史）",
+      m5.marks.get(g5["id"] + "/d@chatroom") == {"ts": d_last, "hashes": [], "floor": d_last}, m5.marks)
+check("会话列表里根本没有的（隐藏了、或排在全部会话的上限以外）：从这一秒开始",
+      m5.marks.get(g5["id"] + "/z@chatroom") == {"ts": int(at(13, 30, 0).timestamp()), "hashes": [], "floor": int(at(13, 30, 0).timestamp())},
       m5.marks)
 add("d@chatroom", at(13, 31, 0), "加进组后第一条"); tick(m5, at(13, 31, 5).timestamp())
-check("……之后来的第一条照发（原来当成开始监控那一秒、不发），加进组前的不发", rec5.sent("群D") == ["加进组后第一条"], rec5.sent("群D"))
+check("……之后来的第一条照发，加进组前的不发", rec5.sent("群D") == ["加进组后第一条"], rec5.sent("群D"))
+# 已经有游标的会话：来了一条，下一轮之前又有 50 个别的会话更新、把它挤出最近 50 个（组间隔长、Mac 睡醒时常见）。
+# 每日核查只补游标之前的，这一条要是这一轮不查，它不再说话就永远不发
+add("d@chatroom", at(13, 40, 0), "被挤出去之前来的")
+OTHERS[:] = [{"chat": "别的%d" % i, "username": "x%d@chatroom" % i, "is_group": True, "timestamp": int(at(13, 41, i).timestamp())}
+             for i in range(50)]
+feed(); tick(m5, at(13, 45, 0).timestamp())
+check("已有游标、被 50 个更新的会话挤出最近 50 个：这一轮照样查到、照发", rec5.sent("群D") == ["加进组后第一条", "被挤出去之前来的"], rec5.sent("群D"))
+last_sessions = [a for a in map(json.loads, ARGV.read_text(encoding="utf-8").splitlines()) if a[0] == "sessions"][-1]
+check("……监控问上游要全部会话，不只最近 50 个", last_sessions[:3] == ["sessions", "--limit", str(wechat_sources.SESSIONS_ALL)], last_sessions)
 OTHERS.clear(); feed()
+
+# ---------- 微信新建了消息库、还没有它的密钥：整轮不查、游标不动，提醒重新提取密钥；提取后从原来的游标接着取 ----------
+wx_cfg = HOME / ".wechat-cli" / "config.json"
+wx_db = tmpdir() / "acct" / "db_storage"
+(wx_db / "message").mkdir(parents=True)
+(wx_db / "message" / "message_0.db").write_bytes(b"")
+wx_keys = wx_cfg.parent / "all_keys.json"
+wx_cfg.parent.mkdir(exist_ok=True)
+wx_keys.write_text(json.dumps({"message/message_0.db": {}}), encoding="utf-8")
+wx_cfg.write_text(json.dumps({"db_dir": str(wx_db), "keys_file": str(wx_keys)}), encoding="utf-8")
+try:
+    rec7 = RecordingStore()
+    m7 = monitor.Monitor(str(STUB), rec7, tmpdir() / "monitor-state.json", outbox=rec7)
+    g7 = started(m7, "c@chatroom", name="新库")
+    tick(m7, at(13, 50, 0).timestamp())
+    c_mark = dict(m7.marks[g7["id"] + "/c@chatroom"])
+    (wx_db / "message" / "message_1.db").write_bytes(b"")  # 微信写满了 message_0，新建 message_1：密钥里还没有它
+    add("c@chatroom", at(13, 51, 0), "新库里的第一条"); tick(m7, at(13, 51, 5).timestamp())
+    errs = [a["detail"] for a in m7.activity if a["kind"] == "error"]
+    check("有消息库没有密钥：这一轮不发、游标不动", rec7.sent("群C") == [] and m7.marks.get(g7["id"] + "/c@chatroom") == c_mark,
+          (rec7.sent("群C"), m7.marks.get(g7["id"] + "/c@chatroom"), c_mark))
+    check("……活动里说清楚、叫人重新提取密钥", len(errs) == 1 and "密钥" in errs[0] and "重新提取" in errs[0], errs)
+    tick(m7, at(13, 52, 0).timestamp())
+    check("……下一轮还是停着，同一个错不重复记", rec7.sent("群C") == [] and len([a for a in m7.activity if a["kind"] == "error"]) == 1,
+          [a["detail"] for a in m7.activity if a["kind"] == "error"])
+    wx_keys.write_text(json.dumps({"message/message_0.db": {}, "message/message_1.db": {}}), encoding="utf-8")
+    tick(m7, at(13, 53, 0).timestamp())
+    check("……补提密钥后从原来的游标接着取，那一条照发", rec7.sent("群C") == ["新库里的第一条"], rec7.sent("群C"))
+finally:
+    wx_cfg.unlink(); wx_keys.unlink()
 
 # ---------- 存 JSONL：文件夹 700、文件 600，写过的组文件夹带标记 ----------
 pic, src = b"\x89PNG-fake", tmpdir() / "clip.mp4"

@@ -581,6 +581,27 @@ def _db_wal_sig(db_path: str | Path) -> tuple[int, int, int, int]:
     return d_mt, d_sz, w_mt, w_sz
 
 
+MSG_DB = re.compile(r"(?:biz_)?message_\d+\.db")
+
+
+def unkeyed_msg_dbs(config_file: str | Path | None = None) -> list[str]:
+    """磁盘上有、密钥文件里没有的消息库（message/ 下的 message_N.db、biz_message_N.db，相对 db_dir 的路径）。
+    密钥按库一把、只在提取时取一次；微信写满一个分片会新建一个库，它的密钥要重新提取才有，没有就读不到里面的消息。
+    配置、密钥文件、库目录读不到时返回 []（判断不了，不拦）。配置同读库（_refresh、上游 --config）：没给就看 WECHAT_CLI_CONFIG，
+    再没有是 ~/.wechat-cli/config.json；keys_file 没写时同上游，用配置旁边的 all_keys.json。"""
+    cfg_path = Path(config_file or os.environ.get("WECHAT_CLI_CONFIG") or Path.home() / ".wechat-cli" / "config.json")
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        keys = json.loads(Path(cfg.get("keys_file") or cfg_path.parent / "all_keys.json").read_text(encoding="utf-8"))
+        names = os.listdir(Path(cfg["db_dir"]) / "message")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    if not isinstance(keys, dict):
+        return []
+    have = {k.replace("\\", "/") for k in keys if not k.startswith("_")}
+    return sorted("message/" + n for n in names if MSG_DB.fullmatch(n) and "message/" + n not in have)
+
+
 def db_fingerprint(db_dir: str | Path) -> tuple | None:
     """采集 session.db[-wal] 与 message_N.db[-wal] 的 (mtime_ns, size) 指纹，供监控轮询 0 查询快速跳过。"""
     root = Path(db_dir)

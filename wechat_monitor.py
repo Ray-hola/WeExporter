@@ -336,14 +336,26 @@ class Monitor:
                 self.booting = False
                 return
 
-        sessions = {s["username"]: s for s in self.source.sessions()}
+        missing = wechat_fastdb.unkeyed_msg_dbs()
+        if missing:  # 微信新建了消息库、还没有它的密钥：里面的新消息读不到，游标却会照会话时间往前推，新消息就静默丢了。
+            # 整轮不查、游标都不动；补提密钥后从原来的游标接着取，一条不少
+            self._error_once("微信新建了 %d 个消息库、还没有它的密钥，监控先停下（消息不会丢）：请到「设置 → 微信数据 → "
+                             "打开设置向导」重新提取密钥" % len(missing), now, key="unkeyed-dbs")
+            if self.error_seen.get("unkeyed-dbs") == now:  # 刚记下的（同一个错隔 ERROR_EVENT_GAP 才再记）：活动里也记一条，不每轮刷屏
+                self._log(None, None, "error", "监控先停下：%s 还没有密钥，请重新提取密钥" % "、".join(missing))
+            for g in groups:
+                self.last_run[g["id"]] = now
+            self._had_tick_error, self._last_db_fp, self.booting = True, None, False
+            return
+        # 要全部会话：只拿最近 50 个的话，两轮之间被别的会话挤出去的被监控会话这一轮就不查，它不再说话就一直不发（核查只补游标之前的）
+        sessions = {s["username"]: s for s in self.source.sessions(wechat_sources.SESSIONS_ALL)}
         fetch_cache = {}
         tick_error = False
         marks_dirty = False
         for g in groups:
             for user in g["chats"]:
                 s, key = sessions.get(user), f"{g['id']}/{user}"
-                if not s:  # 会话列表只给最近的 50 个：排在外面、还没有游标的从这一秒开始，不然它来的第一条会被当成开始那一秒、不发
+                if not s:  # 会话列表里没有（隐藏了、或排在全部会话的上限以外）：还没有游标的从这一秒开始，不然它来的第一条会被当成开始那一秒、不发
                     if key not in self.marks:
                         self.marks[key] = {"ts": int(now), "hashes": [], "floor": int(now)}
                         marks_dirty = True

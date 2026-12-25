@@ -1,6 +1,6 @@
 """FastDBCache 与常驻进程内读取引擎单测 + 基准测速：
 整库解密对拍上游、0700/0600 权限、0 I/O 命中、单帧/多帧/覆写页 WAL 增量补丁、跨实例持久化、
-WAL 换代（含未截断复用槽位）/ 截断收缩 / 删除回退 base.db 零拷贝克隆、进程内查询与子进程开关守卫、以及增量测速对比。
+WAL 换代（含未截断复用槽位）/ 截断收缩 / 删除回退 base.db 零拷贝克隆、进程内查询与子进程开关守卫、以及增量测速对比；找出磁盘上有、密钥里没有的消息库（unkeyed_msg_dbs）。
 
 用法：.venv/bin/python tests/test_fastdb.py
 """
@@ -451,6 +451,26 @@ if core is not None and real_venv_cli.is_file() and os.path.samefile(real_venv_c
             os.environ.pop("WECHAT_CLI_CONFIG", None)
         else:
             os.environ["WECHAT_CLI_CONFIG"] = saved_cfg
+
+# ---------- 4b. 磁盘上有、密钥里没有的消息库：微信写满一个分片会新建 message_N.db，它的密钥要重新提取才有 ----------
+kroot = tmpdir()
+kdb = kroot / "acct" / "db_storage"
+(kdb / "message").mkdir(parents=True)
+for name in ("message_0.db", "message_1.db", "message_1.db-wal", "biz_message_0.db", "message_fts.db", "message_resource.db"):
+    (kdb / "message" / name).write_bytes(b"")
+kkeys, kcfg = kroot / "all_keys.json", kroot / "config.json"
+kcfg.write_text(json.dumps({"db_dir": str(kdb), "keys_file": str(kkeys)}), encoding="utf-8")
+kkeys.write_text(json.dumps({"message/message_0.db": {"enc_key": "x"}, "message\\biz_message_0.db": {"enc_key": "x"},
+                             "_meta": {"v": 1}}), encoding="utf-8")
+check("没有密钥的消息库：只认 message_N.db / biz_message_N.db，Windows 写法的键也认，-wal、fts、resource 不算",
+      fdb.unkeyed_msg_dbs(kcfg) == ["message/message_1.db"], fdb.unkeyed_msg_dbs(kcfg))
+kkeys.write_text(json.dumps({"message/message_0.db": {}, "message/message_1.db": {}, "message/biz_message_0.db": {}}), encoding="utf-8")
+check("……补提密钥之后就没有了", fdb.unkeyed_msg_dbs(kcfg) == [], fdb.unkeyed_msg_dbs(kcfg))
+kcfg.write_text(json.dumps({"db_dir": str(kdb)}), encoding="utf-8")
+check("……配置里没写 keys_file：和上游一样用配置旁边的 all_keys.json", fdb.unkeyed_msg_dbs(kcfg) == [], fdb.unkeyed_msg_dbs(kcfg))
+kkeys.unlink()
+check("……密钥文件读不到：判断不了，不拦（返回空）", fdb.unkeyed_msg_dbs(kcfg) == [], fdb.unkeyed_msg_dbs(kcfg))
+check("……配置读不到：不拦", fdb.unkeyed_msg_dbs(kroot / "没有.json") == [], None)
 
 # ---------- 5. 基准测速对比（整库重解 vs FastDBCache WAL 增量，以及子进程 vs 进程内） ----------
 bench_dir = tmpdir()
