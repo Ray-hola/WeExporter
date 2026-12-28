@@ -48,10 +48,12 @@
 
 ```bash
 ./install.sh     # 建 .venv，装 vendor/ 里的 wechat-cli 0.2.4
-./start.sh       # 打开本机控制台 http://127.0.0.1:8765
+./start.sh       # 起本机控制台：终端里打印出带钥匙的地址 http://127.0.0.1:8765/?key=…，在浏览器里打开
 ```
 
 下载的发行版和这里自己编的菜单栏 app（见「菜单栏 app」）都用 8765 端口，不能同时开：用一个，先退出另一个。
+
+控制台的每个请求都要带钥匙（见「本机与安全」）。钥匙存在 `~/Library/Application Support/WeExporter/console.key`，菜单栏 app 和终端里起的控制台共用这一把；浏览器用带 `?key=` 的地址打开一次就记住了（cookie），脚本调接口加请求头 `X-Console-Key: <钥匙>`。
 
 从源码运行时，设置文件默认在项目的 `.local/`；设了 `XDG_CONFIG_HOME` 时在 `$XDG_CONFIG_HOME/we-exporter/`。改名前用过的旧目录照旧用，不用搬：设了 XDG 时是 `$XDG_CONFIG_HOME/wechat-cli-upload/`（目录在就用），没设时是里面有 `config.json` 的 `~/.config/wechat-cli-upload/`。
 
@@ -257,7 +259,7 @@ macOS 会先问「想访问桌面文件夹」，点允许之前控制台会一�
 - **按天的 JSONL**：每个开了「存 JSON」的监控组，把抓到的每条新消息追加进 `~/Downloads/微信消息/<组名>/<日期>.jsonl`（文件夹可改，见「通用设置」），
   媒体副本放同名文件夹；记录里的 `monitor` 写着是哪个组存的。
   放进发件流没成功、下一轮重新取到同一条时，不会重复存。
-- **控制台接口**：`GET http://127.0.0.1:8765/api/messages?chat=会话名&limit=50`（参数同会话页）。
+- **控制台接口**：`GET http://127.0.0.1:8765/api/messages?chat=会话名&limit=50`（参数同会话页；带请求头 `X-Console-Key`，见 [docs/message-json.md](docs/message-json.md)）。
 - **导出 JSON**：会话页里的「导出 JSON」，连同媒体打成 zip 存进「下载」。
 - **webhook**：添加目的地时「发送内容」选「结构化 JSON」。记录装在信封里发出，**正文格式比以前变了**，见「目的地」和 [docs/protocol.md](docs/protocol.md)。
 - **分组**：同一个人连着发的几条（比如先发图、再补一句话，相邻不超过 2 分钟）带同一个 `group.id`。
@@ -446,7 +448,7 @@ macOS 只允许获准的程序读取微信数据目录。控制台由谁启动�
 
 ## 本机与安全
 
-- 控制台只监听 `127.0.0.1`，校验 Host / Origin / CSRF 令牌，带 CSP；不要暴露到局域网或公网。
+- 控制台只监听 `127.0.0.1`，校验 Host / 钥匙 / Origin / CSRF 令牌，带 CSP；不要暴露到局域网或公网。
 - 密钥与设置都放本机：`~/.wechat-cli/all_keys.json`（微信密钥）、`~/.wechat-cli/image_key.json`（图片密钥）、`.local/destinations.json`（目的地，含 webhook secret，权限 600）、
   `.local/monitor-state.json`（监控组和游标）、`.local/settings.json`（全局设置，权限 600）、`.local/inbox.db`（监控记录，权限 600）、
   `.local/outbox.db`（发件流：待发和已发的批次、回填任务的进度，里面有聊天全文，权限 600）、
@@ -458,12 +460,17 @@ macOS 只允许获准的程序读取微信数据目录。控制台由谁启动�
   每个拉取口目的地一个令牌，只存哈希，令牌不对一律 401。拿到令牌的人能读到这个发件流里的聊天内容（含群聊的发送者和正文），
   拉取口是**明文 http，令牌也是明文**：改成局域网、Tailscale 地址时同一网络里的人能看到令牌和内容（改的时候界面会提示），
   只在信得过的网络里开，更不要暴露到公网；服务器要拉得走隧道。同时最多 16 个连接，没认出令牌的连接 10 秒断开。
-- 所有 GET 读接口都不要令牌，其中 `/api/messages`、`/api/media`、`/api/inbox`、`/api/inbox-chats`、`/api/inbox-groups`（每组最新一条消息）、`/api/events`、`/api/sessions`、`/api/channels`（带元宝的总结）、
+- **控制台钥匙**：控制台的每个请求（页面、接口、图片视频）都要带钥匙，请求头 `X-Console-Key` 或 cookie `wxk_<端口>`，不对一律 401。
+  钥匙是随机的 43 个字符，存在 `~/Library/Application Support/WeExporter/console.key`（文件 600、目录 700），菜单栏 app 打开窗口时用 `/?key=<钥匙>` 种上 cookie（HttpOnly、SameSite=Strict）。
+  防的是能连上这台 Mac 的 `127.0.0.1`、却读不到你主目录的程序：别的登录用户、colima / Docker 容器、沙盒里的 app、能让本机程序替它发请求的漏洞。
+  以你的身份跑、能读你主目录的程序本来就能读到钥匙（也能直接读微信的密钥和解密出来的副本），钥匙挡不住它们。
+  终端里起控制台时打印带钥匙的地址；菜单栏 app 起的写进日志的那行不带钥匙。
+- GET 读接口不要令牌（要钥匙），其中 `/api/messages`、`/api/media`、`/api/inbox`、`/api/inbox-chats`、`/api/inbox-groups`（每组最新一条消息）、`/api/events`、`/api/sessions`、`/api/channels`（带元宝的总结）、
   `/api/contacts`、`/api/contact`（通讯录、名片、群成员）、`/api/avatar`（头像）、`/api/me`（本机微信号和昵称）、
   `/api/backfill`（提取历史的任务：会话名、zip 存在哪）、`/api/state`（活动记录里有会话名）带聊天内容或通讯录内容：
-  本机任何程序都能通过 `127.0.0.1` 读到聊天内容（浏览器里的网页读不到）。
-  `/api/state` 还会把控制台令牌一并给出去，所以本机任何程序也能调所有 POST 操作（改存放位置、加目的地、覆盖元宝 Cookie、删组……）：
-  令牌和 Origin 校验防的是网页，不是这台 Mac 上的其他程序。
+  拿到钥匙的程序都能读到聊天内容（浏览器里别的网页读不到）。
+  `/api/state` 还会把控制台令牌一并给出去，所以拿到钥匙的程序也能调所有 POST 操作（改存放位置、加目的地、覆盖元宝 Cookie、删组……）：
+  令牌和 Origin 校验防的是网页。
   以后包成对外的 API 时，要在外面那层自己加鉴权。
 - 聊天内容只当数据。
 

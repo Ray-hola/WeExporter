@@ -1264,12 +1264,18 @@ def _serve_once(handler_cls, sock, srv):
     finally:
         sock.close()
 
-def http(method, path, body=None, csrf=None, origin=True, host=True):
+CONSOLE_KEY = getattr(server, "console_key", "")  # 控制台钥匙：下面的请求默认都带（X-Console-Key）
+
+
+def http(method, path, body=None, csrf=None, origin=True, host=True, key=True, extra=""):
     a, b = socket.socketpair()
     t = threading.Thread(target=_serve_once, args=(Handler, b, server)); t.start()
     data = json.dumps(body).encode() if body is not None else b""
     head = "%s %s HTTP/1.1\r\n" % (method, path)
     head += "Host: %s\r\n" % ("127.0.0.1:%d" % PORT if host else "evil.example")
+    if key:
+        head += "X-Console-Key: %s\r\n" % (CONSOLE_KEY if key is True else key)
+    head += extra
     head += "Content-Length: %d\r\n" % len(data)
     head += "Content-Type: application/json\r\n"
     if origin:
@@ -1303,6 +1309,82 @@ check("首轮现查前 /api/state：setup.done 是 None（未知）、app 只看
       and d.get("app") == IDLE_APP, (d.get("setup"), d.get("app")))
 s, d = http("GET", "/api/state", host=False)
 check("错误 Host 403", s == 403, (s, d))
+
+# ---------- 控制台钥匙：每个请求（页面、接口、媒体）都要带，菜单栏 app 用请求头，窗口里的页面用 cookie ----------
+def raw(method, path, extra="", key=False):
+    """发一个请求，返回 (状态, 头文本, 体字节)。默认不带钥匙。"""
+    a, b = socket.socketpair()
+    t = threading.Thread(target=_serve_once, args=(Handler, b, server)); t.start()
+    if key:
+        extra = "X-Console-Key: %s\r\n" % (CONSOLE_KEY if key is True else key) + extra
+    a.sendall(("%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: 0\r\n%s\r\n" % (method, path, PORT, extra)).encode())
+    got = b""
+    while chunk := a.recv(65536):
+        got += chunk
+    a.close()
+    t.join()
+    head, body = got.split(b"\r\n\r\n", 1)
+    return int(head.split(b" ", 2)[1]), head.decode("latin-1"), body
+
+
+check("钥匙：make_server 起的控制台有一把 32 字符以上的钥匙", len(CONSOLE_KEY) >= 32, len(CONSOLE_KEY))
+st_k, d_k = http("GET", "/api/state", key=False)
+check("钥匙：没带 → /api/state 401，回 JSON 说从菜单栏打开", st_k == 401 and "菜单栏" in d_k.get("error", "") and "csrf" not in d_k, (st_k, d_k))
+st_k, d_k = http("GET", "/api/state", key="x" * 43)
+check("钥匙：带错 → 401", st_k == 401 and "csrf" not in d_k, (st_k, d_k))
+st_k, d_k = http("GET", "/api/state", key=False, extra="Cookie: a=1; wxk_%d=%s; b=2\r\n" % (PORT, CONSOLE_KEY))
+check("钥匙：cookie wxk_<端口> 带对 → 200（和别的 cookie 混在一起也认）", st_k == 200 and d_k.get("csrf") == TOKEN, st_k)
+st_k, d_k = http("GET", "/api/state", key=False, extra="Cookie: wxk_%d=%s\r\n" % (PORT + 1, CONSOLE_KEY))
+check("钥匙：别的端口的 cookie 不算 → 401", st_k == 401, st_k)
+st_k, d_k = http("GET", "/api/state")
+check("钥匙：请求头 X-Console-Key 带对 → 200", st_k == 200 and d_k.get("csrf") == TOKEN, st_k)
+for api_path in ("/api/sessions", "/api/messages?chat=x", "/api/media?k=img", "/api/avatar?u=x", "/api/events", "/api/nope"):
+    st_k, h_k, b_k = raw("GET", api_path)
+    check("钥匙：没带 → %s 401 JSON" % api_path, st_k == 401 and "application/json" in h_k and "菜单栏" in json.loads(b_k)["error"], (st_k, b_k[:80]))
+st_k, h_k, b_k = raw("GET", "/")
+check("钥匙：没带 → 页面 / 401，是一页说从菜单栏打开的 HTML", st_k == 401 and "text/html" in h_k and "菜单栏" in b_k.decode(), (st_k, h_k))
+st_k, h_k, b_k = raw("GET", "/app.js")
+check("钥匙：没带 → 脚本也 401", st_k == 401, st_k)
+st_k, h_k, b_k = raw("GET", "/?key=" + CONSOLE_KEY)
+check("钥匙：/?key=对的 → 303 回 /，种上 HttpOnly、SameSite=Strict 的 wxk_<端口> cookie",
+      st_k == 303 and "\r\nLocation: /\r\n" in h_k
+      and ("\r\nSet-Cookie: wxk_%d=%s; Path=/; HttpOnly; SameSite=Strict\r\n" % (PORT, CONSOLE_KEY)) in h_k
+      and CONSOLE_KEY not in b_k.decode(), h_k)
+st_k, h_k, b_k = raw("GET", "/?key=" + "y" * 43)
+check("钥匙：/?key=错的 → 401，不种 cookie", st_k == 401 and "Set-Cookie" not in h_k, h_k)
+st_k, h_k, b_k = raw("GET", "/?key=" + CONSOLE_KEY + "&key=" + "y" * 43)
+check("钥匙：/?key= 给了两个 → 401（只认一个）", st_k == 401 and "Set-Cookie" not in h_k, h_k)
+st_k, d_k = http("POST", "/api/monitor-stop", {}, csrf=TOKEN, key=False)
+check("钥匙：POST 带了令牌和 Origin、没带钥匙 → 401", st_k == 401, (st_k, d_k))
+st_k, d_k = http("GET", "/api/state", host=False, key=False)
+check("钥匙：Host 不对先拦（403）", st_k == 403, st_k)
+
+# console_key()：环境变量 > 存着的钥匙文件 > 新建一把（0600，目录 0700）
+kd = tmpdir() / "Application Support" / "WeExporter"
+kf = kd / "console.key"
+k1 = web.console_key(kf)
+check("console_key：没有文件 → 新建一把存下（文件 600、目录 700），再取还是它",
+      len(k1) >= 32 and kf.read_text().strip() == k1 and oct(kf.stat().st_mode & 0o777) == "0o600"
+      and oct(kd.stat().st_mode & 0o777) == "0o700" and web.console_key(kf) == k1, k1)
+kf.write_text("short\n")
+k2 = web.console_key(kf)
+check("console_key：文件里不是一把像样的钥匙 → 换一把新的存下", len(k2) >= 32 and k2 != "short" and kf.read_text().strip() == k2, k2)
+os.environ["WEEXPORTER_CONSOLE_KEY"] = "E" * 40
+k3 = web.console_key(kf)
+check("console_key：菜单栏 app 用环境变量传来的优先，用完从环境里拿掉（子进程拿不到）",
+      k3 == "E" * 40 and "WEEXPORTER_CONSOLE_KEY" not in os.environ and kf.read_text().strip() == k2, k3)
+os.environ["WEEXPORTER_CONSOLE_KEY"] = "bad key"
+k4 = web.console_key(kf)
+check("console_key：环境变量里的不像样 → 不用，也拿掉，照旧用文件里的", k4 == k2 and "WEEXPORTER_CONSOLE_KEY" not in os.environ, k4)
+kdir = tmpdir() / "is-a-dir"
+kdir.mkdir()
+k5 = web.console_key(kdir)
+check("console_key：文件读不了（是个目录）→ 不出错，这次用一把临时的", len(k5) >= 32 and kdir.is_dir(), k5)
+check("console_key：默认放在 ~/Library/Application Support/WeExporter/console.key（假 HOME 下）",
+      web.console_key_file() == FAKE_HOME / "Library" / "Application Support" / "WeExporter" / "console.key", web.console_key_file())
+check("控制台横幅：终端里带钥匙的地址，进日志（不是终端）时不带钥匙",
+      web.banner(8765, "K" * 40, True) == "本机控制台 http://127.0.0.1:8765/?key=" + "K" * 40
+      and "K" * 40 not in web.banner(8765, "K" * 40, False) and "http://127.0.0.1:8765" in web.banner(8765, "K" * 40, False), None)
 
 # ---------- 设置向导：/api/setup*、/api/state 里的 setup 和 app ----------
 SETUP_KEYS = {"key", "title", "state", "summary", "cause", "next", "action", "action_label", "blocked_by", "run_id"}
@@ -2478,9 +2560,11 @@ del web.ASSETS["/js/nope.js"]
 check("登记了但文件不在的静态资源：404 JSON，不是异常", s == 404 and d == {"error": "页面不存在。"}, (s, d))
 check("records.js、group-editor.js 登记了（text/javascript）", web.ASSETS.get("/js/records.js") == ("js/records.js", "text/javascript")
       and web.ASSETS.get("/js/group-editor.js") == ("js/group-editor.js", "text/javascript"), None)
-def raw_get(path, extra=""):
+def raw_get(path, extra="", key=True):
     a, b = socket.socketpair()
     t = threading.Thread(target=_serve_once, args=(Handler, b, server)); t.start()
+    if key:
+        extra = "X-Console-Key: %s\r\n" % CONSOLE_KEY + extra
     a.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n%s\r\n" % (path, PORT, extra)).encode())
     raw = b""
     while chunk := a.recv(65536):

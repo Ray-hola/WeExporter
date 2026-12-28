@@ -13,6 +13,7 @@ import secrets
 import signal
 import sqlite3
 import subprocess
+import sys
 from threading import Event, Lock, Thread
 import time
 from urllib.parse import parse_qs, quote, urlsplit
@@ -915,9 +916,70 @@ class App:
                 "count": len(msgs), "truncated": truncated}
 
 
-def make_server(config_path: Path, port: int):
+KEY_ENV = "WEEXPORTER_CONSOLE_KEY"  # 菜单栏 app 把钥匙经这个环境变量交给它起的控制台
+KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}")
+KEY_HINT = "请从菜单栏的「微信监控转发」打开控制台（在终端里起的控制台，打开终端里显示的那个地址）。"
+LOCKED_PAGE = ('<!doctype html><meta charset="utf-8"><title>微信监控转发</title>'
+               '<p style="font:15px -apple-system,sans-serif;margin:3em;color:#333">' + KEY_HINT + '</p>')
+
+
+def console_key_file() -> Path:
+    """控制台钥匙存在哪：和发行版的配置、数据同一个目录（只有自己能读）。"""
+    return Path.home() / "Library" / "Application Support" / "WeExporter" / "console.key"
+
+
+def console_key(path: Path | None = None) -> str:
+    """控制台钥匙：菜单栏 app 用环境变量传来的优先（用完从环境里拿掉，子进程拿不到）；没有就用存着的那把，还没有就新建一把存下
+    （文件 600、目录 700）。存着同一把：app 和终端里起的控制台互相连得上，控制台重启后窗口里的 cookie 也还能用。
+    读写不了就这次用一把临时的，不出错。"""
+    given = os.environ.pop(KEY_ENV, "")
+    if KEY_PATTERN.fullmatch(given):
+        return given
+    path = path or console_key_file()
+    try:
+        saved, missing = path.read_text(encoding="ascii").strip(), False
+    except FileNotFoundError:
+        saved, missing = "", True
+    except (OSError, UnicodeDecodeError):
+        return secrets.token_urlsafe(32)
+    if KEY_PATTERN.fullmatch(saved):
+        return saved
+    key = secrets.token_urlsafe(32)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="ascii") as f:
+            f.write(key + "\n")
+        if missing:
+            os.link(tmp, path)  # 只在还没有时放进去：app 和控制台同时新建，以先放进去的那把为准
+        else:
+            os.replace(tmp, path)  # 文件在、里面不是一把像样的钥匙：换掉
+        return key
+    except FileExistsError:
+        try:
+            saved = path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            saved = ""
+        return saved if KEY_PATTERN.fullmatch(saved) else key
+    except OSError:
+        return key
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def banner(port: int, key: str, tty: bool) -> str:
+    """起来时打印的一行：在终端里给带钥匙的地址（点开就能用）；输出进了日志文件（菜单栏 app 起的）就不带钥匙。"""
+    url = f"http://127.0.0.1:{port}"
+    return f"本机控制台 {url}/?key={key}" if tty else f"本机控制台 {url}（从菜单栏的「微信监控转发」打开）"
+
+
+def make_server(config_path: Path, port: int, key: str | None = None):
     assets = Path(__file__).with_name("web")
     csrf = secrets.token_urlsafe(24)
+    key = key or console_key()  # 每个请求都要带这把钥匙：同一台 Mac 上别的用户、容器、沙盒里的 app 能连上 127.0.0.1，但拿不到它
     # 浏览器放音频会分几次按 Range 取同一条，转好的 WAV 留几条，不必每次重新解码
     voice_wav = functools.lru_cache(maxsize=16)(pipeline.voice_wav)
 
@@ -956,6 +1018,37 @@ def make_server(config_path: Path, port: int):
             self.reply(403, {"error": "请使用本机控制台地址。"})
             return False
 
+        def key_allowed(self):
+            """钥匙对了才往下走：请求头 X-Console-Key（菜单栏 app 用）或 cookie wxk_<端口>（窗口里的页面用；cookie 不分端口，名字里带上）。
+            GET /?key=<钥匙>：对了种上 cookie、303 回 /（hash 浏览器自己留着）。不对 401：接口回 JSON，别的回一页说明。"""
+            cookie = f"wxk_{self.server.server_port}"
+            url = urlsplit(self.path)
+            query = parse_qs(url.query) if self.command == "GET" and url.path == "/" else {}
+            matches = lambda given: secrets.compare_digest(given.encode(), key.encode())
+            if "key" in query:
+                if len(query["key"]) == 1 and matches(query["key"][0]):
+                    self.send_response(303)
+                    self.send_header("Location", "/")
+                    self.send_header("Set-Cookie", f"{cookie}={key}; Path=/; HttpOnly; SameSite=Strict")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return False
+            else:
+                sent = [self.headers.get("X-Console-Key", "")]
+                for part in self.headers.get("Cookie", "").split(";"):
+                    name, _, value = part.strip().partition("=")
+                    if name == cookie:
+                        sent.append(value)
+                if any(matches(given) for given in sent):
+                    return True
+            if url.path.startswith("/api/"):
+                self.reply(401, {"error": "钥匙不对：" + KEY_HINT})
+            else:
+                self.send(401, LOCKED_PAGE.encode(), "text/html")
+            return False
+
         def crashed(self, e):
             """没人接住的意外：活动里只记异常类名（不记请求和聊天内容），回一个通用的 500，别让连接直接断掉。浏览器自己走了（断开、超时）不算意外。"""
             if isinstance(e, (ConnectionError, TimeoutError)):
@@ -974,7 +1067,7 @@ def make_server(config_path: Path, port: int):
                 self.crashed(e)
 
         def route_get(self):
-            if not self.host_allowed():
+            if not self.host_allowed() or not self.key_allowed():
                 return
             if self.path == "/api/state":
                 try:
@@ -1082,7 +1175,7 @@ def make_server(config_path: Path, port: int):
                 self.crashed(e)
 
         def route_post(self):
-            if not self.host_allowed():
+            if not self.host_allowed() or not self.key_allowed():
                 return
             origin = f"http://127.0.0.1:{self.server.server_port}"
             if self.headers.get("Origin") != origin or not secrets.compare_digest(
@@ -1299,6 +1392,7 @@ def make_server(config_path: Path, port: int):
                 pass  # 拖动进度条时浏览器会主动断开
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)  # 先绑端口：被占了就在这里抛，App 还没建、监控和清理都没动
+    server.console_key = key
     try:
         app = App(Path(config_path), server.server_port)  # Handler 里用的 app 就是这个，要到真有请求时才取，这时候已经建好
         app.start()
@@ -1312,7 +1406,7 @@ def serve(config_path: Path, port: int):
     server, app = make_server(config_path, port)
     app.on_shutdown = server.shutdown
     with server:
-        print(f"本机控制台 http://127.0.0.1:{server.server_port}", flush=True)
+        print(banner(server.server_port, server.console_key, sys.stdout.isatty()), flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

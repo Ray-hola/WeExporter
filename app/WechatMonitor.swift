@@ -8,6 +8,50 @@ import WebKit
 
 let port = Int(ProcessInfo.processInfo.environment["WECHAT_MONITOR_PORT"] ?? "") ?? 8765  // 换端口只给测试用
 let base = URL(string: "http://127.0.0.1:\(port)")!
+
+/// 控制台钥匙：控制台的每个请求都要带（同一台 Mac 上别的用户、容器、沙盒里的 app 能连上 127.0.0.1，但拿不到它）。
+/// 和控制台（weexporter_web.console_key）存同一把：终端里起的控制台也连得上。读写不了就这次用一把临时的，经环境变量交给自己起的控制台
+let consoleKey: String = {
+    let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WeExporter", isDirectory: true)
+    let file = dir.appendingPathComponent("console.key")
+    func valid(_ s: String) -> Bool {
+        (32...128).contains(s.count) && s.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_") }
+    }
+    func saved() -> String {
+        ((try? String(contentsOf: file, encoding: .ascii)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let missing = !FileManager.default.fileExists(atPath: file.path)
+    let old = saved()
+    if valid(old) { return old }
+    let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    var isDir: ObjCBool = false
+    if !missing && FileManager.default.fileExists(atPath: file.path, isDirectory: &isDir) && isDir.boolValue { return key }
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let tmp = dir.appendingPathComponent(".console.key.\(getpid()).tmp").path
+    let fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+    guard fd >= 0 else { return key }
+    defer { unlink(tmp) }
+    let line = Array((key + "\n").utf8)
+    let wrote = write(fd, line, line.count) == line.count
+    close(fd)
+    guard wrote else { return key }
+    if missing {  // 只在还没有时放进去：和控制台同时新建，以先放进去的那把为准
+        if link(tmp, file.path) != 0 { let other = saved(); return valid(other) ? other : key }
+    } else {
+        _ = rename(tmp, file.path)  // 文件在、里面不是一把像样的钥匙：换掉
+    }
+    return key
+}()
+
+/// 窗口打开控制台的地址：带上钥匙，控制台种好 cookie 后 303 回 /（hash 浏览器自己留着）
+func consoleEntry(fragment: String? = nil) -> URL {
+    var parts = URLComponents(url: base, resolvingAgainstBaseURL: false)
+    parts?.path = "/"
+    parts?.queryItems = [URLQueryItem(name: "key", value: consoleKey)]
+    parts?.fragment = fragment
+    return parts?.url ?? base
+}
 let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/微信监控转发.log")
 let fullDiskSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
 let releasesPrefix = "https://github.com/Ray-hola/WeExporter/releases/"  // 新版本的链接只认这个开头
@@ -105,6 +149,7 @@ final class Server {
         // 从 Finder 打开的 app 只有系统默认的 PATH，补上 Homebrew 和 python 所在目录
         env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
         env["PYTHONUNBUFFERED"] = "1"
+        env["WEEXPORTER_CONSOLE_KEY"] = consoleKey  // 控制台读到就从自己的环境里拿掉，不传给它再起的子进程
         env["PYTHONIOENCODING"] = "utf-8"
         if env["LANG"] == nil { env["LANG"] = "zh_CN.UTF-8" }
         p.environment = env
@@ -264,7 +309,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         app.run()
     }
 
-    let session = URLSession(configuration: .ephemeral)
+    let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpAdditionalHeaders = ["X-Console-Key": consoleKey]  // 发给控制台的每个请求都带钥匙
+        return URLSession(configuration: config)
+    }()
     var server: Server?
     var status = Status()
     var readError = ""  // 权限不够这类问题只在真去读微信数据时才暴露，所以就绪后读一次会话列表
@@ -411,11 +460,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         session.dataTask(with: request) { data, response, _ in
             let code = (response as? HTTPURLResponse)?.statusCode
             let parsed = code == 200 ? data.flatMap(Status.init(json:)) : nil
-            DispatchQueue.main.async { self.handle(parsed, answered: response != nil) }
+            DispatchQueue.main.async { self.handle(parsed, answered: response != nil, locked: code == 401) }
         }.resume()
     }
 
-    func handle(_ parsed: Status?, answered: Bool) {
+    func handle(_ parsed: Status?, answered: Bool, locked: Bool = false) {
         let was = status.phase
         if let fresh = parsed {
             status = fresh
@@ -437,6 +486,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 setupSeen = true
                 if !setupDone { console.jump(to: "#setup") }
             }
+        } else if locked {
+            status = Status(.down, error: "\(port) 端口上的控制台不认这个 app 的钥匙：退出别处开着的控制台（比如终端里的）再试")
         } else if answered {
             status = Status(.down, error: "\(port) 端口被别的程序占用")
         } else if server?.owned == true {
@@ -1086,7 +1137,7 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func load() { web.load(URLRequest(url: base)) }
+    func load() { web.load(URLRequest(url: consoleEntry())) }
 
     /// 通知点开：窗口带到前面，页面跳到 hash；页面还没载入控制台就带着 hash 直接载入
     func open(hash: String?) {
@@ -1106,9 +1157,7 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
                 if let error { note("跳到 \(hash) 失败：\(error.localizedDescription)") }
             }
         } else {
-            var parts = URLComponents(url: base, resolvingAgainstBaseURL: false)
-            parts?.fragment = String(hash.dropFirst())
-            web.load(URLRequest(url: parts?.url ?? base))
+            web.load(URLRequest(url: consoleEntry(fragment: String(hash.dropFirst()))))
         }
     }
 

@@ -5,7 +5,7 @@
 | 出口 | 在哪 | 媒体文件 |
 |---|---|---|
 | 按天的 JSONL | `~/Downloads/微信消息/<组名>/<日期>.jsonl`（默认文件夹，可在「设置 → 通用」改；日期是台北时间的日子），开了「存 JSON」的监控组抓到的每条新消息追加一行。这些 `.jsonl` 和同日期的 `<日期>/` 媒体文件夹会过期：早于保留期（默认 30 天）的，控制台启动时和每天清一次；想当档案留着，在「设置 → 通用 → 保留多久」选「一直留」 | 复制到 `~/Downloads/微信消息/<组名>/<日期>/`，`media.file` 是相对组文件夹的路径 |
-| 控制台接口 | `GET http://127.0.0.1:8765/api/messages` | `media.url` 是控制台取文件的地址（`/api/media?...`） |
+| 控制台接口 | `GET http://127.0.0.1:8765/api/messages`（带请求头 `X-Console-Key`，见下） | `media.url` 是控制台取文件的地址（`/api/media?...`，也要带钥匙） |
 | 导出 JSON | 联系人 →「导出 JSON」，存成 `~/Downloads/<会话>-<日期>.zip`（日期是台北时间的日子） | zip 里 `messages.json` + `files/`，`media.file` 是 `files/...` |
 | webhook | 目的地选「结构化 JSON」；记录装在信封里，见 [protocol.md](protocol.md)（WeImporter 推送和拉取口给的是同一种信封） | 不带文件，`media` 只有 `kind`、`available`，读得到时还有 `width`、`height`；没有 `media.file`、`media.url`。卡片的 `link.thumb_url`（`music`、`card` 同）读得到时也有 |
 
@@ -144,7 +144,7 @@
 
 ## 控制台接口 `GET /api/messages`
 
-只接受 `Host: 127.0.0.1:<端口>`，和控制台其他读接口一样不要令牌。参数：
+只接受 `Host: 127.0.0.1:<端口>`，和控制台其他读接口一样不要令牌，但要带钥匙：请求头 `X-Console-Key: <钥匙>`，钥匙在 `~/Library/Application Support/WeExporter/console.key`（菜单栏 app 和终端里起的控制台共用），不对 401。参数：
 
 | 参数 | 说明 |
 |---|---|
@@ -158,7 +158,8 @@
 返回：`{"schema", "title", "offset", "count", "has_more", "messages": [记录…]}`，记录按时间正序（最新的在最后）。
 
 ```bash
-curl -s 'http://127.0.0.1:8765/api/messages?chat=%E6%96%87%E4%BB%B6%E4%BC%A0%E8%BE%93%E5%8A%A9%E6%89%8B&limit=20'
+KEY=$(cat ~/Library/Application\ Support/WeExporter/console.key)
+curl -s -H "X-Console-Key: $KEY" 'http://127.0.0.1:8765/api/messages?chat=%E6%96%87%E4%BB%B6%E4%BC%A0%E8%BE%93%E5%8A%A9%E6%89%8B&limit=20'
 ```
 
 ## webhook「结构化 JSON」
