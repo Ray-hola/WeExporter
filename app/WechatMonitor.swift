@@ -1017,6 +1017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     let window: NSWindow
     let web: WKWebView
+    private let lightSize: NSSize  // 红绿灯的系统原尺寸（现在是 14pt）：缩小时仍按它画，见 tuckWindowButtons
     private var showingConsole = false
     private var destinations: [ObjectIdentifier: URL] = [:]
 
@@ -1031,6 +1032,8 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 740),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
+        lightSize = NSWindow.standardWindowButton(.closeButton, for: window.styleMask)?.frame.size
+            ?? NSSize(width: 14, height: 14)
         super.init()
         window.title = "微信监控转发"
         window.titleVisibility = .hidden
@@ -1046,26 +1049,34 @@ final class ConsoleWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownl
         web.navigationDelegate = self
         web.uiDelegate = self
         bridge.handle = { [weak self] body in self?.onMessage?(body) }
-        // 系统重排标题栏（第一次显示、改大小、退出全屏）会把红绿灯摆回原位，每次都再收一遍
+        // 系统重排标题栏（第一次显示、改大小、退出全屏）会把红绿灯摆回原位，每次都再收一遍；进全屏时还原大小
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResizeNotification,
-                     NSWindow.didEndLiveResizeNotification, NSWindow.didExitFullScreenNotification] {
-            _ = NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                self?.tuckWindowButtons()
+                     NSWindow.didEndLiveResizeNotification, NSWindow.willEnterFullScreenNotification,
+                     NSWindow.didExitFullScreenNotification] {
+            _ = NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] n in
+                self?.tuckWindowButtons(restore: n.name == NSWindow.willEnterFullScreenNotification)
             }
         }
     }
 
-    /// 红绿灯收紧、整排放进页面 54pt 宽的窄栏（style.css 的 --wx-rail-w），不再压在窄栏右边线上；
-    /// 竖直位置照系统的。全屏时标题栏归系统管，不动
-    private func tuckWindowButtons() {
+    /// 红绿灯整排放进页面 54pt 宽的窄栏（style.css 的 --wx-rail-w）：系统是 14pt 的灯、间距 9pt，
+    /// 整排 60pt 放不下，所以间距照系统的，灯缩到 10pt（框缩小、画法仍按原尺寸，整颗按比例缩），
+    /// 在标题栏里竖直居中。全屏时标题栏归系统管，只把大小还原
+    private func tuckWindowButtons(restore: Bool = false) {
         let kinds: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
         let buttons = kinds.compactMap { window.standardWindowButton($0) }
-        guard buttons.count == 3, !window.styleMask.contains(.fullScreen) else { return }
-        let rail: CGFloat = 54, width = buttons[0].frame.width, pitch = width + 2
-        var x = ((rail - 2 * pitch - width) / 2).rounded()
+        guard buttons.count == 3, let bar = buttons[0].superview else { return }
+        if restore || window.styleMask.contains(.fullScreen) {
+            for button in buttons { button.setFrameSize(lightSize); button.setBoundsSize(lightSize) }
+            return
+        }
+        let rail: CGFloat = 54, size: CGFloat = 10, gap: CGFloat = 9
+        var x = ((rail - 3 * size - 2 * gap) / 2).rounded()
+        let y = ((bar.bounds.height - size) / 2).rounded()
         for button in buttons {
-            button.setFrameOrigin(NSPoint(x: x, y: button.frame.minY))
-            x += pitch
+            button.frame = NSRect(x: x, y: y, width: size, height: size)
+            button.setBoundsSize(lightSize)  // 框改了大小，画的坐标仍是原尺寸 → 缩小着画
+            x += size + gap
         }
     }
 
